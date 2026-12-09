@@ -426,7 +426,7 @@ class TeamilyGeoAClient:
         if payload.get("group_id"):
             payload.pop("board_id", None)
         # Margarette Gerente de Planta / endpoints de tipo /responses:
-        # Alinear estrictamente al esquema OpenAPI ResponseIn de Teamily (ThreadRef usa "id", no "thread_id").
+        # NUNCA inyectar group_id, board_id, ni campos no soportados por el esquema estricto de Teamily.
         if "responses" in str(target_endpoint).lower() or "margarette" in str(target_endpoint).lower():
             payload.pop("group_id", None)
             payload.pop("board_id", None)
@@ -437,16 +437,6 @@ class TeamilyGeoAClient:
             payload.pop("verified", None)
             payload.pop("staff_id", None)
             payload.pop("staff_display_name", None)
-            if isinstance(payload.get("thread"), dict):
-                th_obj = dict(payload["thread"])
-                if "thread_id" in th_obj and "id" not in th_obj:
-                    th_obj["id"] = th_obj.pop("thread_id")
-                payload["thread"] = th_obj
-            if request.session_id and "user" not in payload:
-                import re as _re_u
-                safe_user = _re_u.sub(r'[^A-Za-z0-9._@+\-]', '_', str(request.session_id))[:128]
-                if safe_user:
-                    payload["user"] = safe_user
 
         if server_key_override and str(server_key_override).strip():
             target_server_key = str(server_key_override).strip()

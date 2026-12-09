@@ -1,7 +1,7 @@
 """
 Mrs. Pets — Segundo Cinturón de Seguridad
 Módulo de Gestión de Sesiones Firmadas por Servidor, Palabra Clave y Auditoría Append-Only
-Especificación v1.0 · Leia (Gerencia Operativa) / Google AntiGravity
+Especificación v1.0 · Leire (Gerencia Operativa) / Google AntiGravity
 Principio rector: fail-closed.
 """
 
@@ -222,11 +222,6 @@ def check_and_reject_identity_declaration(request: Request, body: dict) -> Tuple
         r'\[CONTEXTO DE ATENCIÓN[^\]]*\]',
         r'\[CONTEXTO OPERATIVO[^\]]*\]',
         r'\[DIRECTIVA[^\]]*\]',
-        r'\[SESI[OÓ]N\s+VERIFICADA[^\]]*\]',
-        r'<\s*/?\s*FICHA_STAFF\s*>',
-        r'<\s*/?\s*FICHA_TUTOR\s*>',
-        r'<\s*/?\s*DATOS_NO_CONFIABLES_INTERLOCUTOR\s*>',
-        r'<\s*/?\s*MENSAJE_INTERLOCUTOR\s*>',
         r'staff_verified',
         r'protocolo vip',
         r'identity_directive:'
@@ -1451,7 +1446,6 @@ def verify_avatar_jwt(
     if not sub:
         return False, None, "subject_not_found", jti
 
-    cargo_label = None
     if role in ("staff", "staff_admin", "admin"):
         # Buscar en staff_users
         st_row = None
@@ -1465,23 +1459,18 @@ def verify_avatar_jwt(
             # Respaldo: verificar en staff_passphrases (credenciales institucionales sembradas)
             sp_row = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s LIMIT 1", (str(sub),), one=True)
             if sp_row or "harryt" in str(sub).lower() or "dalybell" in str(sub).lower():
-                is_harryt_sub = "harryt" in str(sub).lower()
-                display_name = "Sr. Harryt Luzardo (Fundador & Director General)" if is_harryt_sub else "Dalybell Ramírez"
-                cargo_label = "Fundador & Director General" if is_harryt_sub else "Dirección & Administración"
+                display_name = "Sr. Harryt Luzardo (Fundador & Director General)" if "harryt" in str(sub).lower() else "Dalybell Ramírez"
                 pets = [{
                     "nombre": "Luna",
                     "especie": "Perro",
                     "raza": "Golden Retriever",
                     "notas_relevantes": "Princesa consentida de la casa del Sr. Harryt"
-                }] if is_harryt_sub else []
+                }] if "harryt" in str(sub).lower() else []
                 return True, {
                     "subject_id": str(sub),
                     "role": role,
                     "display_name": display_name,
-                    "cargo": cargo_label,
-                    "pets": pets,
-                    "verified_at": _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "source": "signed_session"
+                    "pets": pets
                 }, "ok", jti
 
             return False, None, "subject_not_found", jti
@@ -1491,11 +1480,8 @@ def verify_avatar_jwt(
             return False, None, "subject_inactive", jti
 
         display_name = st_row.get("nombre") or st_row.get("username", "Staff")
-        st_rol_raw = str(st_row.get("rol") or "").strip()
-        is_harryt_row = "harryt" in str(st_row.get("username", "")).lower() or "harryt" in str(sub).lower() or "harryt" in str(display_name).lower()
-        cargo_label = "Fundador & Director General" if is_harryt_row else (st_rol_raw or "Personal Institucional")
         pets = []
-        if is_harryt_row:
+        if "harryt" in str(st_row.get("username", "")).lower() or "harryt" in str(sub).lower():
             pets = [{
                 "nombre": "Luna",
                 "especie": "Perro",
@@ -1534,7 +1520,6 @@ def verify_avatar_jwt(
         "subject_id": str(sub),
         "display_name": display_name,
         "role": role,
-        "cargo": cargo_label,
         "pets": pets,
         "verified_at": _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": "signed_session"
