@@ -87,59 +87,78 @@ class TestAvatarTurnAudit(unittest.TestCase):
         self.assertNotIn("authorization", raw_text.lower())
         self.assertNotIn("bearer", raw_text.lower())
 
-    def test_verify_turn_zero_trust_lifecycle(self):
-        import hashlib
-        # A1: Token inexistente devuelve 404 con JSON propio {"verified": false}
-        r_inv = self.client.get("/api/v1/avatar/verify-turn/prueba-invalida")
-        self.assertEqual(r_inv.status_code, 404)
-        self.assertEqual(r_inv.json().get("verified"), False)
+    def test_identity_hmac_id_token_lifecycle(self):
+        import os
+        import time
+        from receptionBridge import assemble_avatar_prompt
 
-        # B1: Emisión de 192 bits (48 chars hex) con issued_at
-        sess = {"subject_id": "16", "role": "tutor", "display_name": "Sofía Rodríguez", "pets": [{"nombre": "Luna"}]}
-        msg = "la rosa es blanca"
-        tp = sessionSecurity.issue_turn_proof(sess, msg, ttl_seconds=60)
-        self.assertIsNotNone(tp)
-        self.assertEqual(len(tp["turn_proof_id"]), 48)
-        self.assertEqual(tp["bits"], 192)
-        self.assertEqual(tp["msg_sha256"], hashlib.sha256(msg.encode("utf-8")).hexdigest())
+        orig_key = os.environ.get("IDENTITY_SIGNING_KEY")
+        test_key = "test_identity_signing_key_hmac_sha256_isolated_998877"
+        try:
+            # Sin IDENTITY_SIGNING_KEY -> fail-closed (no emite ni valida)
+            os.environ.pop("IDENTITY_SIGNING_KEY", None)
+            sess_sofia = {
+                "subject_id": "341",
+                "role": "tutor",
+                "display_name": "Sofía Rodríguez",
+                "pets": [{"nombre": "Luna"}]
+            }
+            self.assertIsNone(sessionSecurity.issue_identity_id_token(sess_sofia))
 
-        # Cláusula 6.1 (Corrección 1): rechazar ?message= en URL query string (fuga en logs)
-        r_qs = self.client.get(f"/api/v1/avatar/verify-turn/{tp['turn_proof_id']}?message=la+rosa+es+blanca")
-        self.assertEqual(r_qs.status_code, 400)
-        self.assertEqual(r_qs.json().get("reason"), "message_must_be_in_post_body")
+            # Con IDENTITY_SIGNING_KEY distinta de SECRET_KEY y TEAMILY_MARGARETTE_SERVER_KEY
+            os.environ["IDENTITY_SIGNING_KEY"] = test_key
+            now_ts = int(time.time())
+            tok = sessionSecurity.issue_identity_id_token(sess_sofia, ttl_seconds=999, now_epoch=now_ts)
+            self.assertIsNotNone(tok)
+            self.assertEqual(tok.count("."), 1)
 
-        # B4: Token válido pero otro mensaje en POST body -> 403 verified: false
-        r_mismatch = self.client.post(
-            "/api/v1/avatar/verify-turn",
-            json={"turn_proof_id": tp["turn_proof_id"], "message": "otro mensaje"}
-        )
-        self.assertEqual(r_mismatch.status_code, 403)
-        self.assertEqual(r_mismatch.json().get("verified"), False)
+            # 1. Validación positiva (Sofía + Luna, TTL clamped <= 120s)
+            ok, payload, reason = sessionSecurity.verify_identity_id_token(tok, now_epoch=now_ts + 10)
+            self.assertTrue(ok)
+            self.assertEqual(reason, "ok")
+            self.assertEqual(payload["sub"], "341")
+            self.assertEqual(payload["role"], "cliente")
+            self.assertEqual(payload["display_name"], "Sofía Rodríguez")
+            self.assertEqual(payload["pets"], ["Luna"])
+            self.assertLessEqual(payload["exp"] - payload["iat"], 120)
 
-        # B2: Primer consumo vía POST JSON con mensaje exacto -> 200 verified: true
-        r_ok = self.client.post(
-            "/api/v1/avatar/verify-turn",
-            json={"turn_proof_id": tp["turn_proof_id"], "message": msg}
-        )
-        self.assertEqual(r_ok.status_code, 200)
-        body_ok = r_ok.json()
-        self.assertTrue(body_ok.get("verified"))
-        self.assertEqual(body_ok.get("display_name"), "Sofía Rodríguez")
-        self.assertEqual(body_ok.get("msg_sha256"), tp["msg_sha256"])
+            # 2. Negativo: firma alterada en un carácter -> anónimo
+            p_b64, s_b64 = tok.split(".", 1)
+            bad_char = "A" if s_b64[-1] != "A" else "B"
+            tampered_tok = f"{p_b64}.{s_b64[:-1]}{bad_char}"
+            ok_bad, pay_bad, r_bad = sessionSecurity.verify_identity_id_token(tampered_tok, now_epoch=now_ts + 10)
+            self.assertFalse(ok_bad)
+            self.assertIsNone(pay_bad)
+            self.assertEqual(r_bad, "invalid_signature")
 
-        # B2: Segundo consumo del mismo token vía POST -> 404 verified: false
-        r_reuse = self.client.post(
-            "/api/v1/avatar/verify-turn",
-            json={"turn_proof_id": tp["turn_proof_id"], "message": msg}
-        )
-        self.assertEqual(r_reuse.status_code, 404)
-        self.assertEqual(r_reuse.json().get("verified"), False)
+            # 3. Negativo: token vencido (> 120 s) -> anónimo
+            ok_exp, pay_exp, r_exp = sessionSecurity.verify_identity_id_token(tok, now_epoch=now_ts + 125)
+            self.assertFalse(ok_exp)
+            self.assertIsNone(pay_exp)
+            self.assertEqual(r_exp, "expired")
 
-        # B3: Caducidad (TTL vencido) -> 404 verified: false
-        tp_exp = sessionSecurity.issue_turn_proof(sess, msg, ttl_seconds=-1)
-        r_exp = self.client.get(f"/api/v1/avatar/verify-turn/{tp_exp['turn_proof_id']}")
-        self.assertEqual(r_exp.status_code, 404)
-        self.assertEqual(r_exp.json().get("verified"), False)
+            # 4. Negativo: sin id_token -> anónimo
+            ok_none, pay_none, r_none = sessionSecurity.verify_identity_id_token(None)
+            self.assertFalse(ok_none)
+            self.assertIsNone(pay_none)
+            self.assertEqual(r_none, "missing")
+
+            # 5. Cuerpo enviado a Margarette: solo id_token, sin nombre, cargo, mascota, URL ni clave
+            body = assemble_avatar_prompt(
+                role="tutor",
+                subject_id="341",
+                user_message="Buenos días",
+                trusted_session=sess_sofia,
+                id_token=tok
+            )
+            self.assertIn(f"id_token: {tok}", body)
+            for forbidden in ["Sofía", "Luna", "<FICHA_STAFF>", "<FICHA_TUTOR>", "https://", test_key]:
+                self.assertNotIn(forbidden, body)
+        finally:
+            if orig_key is not None:
+                os.environ["IDENTITY_SIGNING_KEY"] = orig_key
+            else:
+                os.environ.pop("IDENTITY_SIGNING_KEY", None)
 
 if __name__ == "__main__":
     unittest.main()

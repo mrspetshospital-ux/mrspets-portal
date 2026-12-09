@@ -8575,12 +8575,12 @@ async def teamily_chat(request: Request):
                 "auth_level": "anonymous"
             }
 
-        # Criterio 4.3: Lectura única al abrir la conversación
-        # Se lee una sola vez en el primer turno (perfil, hilo, servicios, última visita).
-        # Ese contexto se mantiene en memoria durante toda la sesión (0 lecturas en turnos siguientes).
-        cached_ctx = SESSION_CONTEXT_CACHE.get(session_id)
+        # Criterio 4.3 + Regla de caducidad por turno:
+        # La identidad caduca con el turno (no se arrastra a turnos sin sesión).
+        # Lectura única en memoria solo para el mismo (session_id, subject_id) verificado.
+        ctx_cache_key = f"{session_id}::{subject_id}" if (is_jwt_valid and subject_id) else None
+        cached_ctx = SESSION_CONTEXT_CACHE.get(ctx_cache_key) if ctx_cache_key else None
         if cached_ctx is None:
-            # Turno 1: Apertura de conversación -> Lectura única
             client_info = lookup_client_in_mrs_pets_db(
                 session=v_sess,
                 subject_id=subject_id,
@@ -8590,15 +8590,19 @@ async def teamily_chat(request: Request):
                 pet_name=p_name,
                 is_staff=is_staff_auth
             )
-            SESSION_CONTEXT_CACHE[session_id] = {
-                "client_info": client_info,
-                "hilo": hilo_in,
-                "services": client_info.get("services") or client_info.get("servicios"),
-                "last_visit": client_info.get("last_visit") or client_info.get("ultima_visita")
-            }
-            SESSION_READS_INSTRUMENTATION[session_id] = 1
+            if ctx_cache_key:
+                SESSION_CONTEXT_CACHE[ctx_cache_key] = {
+                    "client_info": client_info,
+                    "hilo": hilo_in,
+                    "services": client_info.get("services") or client_info.get("servicios"),
+                    "last_visit": client_info.get("last_visit") or client_info.get("ultima_visita")
+                }
+                SESSION_CONTEXT_CACHE[session_id] = {"hilo": hilo_in}
+                SESSION_READS_INSTRUMENTATION[session_id] = 1
+            elif session_id not in SESSION_CONTEXT_CACHE:
+                SESSION_CONTEXT_CACHE[session_id] = {"hilo": hilo_in}
+                SESSION_READS_INSTRUMENTATION[session_id] = 1
         else:
-            # Turnos sucesivos: Recuperación directa desde memoria (0 lecturas)
             client_info = cached_ctx["client_info"]
             hilo_in = cached_ctx.get("hilo") or hilo_in
 
@@ -8609,17 +8613,17 @@ async def teamily_chat(request: Request):
         # BLOQUE 7.5: Memoria indexada estrictamente por (subject_id, thread_id)
         conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
 
-        # B1 / B4: Emisión de token efímero Zero-Trust (192 bits, TTL 60 s, un solo uso) solo si sesión verificada
-        turn_proof_obj = None
+        # IDENTIDAD FIRMADA EN EL MENSAJE (HMAC-SHA256 con IDENTITY_SIGNING_KEY, TTL <= 120 s)
+        # Se emite únicamente si existe sesión firmada válida en este turno; caduca con el turno.
+        id_token_val = None
         if is_jwt_valid and trusted_session:
-            turn_proof_obj = sessionSecurity.issue_turn_proof(
+            id_token_val = sessionSecurity.issue_identity_id_token(
                 trusted_session=trusted_session,
-                user_message=msg,
                 client_info=client_info,
-                ttl_seconds=60
+                ttl_seconds=120
             )
 
-        # Bloque 1.3, 4.1 & 5.4: Ensamblado del prompt con delimitación estricta y sesión de confianza
+        # Ensamblado estricto: solo viaja id_token (sin ficha, nombre, cargo, mascota, URL ni clave)
         teamily_msg = assemble_avatar_prompt(
             role=role,
             permissions=permissions,
@@ -8630,7 +8634,7 @@ async def teamily_chat(request: Request):
             staff_display_name=u_name,
             trusted_session=trusted_session,
             conversation_memory=conv_memory,
-            turn_proof=turn_proof_obj
+            id_token=id_token_val
         )
 
         # Directiva tipada según la Sección 1.5 de la especificación
@@ -8763,14 +8767,11 @@ async def teamily_chat(request: Request):
             "display_name": u_name if trusted_session else None,
             "degradation_reason": jwt_reason if not trusted_session else None,
             "identity_directive": identity_directive_obj.get("identity_directive"),
-            "raw_prompt": teamily_msg,
             "correlation_id": correlation_id,
             "message_id": correlation_id,
             "session_id": session_id,
             "thread_id": th_id,
             "teamily_thread_id": orch.get("teamily_thread_id"),
-            "turn_proof_id": turn_proof_obj.get("turn_proof_id") if turn_proof_obj else None,
-            "msg_sha256": turn_proof_obj.get("msg_sha256") if turn_proof_obj else None,
             "raw_endpoint_reply": orch.get("raw_endpoint_reply"),
             "primary_engine": orch.get("primary_engine"),
             "backup_engine": orch.get("backup_engine"),
@@ -9325,84 +9326,6 @@ async def get_session_context_reads(request: Request, session_id: str = ""):
         "reads_count": reads,
         "has_cached_context": has_cache
     })
-
-
-@app.post("/api/v1/avatar/verify-turn")
-@app.post("/api/v1/avatar/verify-turn/{turn_proof_id}")
-async def verify_avatar_turn_proof_post(
-    request: Request,
-    turn_proof_id: Optional[str] = None
-):
-    """
-    A1 / B1–B4 / Cláusula 6.1 (Corrección 1): Endpoint Zero-Trust vía POST JSON.
-    El texto del mensaje viaja EXCLUSIVAMENTE en el cuerpo JSON del POST (nunca en la URL ni query string),
-    evitando fugas en logs de Render, proxies o CDN.
-    """
-    import sessionSecurity
-    if request.query_params.get("message") is not None:
-        return JSONResponse(
-            status_code=400,
-            content={"verified": False, "reason": "message_must_be_in_post_body"},
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
-        )
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    if not isinstance(body, dict):
-        body = {}
-
-    tid = str(turn_proof_id or body.get("turn_proof_id") or "").strip()
-    msg_sha = body.get("msg_sha256")
-    msg_txt = body.get("message")
-
-    status_code, payload = sessionSecurity.verify_and_consume_turn_proof(
-        turn_proof_id=tid,
-        expected_msg_sha256=msg_sha,
-        expected_message=msg_txt
-    )
-    return JSONResponse(
-        status_code=status_code,
-        content=payload,
-        headers={
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-            "Pragma": "no-cache",
-            "Expires": "0"
-        }
-    )
-
-
-@app.get("/api/v1/avatar/verify-turn/{turn_proof_id}")
-async def verify_avatar_turn_proof(
-    request: Request,
-    turn_proof_id: str,
-    msg_sha256: Optional[str] = None
-):
-    """
-    A1 / B1–B4: Comprobación GET compatible con A1 (devuelve 404 {"verified": false} si no existe).
-    Rechaza con 400 cualquier parámetro 'message' en la query string (el mensaje solo viaja por POST JSON).
-    """
-    import sessionSecurity
-    if request.query_params.get("message") is not None:
-        return JSONResponse(
-            status_code=400,
-            content={"verified": False, "reason": "message_must_be_in_post_body"},
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
-        )
-    status_code, payload = sessionSecurity.verify_and_consume_turn_proof(
-        turn_proof_id=turn_proof_id,
-        expected_msg_sha256=msg_sha256,
-        expected_message=None
-    )
-    return JSONResponse(
-        status_code=status_code,
-        content=payload,
-        headers={
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-            "Pragma": "no-cache",
-            "Expires": "0"
-        }
-    )
 
 
 @app.get("/api/v1/avatar/bitacora")

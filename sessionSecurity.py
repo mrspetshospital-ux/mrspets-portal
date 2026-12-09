@@ -242,6 +242,7 @@ def check_and_reject_identity_declaration(request: Request, body: dict) -> Tuple
         r'<\s*/?\s*DATOS_NO_CONFIABLES_INTERLOCUTOR\s*>',
         r'<\s*/?\s*MENSAJE_INTERLOCUTOR\s*>',
         r'turn_proof_id\s*:',
+        r'id_token\s*:',
         r'staff_verified',
         r'protocolo vip',
         r'identity_directive:'
@@ -524,186 +525,156 @@ def get_audit_bitacora(limit: int = 50) -> List[Dict[str, Any]]:
         return []
 
 
-def issue_turn_proof(
-    trusted_session: Dict[str, Any],
-    user_message: str,
-    client_info: Optional[Dict[str, Any]] = None,
-    ttl_seconds: int = 60
-) -> Optional[Dict[str, Any]]:
+IDENTITY_SIGNING_KEY_ENV = "IDENTITY_SIGNING_KEY"
+IDENTITY_TOKEN_MAX_TTL_SECONDS = 120
+
+
+def _get_identity_signing_key() -> Optional[str]:
     """
-    B1 / B4 — Emite un token efímero de verificación de 192 bits (un solo uso, TTL 60 s)
-    ligado criptográficamente al sha256 del mensaje exacto del turno y a la ficha resuelta
-    en el servidor. Permite a Margarette verificar identidad contra el servidor sin ver
-    la Server Key ni confiar en bloques redactados en el texto.
+    Lee exclusivamente la variable de entorno IDENTITY_SIGNING_KEY.
+    Regla dura:
+    - Nunca tiene valor por defecto en el repositorio.
+    - Debe ser estrictamente distinta de SECRET_KEY y de TEAMILY_MARGARETTE_SERVER_KEY.
+    - Nunca se escribe en logs, URLs ni mensajes.
+    """
+    key = os.environ.get(IDENTITY_SIGNING_KEY_ENV, "").strip()
+    if not key or len(key) < 16:
+        return None
+    forbidden = {
+        os.environ.get("SECRET_KEY", "").strip(),
+        os.environ.get("TEAMILY_MARGARETTE_SERVER_KEY", "").strip(),
+        os.environ.get("TEAMILY_SERVER_KEY", "").strip(),
+    }
+    forbidden.discard("")
+    if key in forbidden:
+        log.error("IDENTITY_SIGNING_KEY coincide con SECRET_KEY o TEAMILY_*_SERVER_KEY; emisión rechazada (fail-closed).")
+        return None
+    return key
+
+
+def issue_identity_id_token(
+    trusted_session: Optional[Dict[str, Any]],
+    client_info: Optional[Dict[str, Any]] = None,
+    ttl_seconds: int = IDENTITY_TOKEN_MAX_TTL_SECONDS,
+    now_epoch: Optional[int] = None
+) -> Optional[str]:
+    """
+    Emisor de identidad firmada (HMAC-SHA256).
+    Construye el objeto compacto:
+      {sub, role ('cliente'|'staff'), display_name, pets ([str]), iat, exp (<= iat + 120)}
+    y retorna un único campo id_token con formato:
+      base64url(payload).base64url(hmac)
+    Si no existe sesión firmada o falta IDENTITY_SIGNING_KEY, retorna None (fail-closed).
     """
     if not trusted_session or not trusted_session.get("subject_id"):
         return None
 
-    _ensure_turn_schema()
-    turn_proof_id = secrets.token_hex(24)  # 24 bytes = 192 bits (48 caracteres hex)
-    msg_sha256 = hashlib.sha256((user_message or "").encode("utf-8")).hexdigest()
-    now_dt = _now_utc()
-    issued_iso = now_dt.isoformat()
-    expires_iso = (now_dt + timedelta(seconds=int(ttl_seconds))).isoformat()
-
-    s_id = str(trusted_session.get("subject_id"))
-    s_role = str(trusted_session.get("role") or "tutor").strip().lower()
-    s_disp = str(trusted_session.get("display_name") or "Usuario").strip()
-    is_harryt_staff = "harryt" in s_disp.lower() or "harryt" in s_id.lower()
-    cargo = trusted_session.get("cargo") or (
-        "Fundador & Director General" if (s_role in ("staff", "staff_admin", "admin") and is_harryt_staff)
-        else ("Personal Institucional" if s_role in ("staff", "staff_admin", "admin") else None)
-    )
-
-    m_list = (client_info.get("mascotas") if isinstance(client_info, dict) else None) or trusted_session.get("pets") or []
-    a_list = (client_info.get("active_appointments") if isinstance(client_info, dict) else None) or []
-
-    mascotas_clean = [
-        {
-            "id": m.get("id"),
-            "nombre": m.get("nombre"),
-            "especie": m.get("especie"),
-            "raza": m.get("raza"),
-            "notas": m.get("notas") or m.get("alergias") or m.get("notas_relevantes")
-        }
-        for m in m_list if isinstance(m, dict)
-    ]
-    citas_clean = [
-        {
-            "id": a.get("id"),
-            "codigo": a.get("codigo"),
-            "area": a.get("area"),
-            "fecha_hora": str(a.get("fecha_hora")),
-            "mascota": a.get("mascota_nombre") or a.get("mascota")
-        }
-        for a in a_list if isinstance(a, dict)
-    ]
-
-    try:
-        db.execute("""
-            INSERT INTO avatar_turn_proofs (
-                turn_proof_id, subject_id, role, display_name, cargo,
-                mascotas_json, citas_json, msg_sha256, issued_at, expires_at, consumed_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL)
-        """, (
-            turn_proof_id,
-            s_id,
-            s_role,
-            s_disp,
-            cargo,
-            json.dumps(mascotas_clean, ensure_ascii=False),
-            json.dumps(citas_clean, ensure_ascii=False),
-            msg_sha256,
-            issued_iso,
-            expires_iso
-        ))
-        return {
-            "turn_proof_id": turn_proof_id,
-            "bits": 192,
-            "msg_sha256": msg_sha256,
-            "issued_at": issued_iso,
-            "expires_at": expires_iso
-        }
-    except Exception as e:
-        log.error("Error emitiendo avatar_turn_proof: %s", e)
+    signing_key = _get_identity_signing_key()
+    if not signing_key:
         return None
 
+    raw_role = str(trusted_session.get("role") or "cliente").strip().lower()
+    norm_role = "staff" if raw_role in ("staff", "staff_admin", "admin") else "cliente"
 
-def verify_and_consume_turn_proof(
-    turn_proof_id: str,
-    expected_msg_sha256: Optional[str] = None,
-    expected_message: Optional[str] = None
-) -> Tuple[int, Dict[str, Any]]:
+    display_name = str(trusted_session.get("display_name") or "").strip()
+    if not display_name:
+        return None
+
+    m_list = (client_info.get("mascotas") if isinstance(client_info, dict) else None) or trusted_session.get("pets") or []
+    pets: List[str] = []
+    for m in m_list:
+        if isinstance(m, dict) and m.get("nombre"):
+            p_name = str(m["nombre"]).strip()
+            if p_name and p_name not in pets:
+                pets.append(p_name)
+        elif isinstance(m, str) and m.strip():
+            p_name = m.strip()
+            if p_name not in pets:
+                pets.append(p_name)
+
+    iat = int(now_epoch if now_epoch is not None else time.time())
+    clamped_ttl = min(int(ttl_seconds), IDENTITY_TOKEN_MAX_TTL_SECONDS)
+    exp = iat + clamped_ttl
+
+    payload = {
+        "sub": str(trusted_session["subject_id"]),
+        "role": norm_role,
+        "display_name": display_name,
+        "pets": pets,
+        "iat": iat,
+        "exp": exp,
+    }
+    payload_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    payload_b64 = _b64url_encode(payload_bytes)
+    sig = hmac.new(signing_key.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    sig_b64 = _b64url_encode(sig)
+    return f"{payload_b64}.{sig_b64}"
+
+
+def verify_identity_id_token(
+    id_token: Optional[str],
+    now_epoch: Optional[int] = None
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
     """
-    A1 / B2 / B3 / B4 — Verifica y consume atómicamente (un solo uso) un turn_proof_id.
-    - Inexistente / ya consumido / caducado (>60s) -> (404, {"verified": False, ...})
-    - Ligadura de mensaje no coincide -> (403, {"verified": False, "reason": "message_mismatch"})
-    - Válido -> (200, {"verified": True, ..., "msg_sha256": ...})
+    Validador de identidad firmada (HMAC-SHA256) en tiempo constante.
+    - Recalcula HMAC-SHA256 con IDENTITY_SIGNING_KEY y compara con hmac.compare_digest.
+    - Valida formato, campos obligatorios, ventana exp - iat <= 120 s y vigencia.
+    - Ante cualquier error (ausente, alterado, vencido, malformado): (False, None, reason) -> anónimo.
     """
-    tid = str(turn_proof_id or "").strip()
-    if not tid or len(tid) > 128:
-        return 404, {"verified": False, "reason": "not_found"}
+    if not id_token or not isinstance(id_token, str):
+        return False, None, "missing"
 
-    with _TURN_PROOF_LOCK:
-        _ensure_turn_schema()
-        try:
-            row = db.q(
-                """SELECT turn_proof_id, subject_id, role, display_name, cargo,
-                          mascotas_json, citas_json, msg_sha256, issued_at, expires_at, consumed_at
-                   FROM avatar_turn_proofs
-                   WHERE turn_proof_id=%s
-                   LIMIT 1""",
-                (tid,),
-                one=True
-            )
-        except Exception as e:
-            log.error("Error consultando avatar_turn_proofs: %s", e)
-            return 404, {"verified": False, "reason": "not_found"}
+    token_clean = id_token.strip()
+    if token_clean.count(".") != 1:
+        return False, None, "malformed"
 
-        if not row:
-            return 404, {"verified": False, "reason": "not_found"}
+    signing_key = _get_identity_signing_key()
+    if not signing_key:
+        return False, None, "signing_key_unavailable"
 
-        if row.get("consumed_at") is not None and str(row.get("consumed_at")).strip() != "":
-            return 404, {"verified": False, "reason": "already_consumed"}
+    payload_b64, sig_b64 = token_clean.split(".", 1)
+    if not payload_b64 or not sig_b64:
+        return False, None, "malformed"
 
-        # Validar caducidad (TTL 60s)
-        now_dt = _now_utc()
-        exp_raw = row.get("expires_at")
-        exp_dt = None
-        if isinstance(exp_raw, datetime):
-            exp_dt = exp_raw if exp_raw.tzinfo else exp_raw.replace(tzinfo=timezone.utc)
-        elif exp_raw:
-            try:
-                s_exp = str(exp_raw).replace("Z", "+00:00")
-                exp_dt = datetime.fromisoformat(s_exp)
-                if exp_dt.tzinfo is None:
-                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-            except Exception:
-                exp_dt = None
+    expected_sig = hmac.new(signing_key.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    expected_b64 = _b64url_encode(expected_sig)
+    if not hmac.compare_digest(expected_b64, sig_b64):
+        return False, None, "invalid_signature"
 
-        if exp_dt is None or now_dt > exp_dt:
-            return 404, {"verified": False, "reason": "expired"}
+    try:
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    except Exception:
+        return False, None, "invalid_payload"
 
-        stored_sha = str(row.get("msg_sha256") or "").strip().lower()
-        check_sha = expected_msg_sha256
-        if expected_message is not None and not check_sha:
-            check_sha = hashlib.sha256(str(expected_message).encode("utf-8")).hexdigest()
-        if check_sha:
-            if not hmac.compare_digest(str(check_sha).strip().lower(), stored_sha):
-                return 403, {"verified": False, "reason": "message_mismatch"}
+    if not isinstance(payload, dict):
+        return False, None, "invalid_payload"
 
-        # Consumo atómico de un solo uso
-        try:
-            db.execute(
-                "UPDATE avatar_turn_proofs SET consumed_at=%s WHERE turn_proof_id=%s AND consumed_at IS NULL",
-                (now_dt.isoformat(), tid)
-            )
-        except Exception as e:
-            log.error("Error consumiendo turn_proof_id: %s", e)
-            return 404, {"verified": False, "reason": "consume_error"}
+    sub = payload.get("sub")
+    role = payload.get("role")
+    display_name = payload.get("display_name")
+    pets = payload.get("pets")
+    iat = payload.get("iat")
+    exp = payload.get("exp")
 
-        try:
-            mascotas = json.loads(row.get("mascotas_json") or "[]")
-        except Exception:
-            mascotas = []
-        try:
-            citas = json.loads(row.get("citas_json") or "[]")
-        except Exception:
-            citas = []
+    if (
+        not isinstance(sub, str) or not sub.strip()
+        or role not in ("cliente", "staff")
+        or not isinstance(display_name, str) or not display_name.strip()
+        or not isinstance(pets, list) or not all(isinstance(p, str) for p in pets)
+        or not isinstance(iat, int) or not isinstance(exp, int)
+    ):
+        return False, None, "invalid_claims"
 
-        return 200, {
-            "verified": True,
-            "turn_proof_id": tid,
-            "subject_id": row.get("subject_id"),
-            "role": row.get("role"),
-            "display_name": row.get("display_name"),
-            "cargo": row.get("cargo"),
-            "mascotas": mascotas,
-            "citas_activas": citas,
-            "msg_sha256": stored_sha,
-            "issued_at": str(row.get("issued_at")),
-            "expires_at": str(row.get("expires_at"))
-        }
+    if (exp - iat) > IDENTITY_TOKEN_MAX_TTL_SECONDS:
+        return False, None, "ttl_exceeds_limit"
+
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    if now_ts > exp:
+        return False, None, "expired"
+    if iat > now_ts + 5:
+        return False, None, "issued_in_future"
+
+    return True, payload, "ok"
 
 
 def purge_expired_audit_records() -> int:

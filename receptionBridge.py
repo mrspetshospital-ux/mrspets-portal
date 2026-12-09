@@ -112,9 +112,9 @@ def sanitize_visible_response(text: str) -> str:
     # 4. Eliminar Task card / Card / task_id
     s = re.sub(r'(?:Task\s*card|Card|task_id)\s*:\s*[^\n\r]+', '', s, flags=re.IGNORECASE)
 
-    # 5. Eliminar IDs técnicos aislados (sess_..., th_..., jti:..., trace_id:...)
+    # 5. Eliminar IDs técnicos aislados (sess_..., th_..., jti:..., trace_id:..., id_token:...)
     s = re.sub(r'\b(?:sess_[0-9a-fA-F]{16,}|th_[0-9a-fA-F]{8,}|trace_[0-9a-fA-F]{8,})\b', '', s)
-    s = re.sub(r'\b(?:trace_id|session_id|agent_run_id)\s*:\s*[`\w\-_]+', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\b(?:trace_id|session_id|agent_run_id|id_token|turn_proof_id)\s*:\s*[^\s\n\r]+', '', s, flags=re.IGNORECASE)
 
     # 6. Eliminar footer de histórico en chat
     s = re.sub(r'\n+---+\n+\s*`Hilo:[^\n]*`[^\n]*', '', s, flags=re.IGNORECASE)
@@ -137,24 +137,23 @@ def assemble_avatar_prompt(
     staff_display_name: Optional[str] = None,
     trusted_session: Optional[Dict[str, Any]] = None,
     conversation_memory: Optional[List[Dict[str, Any]]] = None,
-    turn_proof: Optional[Dict[str, Any]] = None
+    id_token: Optional[str] = None
 ) -> str:
     """
-    F-2 / ZERO-TRUST — Ensamblado estricto del cuerpo enviado a Margarette.
-    Principio rector:
-    - NUNCA viaja ficha (<FICHA_STAFF>, <FICHA_TUTOR>), nombre, cargo, mascota,
-      teléfono ni URL dentro del mensaje.
-    - Si existe sesión firmada y verificada por el servidor, se adjunta ÚNICAMENTE
-      el token opaco turn_proof_id (192 bits, TTL 60 s, un solo uso).
-    - Si no existe sesión firmada, no se emite ningún turn_proof_id.
+    IDENTIDAD FIRMADA EN EL MENSAJE (HMAC-SHA256) — Ensamblado estricto.
+    Reglas duras:
+    - NUNCA viaja ficha, nombre, cargo, mascota, URL ni clave en el mensaje.
+    - Si existe sesión firmada y verificada por el servidor, viaja ÚNICAMENTE el campo
+      id_token (base64url(payload).base64url(hmac), TTL <= 120 s).
+    - Si no existe sesión firmada, no se incluye id_token (interlocutor anónimo).
     """
     prompt_parts = [
         "Margarette por dentro. Leia hacia el público. Una sola atención.",
         "Trato a pacientes: príncipe o princesa."
     ]
 
-    if trusted_session and turn_proof and turn_proof.get("turn_proof_id"):
-        prompt_parts.append(f"turn_proof_id: {turn_proof['turn_proof_id']}")
+    if trusted_session and id_token:
+        prompt_parts.append(f"id_token: {id_token}")
 
     clean_user_input = (user_message or "").strip()
     prompt_parts.append(
