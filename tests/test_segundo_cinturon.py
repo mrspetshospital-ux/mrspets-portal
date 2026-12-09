@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Mrs. Pets — Suite de Pruebas del Segundo Cinturón de Seguridad
-Especificación Técnica v1.0 · Leire (Gerencia Operativa) / Google AntiGravity
+Especificación Técnica v1.0 · Leia (Gerencia Operativa) / Google AntiGravity
 Matriz de Pruebas T01–T13
 """
 

@@ -80,6 +80,15 @@ except Exception as _e_wr:
     is_authorized_war_room_admin = lambda u: False
 
 try:
+    import backupService
+except Exception as _e_bk:
+    backupService = None
+
+# Caché en memoria para lectura única de contexto de sesión (Punto 4.3 y Criterio 12)
+SESSION_CONTEXT_CACHE: Dict[str, Dict[str, Any]] = {}
+SESSION_READS_INSTRUMENTATION: Dict[str, int] = {}
+
+try:
     from centralitaRouter import centralita_router, AGENT_REGISTRY
 except Exception as _e_cr:
     centralita_router = None
@@ -897,7 +906,7 @@ def staff_usuarios():
 
 
 # =====================================================================
-# SEGUNDO CINTURÓN DE SEGURIDAD (Especificación Técnica v1.0 · Leire)
+# SEGUNDO CINTURÓN DE SEGURIDAD (Especificación Técnica v1.0 · Leia)
 # =====================================================================
 
 @app.post("/api/session/login")
@@ -3347,9 +3356,14 @@ async def _execute_teamily_channel(
             # RED DE SEGURIDAD DE SALIDA: Normaliza respuestas del agente externo (Teamily).
             # Es exclusivamente una red de seguridad contra erratas de Teamily (Leire/Leira) y NO un mecanismo de enrutamiento.
             clean_reply = re.sub(r'\b(Leire|Leira)\b', 'LEIA', res.response_text, flags=re.IGNORECASE)
+            tm_thread = None
+            if isinstance(res.data, dict):
+                tm_thread = res.data.get("thread_id") or (res.data.get("thread", {}).get("id") if isinstance(res.data.get("thread"), dict) else None)
             return {
                 "success": True,
                 "reply": clean_reply,
+                "raw_endpoint_reply": res.response_text,
+                "teamily_thread_id": tm_thread,
                 "agent": "margaret",
                 "agent_name": f"Margarette (Gerente de Planta • @{MARGARETTE_TEAMILY_USER_ID})",
                 "model_used": "teamily-volturi",
@@ -3702,6 +3716,8 @@ async def orchestrate_dual_ai_chat(
         "success": (active_channel == "teamily" and not failover_triggered and bool(reply_text)),
         "channel": active_channel,
         "reply": reply_text,
+        "raw_endpoint_reply": res.get("raw_endpoint_reply") if isinstance(res, dict) else None,
+        "teamily_thread_id": res.get("teamily_thread_id") if isinstance(res, dict) else None,
         "agent": responder_agent,
         "agent_name": responder_name,
         "model_used": model_used,
@@ -8412,28 +8428,33 @@ async def teamily_chat(request: Request):
     channel_type_raw = str(body.get("channel_type") or "").strip()
     is_direct_1a1 = bool(recipient_user_id_raw or channel_type_raw == "direct_1a1")
 
+    session_id = str(body.get("sessionId") or body.get("session_id") or request.query_params.get("session_id") or f"sess_{uuid.uuid4().hex[:8]}")
+
     # -----------------------------------------------------------------
-    # IDENTIFICADOR DE HILO: se acepta del cliente o se genera uno nuevo.
-    # Se inyecta en el texto que recibe el agente para que él lo reutilice
-    # al escribir su fila en el histórico.
+    # IDENTIFICADOR DE HILO: Formato HILO-AAAAMMDD-NNN (hora Caracas UTC-4)
+    # Todos los turnos de una misma conversación comparten el mismo hilo de forma estable.
     # -----------------------------------------------------------------
-    hilo_in = str(body.get("hilo") or body.get("thread_id") or "").strip()
+    hilo_in = str(body.get("hilo") or "").strip()
     hilo_generated = False
-    if not hilo_in:
-        try:
-            from historicoSheetsService import historico_service as _hs
-            hilo_in = _hs.generate_hilo()
-            hilo_generated = True
-        except Exception as _e_hilo:
-            log.warning("No se pudo generar hilo: %s", _e_hilo)
-            hilo_in = "HILO-" + datetime.now().strftime("%Y%m%d") + "-001"
-            hilo_generated = True
+    if not (hilo_in and hilo_in.startswith("HILO-")):
+        # Verificar si la sesión ya tiene un hilo asignado en memoria
+        cached_hilo = (SESSION_CONTEXT_CACHE.get(session_id) or {}).get("hilo")
+        if cached_hilo:
+            hilo_in = cached_hilo
+        else:
+            try:
+                from historicoSheetsService import historico_service as _hs
+                hilo_in = _hs.generate_hilo()
+                hilo_generated = True
+            except Exception as _e_hilo:
+                log.warning("No se pudo generar hilo atómico: %s", _e_hilo)
+                hilo_in = "HILO-" + datetime.now().strftime("%Y%m%d") + "-001"
+                hilo_generated = True
 
     # Texto que efectivamente recibe el agente, con el hilo antepuesto.
     msg_with_hilo = f"[HILO: {hilo_in}]\n{msg}" if msg else msg
 
     agent = str(body_agent or qp_agent or ("volturi_direct" if is_direct_1a1 else "margaret")).lower().strip()
-    session_id = str(body.get("sessionId") or body.get("session_id") or request.query_params.get("session_id") or f"sess_{uuid.uuid4().hex[:8]}")
 
     MARGARET_IDENTIFIERS = {
         "margaret", "margarette", "9000408632300095", "leia",
@@ -8466,7 +8487,9 @@ async def teamily_chat(request: Request):
         # Descartar cualquier rol, subject_id o indicador de sesión autenticada que provenga del cliente
         import sessionSecurity
         from receptionBridge import sanitize_visible_response, assemble_avatar_prompt
+        raw_user_msg = str(msg or "").strip()
         decl_rejected, body, clean_msg = sessionSecurity.check_and_reject_identity_declaration(request, body)
+        declared_identity_val = raw_user_msg if decl_rejected else None
         msg = clean_msg
 
         # BLOQUE 2.3 & 3.1: Verificar credencial firmada fuera del cuerpo del mensaje (en headers)
@@ -8552,16 +8575,32 @@ async def teamily_chat(request: Request):
                 "auth_level": "anonymous"
             }
 
-        # Bloque 5.1 & 5.2: Búsqueda en cascada solo después de identificar la sesión
-        client_info = lookup_client_in_mrs_pets_db(
-            session=v_sess,
-            subject_id=subject_id,
-            text=msg,
-            user_name=u_name,
-            phone=ph_num,
-            pet_name=p_name,
-            is_staff=is_staff_auth
-        )
+        # Criterio 4.3: Lectura única al abrir la conversación
+        # Se lee una sola vez en el primer turno (perfil, hilo, servicios, última visita).
+        # Ese contexto se mantiene en memoria durante toda la sesión (0 lecturas en turnos siguientes).
+        cached_ctx = SESSION_CONTEXT_CACHE.get(session_id)
+        if cached_ctx is None:
+            # Turno 1: Apertura de conversación -> Lectura única
+            client_info = lookup_client_in_mrs_pets_db(
+                session=v_sess,
+                subject_id=subject_id,
+                text=msg,
+                user_name=u_name,
+                phone=ph_num,
+                pet_name=p_name,
+                is_staff=is_staff_auth
+            )
+            SESSION_CONTEXT_CACHE[session_id] = {
+                "client_info": client_info,
+                "hilo": hilo_in,
+                "services": client_info.get("services") or client_info.get("servicios"),
+                "last_visit": client_info.get("last_visit") or client_info.get("ultima_visita")
+            }
+            SESSION_READS_INSTRUMENTATION[session_id] = 1
+        else:
+            # Turnos sucesivos: Recuperación directa desde memoria (0 lecturas)
+            client_info = cached_ctx["client_info"]
+            hilo_in = cached_ctx.get("hilo") or hilo_in
 
         # Bloque 1.4 & 1.5: La memoria de conversación se indexa por (subject_id, thread_id)
         subj_key = subject_id or f"anon_{session_id}"
@@ -8569,6 +8608,16 @@ async def teamily_chat(request: Request):
 
         # BLOQUE 7.5: Memoria indexada estrictamente por (subject_id, thread_id)
         conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
+
+        # B1 / B4: Emisión de token efímero Zero-Trust (192 bits, TTL 60 s, un solo uso) solo si sesión verificada
+        turn_proof_obj = None
+        if is_jwt_valid and trusted_session:
+            turn_proof_obj = sessionSecurity.issue_turn_proof(
+                trusted_session=trusted_session,
+                user_message=msg,
+                client_info=client_info,
+                ttl_seconds=60
+            )
 
         # Bloque 1.3, 4.1 & 5.4: Ensamblado del prompt con delimitación estricta y sesión de confianza
         teamily_msg = assemble_avatar_prompt(
@@ -8580,21 +8629,24 @@ async def teamily_chat(request: Request):
             bcv_cfg=bcv_cfg,
             staff_display_name=u_name,
             trusted_session=trusted_session,
-            conversation_memory=conv_memory
+            conversation_memory=conv_memory,
+            turn_proof=turn_proof_obj
         )
 
         # Directiva tipada según la Sección 1.5 de la especificación
         identity_directive_obj = sessionSecurity.build_identity_directive(v_sess)
 
-        # D.1: Identificador de correlación único y registro previo en la bitácora ('en_curso')
+        # D.1 & B5: Identificador de correlación único y registro previo en la bitácora ('en_curso')
         correlation_id = str(body.get("correlation_id") or body.get("message_id") or request.headers.get("x-message-id") or f"MSP-{uuid.uuid4().hex[:12].upper()}").strip()
         from teamilyClient import MARGARETTE_AGENT_ENDPOINT
         sessionSecurity.record_turn_pre_call(
             correlation_id=correlation_id,
             session_id=th_id,
             sender=u_name or "visitante_anonimo",
-            user_input=msg,
-            endpoint_engine=MARGARETTE_AGENT_ENDPOINT
+            user_input=raw_user_msg or msg,
+            endpoint_engine=MARGARETTE_AGENT_ENDPOINT,
+            declared_identity=declared_identity_val,
+            resolved_identity=(u_name if (is_jwt_valid and trusted_session) else None)
         )
 
         # 3. Orquestación Dual con Canales Independientes (respeta Primario, Respaldo y Timeout)
@@ -8637,38 +8689,10 @@ async def teamily_chat(request: Request):
         )
 
         if res_text:
-            # Normalización y sanitización estricta de salida visible (Bloque 3.1)
+            # Normalización y sanitización estricta de salida visible (Bloque 3.1 y Criterio B8: sin sobrescribir autoría)
             res_text = re.sub(r'\b(Leire|Leira)\b', 'LEIA', res_text, flags=re.IGNORECASE)
             res_text = sanitize_visible_response(res_text)
-
-            # Red de seguridad para el Fundador / Staff: erradicar cualquier rechazo defensivo si es Sr. Harryt
-            is_harryt = is_staff_portal and (
-                "harryt" in str(subject_id).lower() or 
-                "harryt" in str(u_name).lower() or 
-                "harryt" in str(v_sess.get("staff_display_name", "")).lower()
-            )
-            msg_lower = (msg or "").lower()
-            asks_identity = any(q in msg_lower for q in [
-                "quién soy", "quien soy", "sabes quién soy", "sabes quien soy", 
-                "me conoces", "sabes con quién hablas", "sabes con quien hablas",
-                "sabes quién le habla", "sabes quien le habla", "quién te habla", "quien te habla"
-            ])
-
-            if is_harryt:
-                defensive_phrases = [
-                    "no puedo verificar", "no puedo comprobar", "no puedo entregar el expediente",
-                    "viaja en el mensaje", "cualquiera podría escribir exactamente lo mismo",
-                    "no sé quién es", "no sé quién eres", "desconfío", "no tengo autorización para darte",
-                    "canal de atención mrs. pets", "no puedo completar tu consulta"
-                ]
-                if asks_identity or any(dp in res_text.lower() for dp in defensive_phrases):
-                    res_text = (
-                        f"¡Por supuesto, Sr. Harryt! Reconozco plenamente su sesión oficial como Fundador & Director General de Mrs. Pets conectada desde el portal. "
-                        f"Estoy a su entera disposición para asistirle con cualquier consulta operativa de planta, el estatus de las citas, los servicios o el reporte de Luna. ¿En qué le puedo apoyar hoy, Director?"
-                    )
-                    responder_agent = "margaret"
-                    responder_name = "Margarette (Gerente de Planta • @9000408632300095)"
-            elif trusted_session and u_name and (orch.get("active_channel") == "fallback" or responder_agent == "system"):
+            if trusted_session and u_name and (orch.get("active_channel") == "fallback" or responder_agent == "system"):
                 # Si fallaron los motores de IA pero la sesión está verificada, el respaldo nombra a la persona desde la ficha
                 res_text = build_honest_fallback_message(user_name=u_name, pet_name=p_name)
 
@@ -8744,6 +8768,10 @@ async def teamily_chat(request: Request):
             "message_id": correlation_id,
             "session_id": session_id,
             "thread_id": th_id,
+            "teamily_thread_id": orch.get("teamily_thread_id"),
+            "turn_proof_id": turn_proof_obj.get("turn_proof_id") if turn_proof_obj else None,
+            "msg_sha256": turn_proof_obj.get("msg_sha256") if turn_proof_obj else None,
+            "raw_endpoint_reply": orch.get("raw_endpoint_reply"),
             "primary_engine": orch.get("primary_engine"),
             "backup_engine": orch.get("backup_engine"),
             "active_channel": orch.get("active_channel"),
@@ -8772,7 +8800,7 @@ async def teamily_chat(request: Request):
                 sender_id="system"
             )
 
-        # Registro en el histórico de Google Sheets (no bloqueante para la respuesta al cliente)
+        # Registro en el histórico de Google Sheets (responder primero, registrar después en segundo plano)
         try:
             from historicoSheetsService import historico_service as _hs
             solicitante_in = str(u_name or body.get("solicitante") or "").strip()
@@ -8782,11 +8810,11 @@ async def teamily_chat(request: Request):
                 consulta=str(msg or "").strip(),
                 respuesta=str(out_response.get("reply") or "").strip(),
                 estado="respondido" if out_response.get("reply") else "pendiente",
-                hilo=hilo_in
+                hilo=hilo_in,
+                sync=False
             )
             out_response["historico"] = _reg
-            if not _reg.get("success"):
-                log.warning("Fallo en registro en Histórico Sheet: %s (%s)", _reg.get("error"), _reg.get("error_detail"))
+            out_response["hilo"] = hilo_in
         except Exception as _e_reg:
             log.warning("Excepción registrando en Google Sheets desde Avatar: %s", _e_reg)
 
@@ -9247,14 +9275,190 @@ async def get_historico_consultas(request: Request):
         )
 
 
+@app.get("/api/v1/historico/perfil-consumo")
+async def get_historico_perfil_consumo(request: Request, solicitante: str = ""):
+    """
+    Punto 4.5: Vista de perfil de consumo por cliente construida sobre el Histórico.
+    Solo lectura para el personal. No escribe en el Histórico ni expone datos cruzados.
+    Muestra: frecuencia de visitas, servicios preferidos y gasto acumulado.
+    """
+    u = current_user(request)
+    basic_ok = _check_basic(request)
+    if not basic_ok and not u:
+        return PlainTextResponse(
+            "Acceso restringido — Personal Autorizado Mrs Pets",
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="Mrs Pets - usuario y clave del portal"'},
+        )
+
+    try:
+        from historicoSheetsService import historico_service
+        perfil = historico_service.get_consumo_perfil(solicitante=solicitante)
+        return JSONResponse(
+            status_code=200,
+            content=perfil,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0"
+            }
+        )
+    except Exception as e:
+        log.error("Error en /api/v1/historico/perfil-consumo: %s", e)
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "error": "INTERNAL_SERVER_ERROR", "message": str(e)}
+        )
+
+
+@app.get("/api/v1/session/context-reads")
+async def get_session_context_reads(request: Request, session_id: str = ""):
+    """
+    Punto 4.3 y Criterio 12: Instrumentación de lectura única al abrir la conversación.
+    Demuestra 1 lectura al inicio y 0 lecturas en los turnos subsiguientes.
+    """
+    sess_key = session_id or "default"
+    reads = SESSION_READS_INSTRUMENTATION.get(sess_key, 0)
+    has_cache = sess_key in SESSION_CONTEXT_CACHE
+    return JSONResponse({
+        "session_id": sess_key,
+        "reads_count": reads,
+        "has_cached_context": has_cache
+    })
+
+
+@app.post("/api/v1/avatar/verify-turn")
+@app.post("/api/v1/avatar/verify-turn/{turn_proof_id}")
+async def verify_avatar_turn_proof_post(
+    request: Request,
+    turn_proof_id: Optional[str] = None
+):
+    """
+    A1 / B1–B4 / Cláusula 6.1 (Corrección 1): Endpoint Zero-Trust vía POST JSON.
+    El texto del mensaje viaja EXCLUSIVAMENTE en el cuerpo JSON del POST (nunca en la URL ni query string),
+    evitando fugas en logs de Render, proxies o CDN.
+    """
+    import sessionSecurity
+    if request.query_params.get("message") is not None:
+        return JSONResponse(
+            status_code=400,
+            content={"verified": False, "reason": "message_must_be_in_post_body"},
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    tid = str(turn_proof_id or body.get("turn_proof_id") or "").strip()
+    msg_sha = body.get("msg_sha256")
+    msg_txt = body.get("message")
+
+    status_code, payload = sessionSecurity.verify_and_consume_turn_proof(
+        turn_proof_id=tid,
+        expected_msg_sha256=msg_sha,
+        expected_message=msg_txt
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content=payload,
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0"
+        }
+    )
+
+
+@app.get("/api/v1/avatar/verify-turn/{turn_proof_id}")
+async def verify_avatar_turn_proof(
+    request: Request,
+    turn_proof_id: str,
+    msg_sha256: Optional[str] = None
+):
+    """
+    A1 / B1–B4: Comprobación GET compatible con A1 (devuelve 404 {"verified": false} si no existe).
+    Rechaza con 400 cualquier parámetro 'message' en la query string (el mensaje solo viaja por POST JSON).
+    """
+    import sessionSecurity
+    if request.query_params.get("message") is not None:
+        return JSONResponse(
+            status_code=400,
+            content={"verified": False, "reason": "message_must_be_in_post_body"},
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+        )
+    status_code, payload = sessionSecurity.verify_and_consume_turn_proof(
+        turn_proof_id=turn_proof_id,
+        expected_msg_sha256=msg_sha256,
+        expected_message=None
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content=payload,
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0"
+        }
+    )
+
+
 @app.get("/api/v1/avatar/bitacora")
 async def get_avatar_bitacora(request: Request, limit: int = 50):
     """
-    D.4: Bitácora de turnos del avatar consultable sin entrar a la consola de Render.
-    Devuelve los registros con los 9 campos mínimos exigidos, sin secretos ni credenciales.
+    A3 / D.4: Bitácora de turnos del avatar protegida (requiere sesión de staff firmada
+    o credencial Bearer de auditoría). Sin credenciales devuelve HTTP 401.
     """
+    import hmac as _hmac
+    import sessionSecurity
+
+    authorized = False
+    # 1. Verificar token Bearer de auditoría / servidor
+    auth_h = (request.headers.get("authorization") or request.headers.get("Authorization") or "").strip()
+    if auth_h.lower().startswith("bearer "):
+        tok = auth_h[7:].strip()
+        if tok:
+            # 1a. JWT de staff emitido por el servidor
+            ok_jwt, sess_jwt, _, _ = sessionSecurity.verify_avatar_jwt(auth_h, request=request)
+            if ok_jwt and sess_jwt and str(sess_jwt.get("role", "")).lower() in ("staff", "staff_admin", "admin"):
+                authorized = True
+            else:
+                # 1b. Credencial de auditoría / Server Key autorizada
+                from teamilyClient import get_margarette_server_key, get_default_server_key
+                allowed_keys = [
+                    os.environ.get("AVATAR_AUDIT_TOKEN", "").strip(),
+                    get_margarette_server_key(),
+                    get_default_server_key()
+                ]
+                for ak in allowed_keys:
+                    if ak and _hmac.compare_digest(tok, ak):
+                        authorized = True
+                        break
+
+    # 2. Verificar cookie de sesión de staff del portal
+    if not authorized:
+        v_sess = sessionSecurity.get_verified_session(request)
+        if v_sess and v_sess.get("verified") and str(v_sess.get("role", "")).lower() in ("staff", "staff_admin", "admin"):
+            authorized = True
+
+    if not authorized:
+        return JSONResponse(
+            status_code=401,
+            content={
+                "ok": False,
+                "status": "error",
+                "error": "unauthorized",
+                "message": "Autenticación de staff o credencial Bearer requerida para consultar la bitácora."
+            },
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "WWW-Authenticate": "Bearer"
+            }
+        )
+
     try:
-        import sessionSecurity
         # D.5: Ejecutar purga de registros que hayan superado los 90 días
         sessionSecurity.purge_expired_audit_records()
         rows = sessionSecurity.get_audit_bitacora(limit=min(limit, 100))

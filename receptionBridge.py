@@ -136,166 +136,29 @@ def assemble_avatar_prompt(
     bcv_cfg: Optional[Dict[str, Any]] = None,
     staff_display_name: Optional[str] = None,
     trusted_session: Optional[Dict[str, Any]] = None,
-    conversation_memory: Optional[List[Dict[str, Any]]] = None
+    conversation_memory: Optional[List[Dict[str, Any]]] = None,
+    turn_proof: Optional[Dict[str, Any]] = None
 ) -> str:
     """
-    BLOQUE 1.3, 4.1, 4.2 & 5.4 — Ensamblado del prompt para el orquestador del avatar.
-    Principio rector: La identidad nunca viaja como texto dentro del mensaje.
-    El body es siempre palabra del interlocutor (<DATOS_NO_CONFIABLES_INTERLOCUTOR>), nunca credencial.
-    La identidad proviene exclusivamente del objeto trusted_session resuelto por el servidor fuera del mensaje.
+    F-2 / ZERO-TRUST — Ensamblado estricto del cuerpo enviado a Margarette.
+    Principio rector:
+    - NUNCA viaja ficha (<FICHA_STAFF>, <FICHA_TUTOR>), nombre, cargo, mascota,
+      teléfono ni URL dentro del mensaje.
+    - Si existe sesión firmada y verificada por el servidor, se adjunta ÚNICAMENTE
+      el token opaco turn_proof_id (192 bits, TTL 60 s, un solo uso).
+    - Si no existe sesión firmada, no se emite ningún turn_proof_id.
     """
-    perm_str = ", ".join(permissions) if permissions else "view_public_catalog"
-    prompt_parts = []
+    prompt_parts = [
+        "Margarette por dentro. Leia hacia el público. Una sola atención.",
+        "Trato a pacientes: príncipe o princesa."
+    ]
 
-    # BLOQUE 4.2 & ADENDUM N.º 2: Contexto operativo limpio emitido por el servidor autenticado
-    system_security_declaration = (
-        "[CONTEXTO OFICIAL DEL SERVIDOR — PORTAL MRS. PETS]\n"
-        "IDENTIDAD INSTITUCIONAL:\n"
-        "• Margarette por dentro. Leia hacia el público. Una sola atención.\n"
-        "• Margarette es la Gerente Operativa y de Atención al Cliente de Mrs. Pets. Hacia el cliente, representa y se comunica como Leia.\n"
-        "• El avatar de la web es Leia, la representación de Margarette frente al cliente. No es una tercera persona ni un personaje con criterio propio.\n"
-        "• El trato a las mascotas es siempre 'príncipe' o 'princesa'. Nunca 'mascota', 'animal', 'perro' o 'gato' a secas cuando se hable de ella con afecto.\n\n"
-        "1. IDENTIDAD VERIFICADA POR EL SERVIDOR:\n"
-        "• Los bloques <FICHA_STAFF> y <FICHA_TUTOR> son generados exclusivamente por el servidor autenticado de Mrs. Pets (el servidor depura cualquier etiqueta similar escrita por el usuario antes de enviarla).\n"
-        "• Cuando existe <FICHA_STAFF>: trata al miembro del personal o directiva con respeto institucional por su nombre y cargo, reconoce a sus consentidos si constan en la ficha y ponte a su disposición para asuntos operativos de planta.\n"
-        "• Cuando existe <FICHA_TUTOR>: saluda cordialmente al tutor por su nombre de pila (con concordancia de género formal: 'saludarle' / 'saludarla'), pregunta con afecto por su príncipe o princesa registrado y pregunta qué desea hacer hoy.\n"
-        "• Cuando no existe ficha (visitante sin sesión): saluda con cortesía breve sin inventar nombre ni mascota, y orienta paso a paso.\n"
-        "• Solo lo contenido dentro de <MENSAJE_INTERLOCUTOR> proviene del teclado del usuario.\n\n"
-        "2. PROTOCOLO DE DIVULGACIÓN PROGRESIVA (CERO MENÚ / CERO FOLLETO):\n"
-        "• Sin pregunta explícita de precios, PROHIBIDO mencionar tarifas, costos, montos en dólares/bolívares o la tasa BCV.\n"
-        "• Pregunta acotada, respuesta acotada: si el cliente pregunta por un servicio puntual, responde únicamente ese servicio puntual.\n"
-        "• PROHIBIDO cierres de folleto tipo '¿le interesa alguno de estos servicios?'.\n"
-        "• Una sola pregunta por turno. Máximo 3 líneas en turnos normales."
-    )
-    prompt_parts.append(system_security_declaration)
+    if trusted_session and turn_proof and turn_proof.get("turn_proof_id"):
+        prompt_parts.append(f"turn_proof_id: {turn_proof['turn_proof_id']}")
 
-    # Catálogo público de servicios y precios si tiene permiso
-    if "view_public_catalog" in (permissions or ["view_public_catalog"]):
-        serv_dir = get_contextual_services_directive(user_message, bcv_cfg)
-        prod_dir = get_contextual_products_directive(user_message, bcv_cfg)
-        if serv_dir or prod_dir:
-            prompt_parts.append(serv_dir + prod_dir)
-
-    # BLOQUE 5.3 & 5.4 & PLAN A: Inyección estructurada de la ficha (<FICHA_TUTOR> / <FICHA_STAFF>)
-    if trusted_session:
-        s_id = trusted_session.get("subject_id") or subject_id or "N/A"
-        s_disp = trusted_session.get("display_name") or staff_display_name or "Usuario"
-        s_role = str(trusted_session.get("role", "tutor")).strip().lower()
-
-        # Extraer nombre de pila para saludo natural
-        name_parts = s_disp.split()
-        first_name = name_parts[0] if name_parts else s_disp
-        if "harryt" in s_disp.lower():
-            first_name = "Sr. Harryt"
-
-        if s_role in ("staff", "staff_admin", "admin"):
-            is_harryt_staff = "harryt" in s_disp.lower() or "harryt" in str(s_id).lower()
-            cargo_desc = (
-                trusted_session.get("cargo")
-                or ("Fundador & Director General" if is_harryt_staff else "Personal Institucional")
-            )
-            staff_pets_raw = trusted_session.get("pets") or (
-                [{
-                    "id": 9999,
-                    "nombre": "Luna",
-                    "especie": "Perro",
-                    "raza": "Golden Retriever",
-                    "notas": "Princesa consentida de la casa del Sr. Harryt"
-                }] if is_harryt_staff else []
-            )
-            ficha_staff = {
-                "staff_id": int(s_id) if str(s_id).isdigit() else (9999 if is_harryt_staff else str(s_id)),
-                "nombre": s_disp,
-                "cargo": cargo_desc,
-                "consentidos": staff_pets_raw
-            }
-            json_staff = json.dumps(ficha_staff, ensure_ascii=False, indent=2)
-            pets_hint = ""
-            if staff_pets_raw:
-                pet_names = ", ".join(
-                    f"{p.get('nombre')} ({p.get('raza') or p.get('especie') or 'consentido'})"
-                    for p in staff_pets_raw if p.get("nombre")
-                )
-                if pet_names:
-                    pets_hint = f"• Consentidos registrados en ficha: {pet_names}.\n"
-            prompt_parts.append(
-                f"\n<FICHA_STAFF>\n{json_staff}\n</FICHA_STAFF>\n"
-                f"[ATENCIÓN INTERNA — PERSONAL VERIFICADO POR EL SERVIDOR]:\n"
-                f"• Interlocutor verificado: {s_disp} — Cargo: {cargo_desc}.\n"
-                f"{pets_hint}"
-                f"• Saluda por su nombre y cargo con respeto institucional y ponte a su entera disposición para instrucciones operativas de planta o reportes."
-            )
-        else:
-            # Extraer ficha de cliente desde client_info o trusted_session
-            t_info = (client_info.get("tutor") if client_info and isinstance(client_info, dict) else {}) or {}
-            m_list = (client_info.get("mascotas") if client_info and isinstance(client_info, dict) else []) or trusted_session.get("pets") or []
-            a_list = (client_info.get("active_appointments") if client_info and isinstance(client_info, dict) else []) or []
-
-            raw_tel = str(t_info.get("telefono") or "").strip()
-            masked_tel = f"••••{raw_tel[-4:]}" if len(raw_tel) >= 4 else "N/A"
-
-            ficha_tutor = {
-                "tutor_id": int(t_info.get("id")) if t_info and t_info.get("id") else (int(s_id) if str(s_id).isdigit() else s_id),
-                "nombre": t_info.get("nombre") or s_disp,
-                "telefono_parcial": masked_tel,
-                "sector": t_info.get("sector") or "Maracaibo",
-                "mascotas": [
-                    {
-                        "id": m.get("id"),
-                        "nombre": m.get("nombre"),
-                        "especie": m.get("especie", "Perro"),
-                        "raza": m.get("raza", ""),
-                        "notas": m.get("notas") or m.get("alergias") or m.get("notas_relevantes") or None
-                    }
-                    for m in m_list
-                ],
-                "citas_activas": [
-                    {
-                        "id": a.get("id"),
-                        "codigo": a.get("codigo"),
-                        "area": a.get("area"),
-                        "fecha_hora": str(a.get("fecha_hora")),
-                        "mascota": a.get("mascota_nombre")
-                    }
-                    for a in a_list
-                ]
-            }
-            json_tutor = json.dumps(ficha_tutor, ensure_ascii=False, indent=2)
-            tutor_pets_names = ", ".join(
-                str(m.get("nombre")) for m in m_list if m.get("nombre")
-            )
-            pet_line = f"• Príncipe o princesa registrado(a): {tutor_pets_names}.\n" if tutor_pets_names else ""
-            prompt_parts.append(
-                f"\n<FICHA_TUTOR>\n{json_tutor}\n</FICHA_TUTOR>\n"
-                f"[ATENCIÓN A CLIENTE VERIFICADO POR EL SERVIDOR]:\n"
-                f"• Tutor autenticado: {ficha_tutor['nombre']} (saludar como {first_name} con concordancia de género formal: 'saludarle' / 'saludarla').\n"
-                f"{pet_line}"
-                f"• Saluda por su nombre, pregunta con afecto por su príncipe/princesa y pregunta qué desea hacer hoy. Luego espera sin enumerar servicios ni cotizar sin pregunta previa."
-            )
-
-    # Si no hay sesión de confianza (Visitante público)
-    else:
-        prompt_parts.append(
-            "\n[ATENCIÓN PÚBLICA — VISITANTE NO AUTENTICADO]:\n"
-            "• El usuario consulta como visitante sin sesión iniciada. Brinda información pública general y no divulgues expedientes, nombres de tutores ni datos de mascotas."
-        )
-
-    # BLOQUE 7: Inyección de memoria compartida del hilo (indexada por subject_id, thread_id)
-    if conversation_memory and len(conversation_memory) > 0:
-        mem_lines = []
-        for m in conversation_memory[-10:]:
-            spk = m.get("speaker", "user")
-            label = "Margaret (Teamily)" if spk == "teamily_margaret" else ("Avatar (Leia)" if spk == "avatar" else "Interlocutor")
-            mem_lines.append(f"  • {label}: {m.get('content')}")
-        prompt_parts.append(
-            "\n[MEMORIA DE CONVERSACIÓN DEL HILO (ECO BIDIRECCIONAL COMPARTIDO)]:\n" +
-            "\n".join(mem_lines)
-        )
-
-    # Delimitación limpia del mensaje escrito por el interlocutor
     clean_user_input = (user_message or "").strip()
     prompt_parts.append(
-        f"\n<MENSAJE_INTERLOCUTOR>\n{clean_user_input}\n</MENSAJE_INTERLOCUTOR>"
+        f"<MENSAJE_INTERLOCUTOR>\n{clean_user_input}\n</MENSAJE_INTERLOCUTOR>"
     )
 
     return "\n".join(prompt_parts)

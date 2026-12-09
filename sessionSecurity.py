@@ -16,6 +16,7 @@ import hmac
 import logging
 import json
 import base64
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, Tuple, List
 
@@ -25,6 +26,19 @@ from starlette.responses import JSONResponse, Response
 import db
 
 log = logging.getLogger("mrspets.security")
+_TURN_PROOF_LOCK = threading.Lock()
+_SCHEMA_MIGRATED = False
+
+
+def _ensure_turn_schema():
+    global _SCHEMA_MIGRATED
+    if _SCHEMA_MIGRATED:
+        return
+    try:
+        init_security_schema()
+        _SCHEMA_MIGRATED = True
+    except Exception:
+        pass
 
 # Constantes de Seguridad
 COOKIE_HOST_NAME = "__Host-mp_session"
@@ -227,6 +241,7 @@ def check_and_reject_identity_declaration(request: Request, body: dict) -> Tuple
         r'<\s*/?\s*FICHA_TUTOR\s*>',
         r'<\s*/?\s*DATOS_NO_CONFIABLES_INTERLOCUTOR\s*>',
         r'<\s*/?\s*MENSAJE_INTERLOCUTOR\s*>',
+        r'turn_proof_id\s*:',
         r'staff_verified',
         r'protocolo vip',
         r'identity_directive:'
@@ -355,6 +370,8 @@ def init_security_schema() -> bool:
         timestamp_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         session_id TEXT NOT NULL,
         sender TEXT NOT NULL,
+        declared_identity TEXT,
+        resolved_identity TEXT,
         user_input TEXT NOT NULL,
         agent_reply TEXT,
         endpoint_engine TEXT NOT NULL,
@@ -365,17 +382,37 @@ def init_security_schema() -> bool:
     );
     CREATE INDEX IF NOT EXISTS ix_avatar_turn_audit_corr ON avatar_turn_audit(correlation_id);
     CREATE INDEX IF NOT EXISTS ix_avatar_turn_audit_time ON avatar_turn_audit(timestamp_utc DESC);
+
+    CREATE TABLE IF NOT EXISTS avatar_turn_proofs (
+        turn_proof_id TEXT PRIMARY KEY,
+        subject_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        cargo TEXT,
+        mascotas_json TEXT,
+        citas_json TEXT,
+        msg_sha256 TEXT NOT NULL,
+        issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL,
+        consumed_at TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS ix_avatar_turn_proofs_exp ON avatar_turn_proofs(expires_at);
     """
     try:
         for stmt in sql.strip().split(";"):
             stmt_clean = stmt.strip()
             if stmt_clean:
                 db.execute(stmt_clean)
-        # Compatibilidad de migración si sessions ya existía sin subject_id
-        try:
-            db.execute("ALTER TABLE sessions ADD COLUMN subject_id TEXT")
-        except Exception:
-            pass
+        # Compatibilidad de migración si sessions o avatar_turn_audit ya existían
+        for alter_stmt in [
+            "ALTER TABLE sessions ADD COLUMN subject_id TEXT",
+            "ALTER TABLE avatar_turn_audit ADD COLUMN declared_identity TEXT",
+            "ALTER TABLE avatar_turn_audit ADD COLUMN resolved_identity TEXT",
+        ]:
+            try:
+                db.execute(alter_stmt)
+            except Exception:
+                pass
         log.info("Tablas de seguridad del Segundo Cinturón inicializadas correctamente.")
         return True
     except Exception as e:
@@ -388,32 +425,37 @@ def record_turn_pre_call(
     session_id: str,
     sender: str,
     user_input: str,
-    endpoint_engine: str
+    endpoint_engine: str,
+    declared_identity: Optional[str] = None,
+    resolved_identity: Optional[str] = None
 ) -> bool:
     """
-    D.1: Registra la fila de entrada en la bitácora con estado 'en_curso'
-    ANTES de que salga la petición hacia el agente. Retención a 90 días calculada al escribir.
+    D.1 & B5: Registra la fila de entrada en la bitácora con estado 'en_curso'
+    ANTES de que salga la petición hacia el agente, separando explícitamente
+    declared_identity (si hubo intento en texto) de resolved_identity (sesión firmada).
     """
     try:
+        _ensure_turn_schema()
         now_dt = _now_utc()
         expires_at = (now_dt + timedelta(days=90)).isoformat()
         now_ts = now_dt.isoformat()
         if getattr(db, 'IS_POSTGRES', False):
             db.execute("""
                 INSERT INTO avatar_turn_audit (
-                    correlation_id, timestamp_utc, session_id, sender, user_input,
-                    endpoint_engine, delivery_status, expires_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, 'en_curso', %s)
+                    correlation_id, timestamp_utc, session_id, sender, declared_identity, resolved_identity,
+                    user_input, endpoint_engine, delivery_status, expires_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'en_curso', %s)
                 ON CONFLICT (correlation_id) DO UPDATE SET
-                    delivery_status='en_curso', timestamp_utc=EXCLUDED.timestamp_utc
-            """, (correlation_id, now_ts, session_id, sender, user_input, endpoint_engine, expires_at))
+                    delivery_status='en_curso', timestamp_utc=EXCLUDED.timestamp_utc,
+                    declared_identity=EXCLUDED.declared_identity, resolved_identity=EXCLUDED.resolved_identity
+            """, (correlation_id, now_ts, session_id, sender, declared_identity, resolved_identity, user_input, endpoint_engine, expires_at))
         else:
             db.execute("""
                 INSERT OR REPLACE INTO avatar_turn_audit (
-                    correlation_id, timestamp_utc, session_id, sender, user_input,
-                    endpoint_engine, delivery_status, expires_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, 'en_curso', %s)
-            """, (correlation_id, now_ts, session_id, sender, user_input, endpoint_engine, expires_at))
+                    correlation_id, timestamp_utc, session_id, sender, declared_identity, resolved_identity,
+                    user_input, endpoint_engine, delivery_status, expires_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'en_curso', %s)
+            """, (correlation_id, now_ts, session_id, sender, declared_identity, resolved_identity, user_input, endpoint_engine, expires_at))
         return True
     except Exception as e:
         log.warning("Fallo al registrar entrada en avatar_turn_audit: %s", e)
@@ -453,8 +495,8 @@ def get_audit_bitacora(limit: int = 50) -> List[Dict[str, Any]]:
     """
     try:
         rows = db.q("""
-            SELECT correlation_id, timestamp_utc, session_id, sender, user_input,
-                   agent_reply, endpoint_engine, delivery_status, error_code, latency_ms, expires_at
+            SELECT correlation_id, timestamp_utc, session_id, sender, declared_identity, resolved_identity,
+                   user_input, agent_reply, endpoint_engine, delivery_status, error_code, latency_ms, expires_at
             FROM avatar_turn_audit
             ORDER BY timestamp_utc DESC
             LIMIT %s
@@ -466,6 +508,8 @@ def get_audit_bitacora(limit: int = 50) -> List[Dict[str, Any]]:
                 "timestamp_utc": str(r.get("timestamp_utc")),
                 "session_id": r.get("session_id"),
                 "sender": r.get("sender"),
+                "declared_identity": r.get("declared_identity"),
+                "resolved_identity": r.get("resolved_identity"),
                 "user_input": r.get("user_input"),
                 "agent_reply": r.get("agent_reply"),
                 "endpoint_engine": r.get("endpoint_engine"),
@@ -478,6 +522,188 @@ def get_audit_bitacora(limit: int = 50) -> List[Dict[str, Any]]:
     except Exception as e:
         log.warning("Fallo al consultar avatar_turn_audit: %s", e)
         return []
+
+
+def issue_turn_proof(
+    trusted_session: Dict[str, Any],
+    user_message: str,
+    client_info: Optional[Dict[str, Any]] = None,
+    ttl_seconds: int = 60
+) -> Optional[Dict[str, Any]]:
+    """
+    B1 / B4 — Emite un token efímero de verificación de 192 bits (un solo uso, TTL 60 s)
+    ligado criptográficamente al sha256 del mensaje exacto del turno y a la ficha resuelta
+    en el servidor. Permite a Margarette verificar identidad contra el servidor sin ver
+    la Server Key ni confiar en bloques redactados en el texto.
+    """
+    if not trusted_session or not trusted_session.get("subject_id"):
+        return None
+
+    _ensure_turn_schema()
+    turn_proof_id = secrets.token_hex(24)  # 24 bytes = 192 bits (48 caracteres hex)
+    msg_sha256 = hashlib.sha256((user_message or "").encode("utf-8")).hexdigest()
+    now_dt = _now_utc()
+    issued_iso = now_dt.isoformat()
+    expires_iso = (now_dt + timedelta(seconds=int(ttl_seconds))).isoformat()
+
+    s_id = str(trusted_session.get("subject_id"))
+    s_role = str(trusted_session.get("role") or "tutor").strip().lower()
+    s_disp = str(trusted_session.get("display_name") or "Usuario").strip()
+    is_harryt_staff = "harryt" in s_disp.lower() or "harryt" in s_id.lower()
+    cargo = trusted_session.get("cargo") or (
+        "Fundador & Director General" if (s_role in ("staff", "staff_admin", "admin") and is_harryt_staff)
+        else ("Personal Institucional" if s_role in ("staff", "staff_admin", "admin") else None)
+    )
+
+    m_list = (client_info.get("mascotas") if isinstance(client_info, dict) else None) or trusted_session.get("pets") or []
+    a_list = (client_info.get("active_appointments") if isinstance(client_info, dict) else None) or []
+
+    mascotas_clean = [
+        {
+            "id": m.get("id"),
+            "nombre": m.get("nombre"),
+            "especie": m.get("especie"),
+            "raza": m.get("raza"),
+            "notas": m.get("notas") or m.get("alergias") or m.get("notas_relevantes")
+        }
+        for m in m_list if isinstance(m, dict)
+    ]
+    citas_clean = [
+        {
+            "id": a.get("id"),
+            "codigo": a.get("codigo"),
+            "area": a.get("area"),
+            "fecha_hora": str(a.get("fecha_hora")),
+            "mascota": a.get("mascota_nombre") or a.get("mascota")
+        }
+        for a in a_list if isinstance(a, dict)
+    ]
+
+    try:
+        db.execute("""
+            INSERT INTO avatar_turn_proofs (
+                turn_proof_id, subject_id, role, display_name, cargo,
+                mascotas_json, citas_json, msg_sha256, issued_at, expires_at, consumed_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL)
+        """, (
+            turn_proof_id,
+            s_id,
+            s_role,
+            s_disp,
+            cargo,
+            json.dumps(mascotas_clean, ensure_ascii=False),
+            json.dumps(citas_clean, ensure_ascii=False),
+            msg_sha256,
+            issued_iso,
+            expires_iso
+        ))
+        return {
+            "turn_proof_id": turn_proof_id,
+            "bits": 192,
+            "msg_sha256": msg_sha256,
+            "issued_at": issued_iso,
+            "expires_at": expires_iso
+        }
+    except Exception as e:
+        log.error("Error emitiendo avatar_turn_proof: %s", e)
+        return None
+
+
+def verify_and_consume_turn_proof(
+    turn_proof_id: str,
+    expected_msg_sha256: Optional[str] = None,
+    expected_message: Optional[str] = None
+) -> Tuple[int, Dict[str, Any]]:
+    """
+    A1 / B2 / B3 / B4 — Verifica y consume atómicamente (un solo uso) un turn_proof_id.
+    - Inexistente / ya consumido / caducado (>60s) -> (404, {"verified": False, ...})
+    - Ligadura de mensaje no coincide -> (403, {"verified": False, "reason": "message_mismatch"})
+    - Válido -> (200, {"verified": True, ..., "msg_sha256": ...})
+    """
+    tid = str(turn_proof_id or "").strip()
+    if not tid or len(tid) > 128:
+        return 404, {"verified": False, "reason": "not_found"}
+
+    with _TURN_PROOF_LOCK:
+        _ensure_turn_schema()
+        try:
+            row = db.q(
+                """SELECT turn_proof_id, subject_id, role, display_name, cargo,
+                          mascotas_json, citas_json, msg_sha256, issued_at, expires_at, consumed_at
+                   FROM avatar_turn_proofs
+                   WHERE turn_proof_id=%s
+                   LIMIT 1""",
+                (tid,),
+                one=True
+            )
+        except Exception as e:
+            log.error("Error consultando avatar_turn_proofs: %s", e)
+            return 404, {"verified": False, "reason": "not_found"}
+
+        if not row:
+            return 404, {"verified": False, "reason": "not_found"}
+
+        if row.get("consumed_at") is not None and str(row.get("consumed_at")).strip() != "":
+            return 404, {"verified": False, "reason": "already_consumed"}
+
+        # Validar caducidad (TTL 60s)
+        now_dt = _now_utc()
+        exp_raw = row.get("expires_at")
+        exp_dt = None
+        if isinstance(exp_raw, datetime):
+            exp_dt = exp_raw if exp_raw.tzinfo else exp_raw.replace(tzinfo=timezone.utc)
+        elif exp_raw:
+            try:
+                s_exp = str(exp_raw).replace("Z", "+00:00")
+                exp_dt = datetime.fromisoformat(s_exp)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                exp_dt = None
+
+        if exp_dt is None or now_dt > exp_dt:
+            return 404, {"verified": False, "reason": "expired"}
+
+        stored_sha = str(row.get("msg_sha256") or "").strip().lower()
+        check_sha = expected_msg_sha256
+        if expected_message is not None and not check_sha:
+            check_sha = hashlib.sha256(str(expected_message).encode("utf-8")).hexdigest()
+        if check_sha:
+            if not hmac.compare_digest(str(check_sha).strip().lower(), stored_sha):
+                return 403, {"verified": False, "reason": "message_mismatch"}
+
+        # Consumo atómico de un solo uso
+        try:
+            db.execute(
+                "UPDATE avatar_turn_proofs SET consumed_at=%s WHERE turn_proof_id=%s AND consumed_at IS NULL",
+                (now_dt.isoformat(), tid)
+            )
+        except Exception as e:
+            log.error("Error consumiendo turn_proof_id: %s", e)
+            return 404, {"verified": False, "reason": "consume_error"}
+
+        try:
+            mascotas = json.loads(row.get("mascotas_json") or "[]")
+        except Exception:
+            mascotas = []
+        try:
+            citas = json.loads(row.get("citas_json") or "[]")
+        except Exception:
+            citas = []
+
+        return 200, {
+            "verified": True,
+            "turn_proof_id": tid,
+            "subject_id": row.get("subject_id"),
+            "role": row.get("role"),
+            "display_name": row.get("display_name"),
+            "cargo": row.get("cargo"),
+            "mascotas": mascotas,
+            "citas_activas": citas,
+            "msg_sha256": stored_sha,
+            "issued_at": str(row.get("issued_at")),
+            "expires_at": str(row.get("expires_at"))
+        }
 
 
 def purge_expired_audit_records() -> int:

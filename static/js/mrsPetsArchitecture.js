@@ -420,7 +420,7 @@ class MrsPetsArchitectureEngine {
     const avatarTitle = 'Leia 🎀 • Concierge VIP';
     const headerTitle = 'Leia 🎀';
     const headerBadge = 'Concierge VIP';
-    const initialGreeting = `¡Hola! Soy <strong style="color:#fef08a !important;">Leia 🎀</strong>, Concierge VIP de <strong>Mrs. Pets</strong> (Avenida 2 El Milagro).<br><br>Estoy a tu entera disposición para consentir a tu consentido(a) y coordinar turnos de <strong>Grooming Spa</strong> (con hidratación botánica de pulpejos siempre incluida 🐾), <strong>Clínica Veterinaria IDEXX</strong> y <strong>Hotel VIP 5★</strong>. ¿En qué podemos apoyarte hoy? ✨🐾`;
+    const initialGreeting = `¡Hola! Le saluda <strong style="color:#fef08a !important;">Leia 🎀</strong>, de <strong>Mrs. Pets</strong> (Avenida 2 El Milagro).<br><br>Estoy a su entera disposición para atender a su consentido príncipe o princesa con total calidez. ¿En qué podemos apoyarle hoy? ✨🐾`;
     const inputPlaceholder = 'Escribe a Leia (Concierge VIP)...';
 
     widget.innerHTML = `
@@ -473,9 +473,6 @@ class MrsPetsArchitectureEngine {
         <div id="leia-chat-messages" style="padding:14px; max-height:280px; overflow-y:auto; font-size:0.88rem; display:flex; flex-direction:column; gap:10px; scrollbar-width:thin; color:#ffffff !important;">
           <div class="leia-client-bot-bubble" style="background:#1e293b !important; color:#ffffff !important; padding:12px 14px; border-radius:14px 14px 14px 2px; border:1px solid rgba(251,191,36,0.35); line-height:1.5;">
             <span style="color:#ffffff !important;">${initialGreeting}</span>
-            <div style="margin-top:10px; display:flex; gap:6px; flex-wrap:wrap;">
-              <button type="button" onclick="mrsPetsArch.sendLeiaQuickPrompt('Deseo hacer una reserva')" style="background:linear-gradient(135deg, #10b981, #059669); color:#ffffff !important; font-weight:800; font-size:0.8rem; padding:8px 14px; border-radius:10px; border:none; cursor:pointer; box-shadow:0 3px 10px rgba(16,185,129,0.35);">📅 Deseo hacer una reserva</button>
-            </div>
           </div>
         </div>
 
@@ -486,14 +483,8 @@ class MrsPetsArchitectureEngine {
           <button type="button" class="stop-voice-btn" onclick="mrsPetsArch.stopVoiceInteraction()">Finalizar audio</button>
         </div>
 
-        <!-- QUICK PROMPT PILLS -->
-        <div id="leia-quick-pills-container" style="padding:8px 12px; background:#080d1a; border-top:1px solid rgba(255,255,255,0.07); display:flex; gap:6px; overflow-x:auto; white-space:nowrap; scrollbar-width:none;">
-          <button type="button" class="btn btn-sm" onclick="mrsPetsArch.sendLeiaQuickPrompt('Deseo hacer una reserva')" style="padding:4px 12px; font-size:0.75rem; border-radius:12px; background:linear-gradient(135deg, rgba(16,185,129,0.35), rgba(16,185,129,0.18)); border:1.5px solid #10b981; color:#34d399; font-weight:800; cursor:pointer; flex-shrink:0; box-shadow:0 0 8px rgba(16,185,129,0.3);">📅 Deseo hacer una reserva</button>
-          <button type="button" class="btn btn-sm" onclick="mrsPetsArch.sendLeiaQuickPrompt('✂️ Grooming Spa')" style="padding:4px 9px; font-size:0.72rem; border-radius:12px; background:rgba(168,85,247,0.18); border:1px solid #a855f7; color:#e9d5ff; cursor:pointer; flex-shrink:0;">✂️ Grooming Spa (4 cupos/h)</button>
-          <button type="button" class="btn btn-sm" onclick="mrsPetsArch.sendLeiaQuickPrompt('🩺 Clínica Médica')" style="padding:4px 9px; font-size:0.72rem; border-radius:12px; background:rgba(56,189,248,0.18); border:1px solid #38bdf8; color:#bae6fd; cursor:pointer; flex-shrink:0;">🩺 Clínica Médica</button>
-          <button type="button" class="btn btn-sm" onclick="mrsPetsArch.sendLeiaQuickPrompt('🏨 Hotel VIP 5★')" style="padding:4px 9px; font-size:0.72rem; border-radius:12px; background:rgba(245,158,11,0.18); border:1px solid #f59e0b; color:#fde68a; cursor:pointer; flex-shrink:0;">🏨 Hotel VIP 5★</button>
-          <button type="button" class="btn btn-sm" onclick="mrsPetsArch.sendLeiaQuickPrompt('🛍️ Boutique Tienda')" style="padding:4px 9px; font-size:0.72rem; border-radius:12px; background:rgba(236,72,153,0.18); border:1px solid #ec4899; color:#fbcfe8; cursor:pointer; flex-shrink:0;">🛍️ Boutique Tienda</button>
-          <button type="button" class="btn btn-sm" onclick="mrsPetsArch.sendLeiaQuickPrompt('🤝 Hablar con Administración')" style="padding:4px 9px; font-size:0.72rem; border-radius:12px; background:rgba(234,179,8,0.2); border:1px solid #eab308; color:#fde047; cursor:pointer; flex-shrink:0;">🤝 Hablar con Administración</button>
+        <!-- QUICK PROMPT PILLS (Ocultas para preservar conducción limpia del avatar) -->
+        <div id="leia-quick-pills-container" style="display:none !important; padding:8px 12px; background:#080d1a; border-top:1px solid rgba(255,255,255,0.07); gap:6px; overflow-x:auto; white-space:nowrap; scrollbar-width:none;">
         </div>
 
         <!-- BARRA DE ACCIONES MULTIMEDIA: FOTO, AUDIO, DOC & RESERVA/CALENDARIO -->

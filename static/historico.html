@@ -646,6 +646,9 @@
       
       <div class="header-actions">
         <span class="badge-ro"><i data-lucide="shield-check" style="width:13px; height:13px;"></i> Solo Lectura</span>
+        <button id="btnPerfilConsumo" class="btn btn-secondary" onclick="togglePerfilConsumoModal()" style="border-color:rgba(212,175,55,0.4); color:var(--gold-primary);">
+          <i data-lucide="user-check" style="width:14px; height:14px;"></i> Perfil de Consumo
+        </button>
         <button id="btnRefresh" class="btn btn-secondary" onclick="cargarHistorico()">
           <i data-lucide="refresh-cw" id="iconRefresh" style="width:14px; height:14px;"></i> Refrescar
         </button>
@@ -658,6 +661,38 @@
 
   <!-- Main Container -->
   <main class="container">
+
+    <!-- SECCIÓN: Vista de Perfil de Consumo por Cliente (Punto 4.5) -->
+    <div id="perfilConsumoCard" style="display:none; background:var(--bg-surface); border:1px solid var(--gold-primary); border-radius:12px; padding:1.25rem; margin-bottom:1.5rem;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem; border-bottom:1px solid rgba(255,255,255,0.08); padding-bottom:0.75rem;">
+        <h3 style="color:#FFF; font-size:1.1rem; display:flex; align-items:center; gap:0.5rem; margin:0;">
+          👑 Perfil de Consumo por Cliente <span style="font-size:0.7rem; background:rgba(212,175,55,0.15); color:var(--gold-primary); padding:2px 8px; border-radius:10px; font-weight:700;">Solo Lectura Staff</span>
+        </h3>
+        <button type="button" onclick="togglePerfilConsumoModal()" style="background:none; border:none; color:#cbd5e1; font-size:1.2rem; cursor:pointer;">&times;</button>
+      </div>
+      <div style="display:flex; gap:10px; margin-bottom:1rem;">
+        <input type="text" id="perfilClienteInput" class="search-input" placeholder="Nombre del cliente o tutor (ej. Sofía Rodríguez)..." style="flex:1;" onkeydown="if(event.key==='Enter') consultarPerfilConsumo();">
+        <button type="button" class="btn btn-primary" onclick="consultarPerfilConsumo()" style="background:linear-gradient(135deg, var(--gold-primary), #B38F2B); color:#000; font-weight:800; border:none; border-radius:8px; padding:0 1.25rem; cursor:pointer;">
+          Consultar
+        </button>
+      </div>
+      <div id="perfilResultados" style="display:none;">
+        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:1rem; margin-bottom:1rem;">
+          <div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.9rem;">
+            <div style="font-size:0.75rem; color:var(--text-muted);">📊 Frecuencia de Visitas</div>
+            <div id="perfilFrecuencia" style="font-size:1.4rem; font-weight:800; color:#FFF; margin-top:4px;">0</div>
+          </div>
+          <div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.9rem;">
+            <div style="font-size:0.75rem; color:var(--text-muted);">✂️ Servicios Preferidos</div>
+            <div id="perfilServicios" style="font-size:0.85rem; font-weight:700; color:var(--gold-primary); margin-top:4px;">—</div>
+          </div>
+          <div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.9rem;">
+            <div style="font-size:0.75rem; color:var(--text-muted);">💰 Gasto Acumulado Estimado</div>
+            <div id="perfilGasto" style="font-size:1.4rem; font-weight:800; color:#34D399; margin-top:4px;">$0.00 USD</div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- Hero / Title Banner -->
     <div class="hero-banner">
@@ -801,6 +836,37 @@
     // Variables de estado
     let rawConsultas = [];
     let currentFiltered = [];
+
+    function togglePerfilConsumoModal() {
+      const card = document.getElementById('perfilConsumoCard');
+      if (card) {
+        const isVis = card.style.display !== 'none';
+        card.style.display = isVis ? 'none' : 'block';
+        if (!isVis) {
+          const inp = document.getElementById('perfilClienteInput');
+          if (inp) inp.focus();
+        }
+      }
+    }
+
+    async function consultarPerfilConsumo() {
+      const clientName = (document.getElementById('perfilClienteInput') || {}).value?.trim() || '';
+      if (!clientName) return;
+      const resDiv = document.getElementById('perfilResultados');
+      try {
+        const resp = await fetch('/api/v1/historico/perfil-consumo?solicitante=' + encodeURIComponent(clientName));
+        const data = await resp.json();
+        if (resDiv) {
+          resDiv.style.display = 'block';
+          document.getElementById('perfilFrecuencia').textContent = `${data.frecuencia_visitas || 0} visitas`;
+          const servs = (data.servicios_preferidos || []).map(s => `${s.servicio} (${s.conteo})`).join(', ') || 'Ninguno detectado';
+          document.getElementById('perfilServicios').textContent = servs;
+          document.getElementById('perfilGasto').textContent = `$${Number(data.gasto_acumulado_usd || 0).toFixed(2)} USD`;
+        }
+      } catch (e) {
+        console.error('Error consultando perfil de consumo:', e);
+      }
+    }
 
     // Función principal para cargar datos de la API
     async function cargarHistorico() {
