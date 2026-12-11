@@ -3301,17 +3301,18 @@ def build_honest_fallback_message(user_name: str = "", pet_name: str = "", reaso
 
 async def _execute_teamily_channel(
     msg: str,
-    session_id: str,
+    session_id: Optional[str] = None,
     is_customer: bool = True,
     timeout_sec: float = DEFAULT_AGENT_TIMEOUT_SEC,
     board_id: Optional[str] = None,
     allow_retry: bool = True,
     context: Optional[Dict[str, Any]] = None,
-    identity_directive: Optional[Dict[str, Any]] = None
+    identity_directive: Optional[Dict[str, Any]] = None,
+    verified_sub: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Canal 1 Independiente: Teamily Live API (Margarette Gerente de Planta @9000408632300095).
-    - Hilo único por cliente (aislamiento de datos estricto sin mezclar board compartido)
+    - Hilo único por sub verificado (aislamiento estricto de datos sin mezclar board compartido)
     - Medición de latencia real
     - Forzamiento estricto de timeout (45s base)
     - 1 reintento automático a los 3s para fallos transitorios (Debilidad 2)
@@ -3336,6 +3337,7 @@ async def _execute_teamily_channel(
         req = TeamilyGeoARequest(
             input=teamily_input,
             session_id=session_id,
+            verified_sub=verified_sub,
             is_customer=is_customer,
             timeout=timeout_sec,
             context=context,
@@ -3364,6 +3366,7 @@ async def _execute_teamily_channel(
                 "reply": clean_reply,
                 "raw_endpoint_reply": res.response_text,
                 "teamily_thread_id": tm_thread,
+                "sent_thread_ref": getattr(res, "sent_thread_ref", None),
                 "agent": "margaret",
                 "agent_name": f"Margarette (Gerente de Planta • @{MARGARETTE_TEAMILY_USER_ID})",
                 "model_used": "teamily-volturi",
@@ -3384,7 +3387,8 @@ async def _execute_teamily_channel(
                     board_id=board_id,
                     allow_retry=False,
                     context=context,
-                    identity_directive=identity_directive
+                    identity_directive=identity_directive,
+                    verified_sub=verified_sub
                 )
             return {
                 "success": False,
@@ -3410,7 +3414,8 @@ async def _execute_teamily_channel(
                 board_id=board_id,
                 allow_retry=False,
                 context=context,
-                identity_directive=identity_directive
+                identity_directive=identity_directive,
+                verified_sub=verified_sub
             )
         return {
             "success": False,
@@ -3438,7 +3443,8 @@ async def _execute_teamily_channel(
                 board_id=board_id,
                 allow_retry=False,
                 context=context,
-                identity_directive=identity_directive
+                identity_directive=identity_directive,
+                verified_sub=verified_sub
             )
         return {
             "success": False,
@@ -3559,7 +3565,7 @@ async def _execute_gemini_channel(
 
 async def orchestrate_dual_ai_chat(
     msg: str,
-    session_id: str,
+    session_id: Optional[str] = None,
     is_customer: bool = True,
     primary_engine: str = "teamily",
     timeout_sec: float = 45.0,
@@ -3567,7 +3573,8 @@ async def orchestrate_dual_ai_chat(
     requested_agent: str = "margaret",
     board_id: Optional[str] = None,
     context: Optional[Dict[str, Any]] = None,
-    identity_directive: Optional[Dict[str, Any]] = None
+    identity_directive: Optional[Dict[str, Any]] = None,
+    verified_sub: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Orquesta los dos canales independientes de IA (Teamily y Gemini)
@@ -3597,7 +3604,8 @@ async def orchestrate_dual_ai_chat(
             timeout_sec=timeout_sec,
             board_id=board_id,
             context=context,
-            identity_directive=identity_directive
+            identity_directive=identity_directive,
+            verified_sub=verified_sub
         )
         should_failover = False
         if not res.get("success") or not res.get("reply"):
@@ -3661,7 +3669,8 @@ async def orchestrate_dual_ai_chat(
                 timeout_sec=max(timeout_sec, 6.0),
                 board_id=board_id,
                 context=context,
-                identity_directive=identity_directive
+                identity_directive=identity_directive,
+                verified_sub=verified_sub
             )
 
     reply_text = res.get("reply") if res else ""
@@ -3718,6 +3727,7 @@ async def orchestrate_dual_ai_chat(
         "reply": reply_text,
         "raw_endpoint_reply": res.get("raw_endpoint_reply") if isinstance(res, dict) else None,
         "teamily_thread_id": res.get("teamily_thread_id") if isinstance(res, dict) else None,
+        "sent_thread_ref": res.get("sent_thread_ref") if isinstance(res, dict) else None,
         "agent": responder_agent,
         "agent_name": responder_name,
         "model_used": model_used,
@@ -8488,6 +8498,43 @@ async def teamily_chat(request: Request):
         import sessionSecurity
         from receptionBridge import sanitize_visible_response, assemble_avatar_prompt
         raw_user_msg = str(msg or "").strip()
+
+        # SEGURIDAD HILO: El thread_id nunca se acepta desde el cliente/navegador.
+        # Si llega en body, query o headers, se ignora y se registra el intento en auditoría y log.
+        client_proposed_thread_id = (
+            body.pop("thread_id", None)
+            or body.pop("threadId", None)
+            or request.query_params.get("thread_id")
+            or request.query_params.get("threadId")
+            or request.headers.get("x-thread-id")
+            or request.headers.get("X-Thread-Id")
+        )
+        if client_proposed_thread_id and str(client_proposed_thread_id).strip():
+            attempted_th = str(client_proposed_thread_id).strip()
+            req_ip = request.client.host if request.client else ""
+            req_ua = request.headers.get("user-agent", "")
+            sessionSecurity.log_audit_event(
+                action="client_thread_id_ignored",
+                result="denied",
+                session_id=session_id,
+                resource_type="thread_id",
+                resource_id=attempted_th[:64],
+                ip=req_ip,
+                user_agent=req_ua
+            )
+            log.warning(json.dumps({
+                "event": "client_thread_id_ignored",
+                "attempted_thread_id": attempted_th[:64],
+                "session_id": session_id,
+                "ip": req_ip
+            }))
+
+        incoming_id_token = (
+            request.headers.get("x-mp-identity-token")
+            or request.headers.get("X-MP-Identity-Token")
+            or body.pop("id_token", None)
+        )
+
         decl_rejected, body, clean_msg = sessionSecurity.check_and_reject_identity_declaration(request, body)
         declared_identity_val = raw_user_msg if decl_rejected else None
         msg = clean_msg
@@ -8536,8 +8583,51 @@ async def teamily_chat(request: Request):
                         jti=jti,
                         host_iss="mrspets-portal",
                         host_aud=request.headers.get("host", "avatar"),
-                        thread_id=body.get("thread_id") or body.get("sessionId")
+                        thread_id=session_id
                     )
+
+        # Validación obligatoria si llegó un id_token explícito (fail-closed ante firma alterada o vencida)
+        inc_id_token_ok = False
+        inc_id_claims = None
+        if incoming_id_token is not None and str(incoming_id_token).strip():
+            inc_id_token_ok, inc_id_claims, inc_id_reason = sessionSecurity.verify_identity_id_token(str(incoming_id_token))
+            if not inc_id_token_ok:
+                is_jwt_valid = False
+                trusted_session = None
+                jwt_reason = inc_id_reason
+                sessionSecurity.log_audit_event(
+                    action="id_token_rejected",
+                    result="denied",
+                    session_id=session_id,
+                    resource_type="id_token",
+                    resource_id=str(inc_id_reason)[:64],
+                    ip=request.client.host if request.client else "",
+                    user_agent=request.headers.get("user-agent", "")
+                )
+                sessionSecurity.log_avatar_degradation(
+                    reason=inc_id_reason,
+                    jti=jti,
+                    host_iss="mrspets-portal",
+                    host_aud=request.headers.get("host", "avatar"),
+                    thread_id=session_id
+                )
+            elif is_jwt_valid and trusted_session and str(inc_id_claims.get("sub")) != str(trusted_session.get("subject_id")):
+                is_jwt_valid = False
+                trusted_session = None
+                jwt_reason = "sub_mismatch"
+                inc_id_token_ok = False
+                inc_id_claims = None
+            elif not is_jwt_valid and isinstance(inc_id_claims, dict):
+                inc_role = "staff" if inc_id_claims.get("role") == "staff" else "tutor"
+                trusted_session = {
+                    "subject_id": str(inc_id_claims["sub"]),
+                    "role": inc_role,
+                    "display_name": str(inc_id_claims["display_name"]),
+                    "pets": [{"nombre": p} for p in (inc_id_claims.get("pets") or [])],
+                    "auth_level": "staff_authenticated" if inc_role == "staff" else "client_verified",
+                }
+                is_jwt_valid = True
+                jwt_reason = "ok"
 
         if is_jwt_valid and trusted_session:
             subject_id = trusted_session["subject_id"]
@@ -8606,22 +8696,41 @@ async def teamily_chat(request: Request):
             client_info = cached_ctx["client_info"]
             hilo_in = cached_ctx.get("hilo") or hilo_in
 
-        # Bloque 1.4 & 1.5: La memoria de conversación se indexa por (subject_id, thread_id)
-        subj_key = subject_id or f"anon_{session_id}"
-        th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=body.get("thread_id") or body.get("sessionId"))
-
-        # BLOQUE 7.5: Memoria indexada estrictamente por (subject_id, thread_id)
-        conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
-
-        # IDENTIDAD FIRMADA EN EL MENSAJE (HMAC-SHA256 con IDENTITY_SIGNING_KEY, TTL <= 120 s)
-        # Se emite únicamente si existe sesión firmada válida en este turno; caduca con el turno.
+        # ORDEN OBLIGATORIO: IDENTIDAD PRIMERO (id_token validado con IDENTITY_SIGNING_KEY), HILO DESPUÉS.
+        # La clave de persistencia de hilo en verified_user_threads es EXCLUSIVAMENTE el sub del id_token validado.
+        # Si id_token falta, está vencido o la firma no cuadra: verified_sub = None -> hilo efímero, sin persistencia.
         id_token_val = None
+        verified_sub = None
         if is_jwt_valid and trusted_session:
-            id_token_val = sessionSecurity.issue_identity_id_token(
-                trusted_session=trusted_session,
-                client_info=client_info,
-                ttl_seconds=120
-            )
+            if incoming_id_token and inc_id_token_ok:
+                id_token_val = str(incoming_id_token).strip()
+            else:
+                id_token_val = sessionSecurity.issue_identity_id_token(
+                    trusted_session=trusted_session,
+                    client_info=client_info,
+                    ttl_seconds=120
+                )
+            if id_token_val:
+                ok_id, id_claims, _id_reason = sessionSecurity.verify_identity_id_token(id_token_val)
+                if ok_id and isinstance(id_claims, dict) and id_claims.get("sub"):
+                    verified_sub = str(id_claims["sub"]).strip()
+                else:
+                    id_token_val = None
+                    verified_sub = None
+
+        # Hilo interno del portal: NUNCA acepta thread_id ni sessionId del cliente.
+        if verified_sub:
+            subj_key = verified_sub
+            th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=None)
+            conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
+        elif is_jwt_valid and subject_id:
+            subj_key = str(subject_id)
+            th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=None)
+            conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
+        else:
+            subj_key = f"ephem_{uuid.uuid4().hex[:12]}"
+            th_id = f"ephem_{uuid.uuid4().hex[:12]}"
+            conv_memory = []
 
         # Ensamblado estricto: solo viaja id_token (sin ficha, nombre, cargo, mascota, URL ni clave)
         teamily_msg = assemble_avatar_prompt(
@@ -8653,10 +8762,11 @@ async def teamily_chat(request: Request):
             resolved_identity=(u_name if (is_jwt_valid and trusted_session) else None)
         )
 
-        # 3. Orquestación Dual con Canales Independientes (respeta Primario, Respaldo y Timeout)
+        # 3. Orquestación Dual con Canales Independientes (session_id=None; hilo atado solo a verified_sub)
         orch = await orchestrate_dual_ai_chat(
             msg=teamily_msg,
-            session_id=th_id,
+            session_id=None,
+            verified_sub=verified_sub,
             is_customer=is_customer,
             primary_engine=primary_engine,
             timeout_sec=timeout_sec,
@@ -8743,15 +8853,16 @@ async def teamily_chat(request: Request):
                 agent_health_tracker.reset_session_failures(session_id)
                 agent_health_tracker.record_check_result(ok=True, latency_ms=call_latency_ms)
 
-        # BLOQUE 7: Registrar el turno en la memoria compartida (eco bidireccional)
-        sessionSecurity.record_conversation_memory(subj_key, th_id, "user", msg)
-        sessionSecurity.record_conversation_memory(subj_key, th_id, "avatar", res_text)
+        # BLOQUE 7: Registrar el turno en la memoria compartida SOLO si la identidad está verificada
+        if verified_sub or (is_jwt_valid and subject_id):
+            sessionSecurity.record_conversation_memory(subj_key, th_id, "user", msg)
+            sessionSecurity.record_conversation_memory(subj_key, th_id, "avatar", res_text)
 
         # Bloque 3.2: Descartar metadatos técnicos en el payload del frontend.
         # Metadatos van a logs del servidor, no a la respuesta HTTP al cliente.
         log.info(
-            "Avatar Chat Turno Completado | session_id=%s, thread_id=%s, agent=%s, latency=%.2fms, active_channel=%s",
-            session_id, th_id, responder_agent, call_latency_ms, orch.get("active_channel")
+            "Avatar Chat Turno Completado | session_id=%s, thread_id=%s, teamily_thread_id=%s, sent_thread_ref=%s, agent=%s, latency=%.2fms, active_channel=%s",
+            session_id, th_id, orch.get("teamily_thread_id"), orch.get("sent_thread_ref"), responder_agent, call_latency_ms, orch.get("active_channel")
         )
 
         out_response = {

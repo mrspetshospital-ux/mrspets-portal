@@ -160,5 +160,151 @@ class TestAvatarTurnAudit(unittest.TestCase):
             else:
                 os.environ.pop("IDENTITY_SIGNING_KEY", None)
 
+    def test_verified_thread_persistence_isolation_and_client_thread_rejection(self):
+        """
+        Verifica:
+        1. ThreadRef usa estrictamente 'id' (nunca 'thread_id').
+        2. Persistencia atada exclusivamente al sub del id_token validado con IDENTITY_SIGNING_KEY.
+        3. Aislamiento estricto entre dos sub distintos.
+        4. id_token alterado/vencido -> anónimo, 0 filas creadas en verified_user_threads.
+        5. thread_id propuesto por cliente -> ignorado y registrado en audit_log ('client_thread_id_ignored').
+        """
+        import time
+        from unittest.mock import patch
+        import db
+        from teamilyClient import (
+            TeamilyGeoARequest,
+            TeamilyGeoAResponse,
+            TeamilyThreadConfig,
+            get_verified_user_thread_id,
+            save_verified_user_thread_id,
+        )
+
+        # 1. TeamilyThreadConfig y TeamilyGeoARequest usan "id" en ThreadRef
+        cfg = TeamilyThreadConfig(mode="continue", thread_id="th-real-001").to_dict()
+        self.assertEqual(cfg, {"mode": "continue", "id": "th-real-001"})
+        self.assertNotIn("thread_id", cfg)
+
+        orig_key = os.environ.get("IDENTITY_SIGNING_KEY")
+        test_key = "test_verified_thread_hmac_key_isolated_776655"
+        sent_payloads = []
+        fake_thread_counter = {"n": 0}
+
+        def _fake_send_message(req_obj, endpoint_override=None, server_key_override=None, defer_poll=False):
+            p = req_obj.to_payload()
+            sent_payloads.append({
+                "verified_sub": req_obj.verified_sub,
+                "session_id": req_obj.session_id,
+                "thread": dict(p["thread"]),
+            })
+            th_ref = p["thread"]
+            if th_ref.get("mode") == "continue" and th_ref.get("id"):
+                returned_tid = th_ref["id"]
+            else:
+                fake_thread_counter["n"] += 1
+                returned_tid = f"tmly-real-thread-{fake_thread_counter['n']}"
+            if req_obj.verified_sub:
+                save_verified_user_thread_id(req_obj.verified_sub, returned_tid)
+            return TeamilyGeoAResponse(
+                status_code=200,
+                success=True,
+                response_text=f"Respuesta mock en {returned_tid}",
+                data={"thread_id": returned_tid, "output": {"text": f"Respuesta mock en {returned_tid}"}},
+                raw_body="{}",
+                latency_ms=10.0,
+                sent_thread_ref=dict(th_ref),
+            )
+
+        try:
+            os.environ["IDENTITY_SIGNING_KEY"] = test_key
+            db.execute("DELETE FROM verified_user_threads")
+
+            with patch("server.teamily_geo_a_client.send_message", side_effect=_fake_send_message), \
+                 patch("historicoSheetsService.historico_service.append_consulta", return_value={"success": True, "status": "mocked"}):
+                # 2. Dos recargas (sessionId distintos) del mismo usuario verificado (Sofía sub=341)
+                tok_s1 = sessionSecurity.create_avatar_jwt(subject_id="341", role="tutor")
+                r1 = self.client.post(
+                    "/api/v1/avatar/chat",
+                    headers={"Authorization": f"Bearer {tok_s1}"},
+                    json={"agent_id": "margaret", "message": "Turno 1", "sessionId": "browser_reload_1"},
+                )
+                self.assertEqual(r1.status_code, 200)
+                t_sofia_1 = r1.json().get("teamily_thread_id")
+                self.assertEqual(sent_payloads[-1]["thread"], {"mode": "new"})
+                self.assertEqual(sent_payloads[-1]["verified_sub"], "341")
+                self.assertIsNone(sent_payloads[-1]["session_id"])
+
+                tok_s2 = sessionSecurity.create_avatar_jwt(subject_id="341", role="tutor")
+                r2 = self.client.post(
+                    "/api/v1/avatar/chat",
+                    headers={"Authorization": f"Bearer {tok_s2}"},
+                    json={"agent_id": "margaret", "message": "Turno 2", "sessionId": "browser_reload_2"},
+                )
+                self.assertEqual(r2.status_code, 200)
+                t_sofia_2 = r2.json().get("teamily_thread_id")
+                self.assertEqual(t_sofia_1, t_sofia_2)
+                self.assertEqual(sent_payloads[-1]["thread"], {"mode": "continue", "id": t_sofia_1})
+                self.assertEqual(get_verified_user_thread_id("341"), t_sofia_1)
+
+                # 3. Segundo usuario verificado distinto (Harryt sub=staff_harryt) -> hilo distinto
+                tok_h1 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+                rh = self.client.post(
+                    "/api/v1/avatar/chat",
+                    headers={"Authorization": f"Bearer {tok_h1}"},
+                    json={"agent_id": "margaret", "message": "Turno Harryt", "sessionId": "browser_harryt_1"},
+                )
+                self.assertEqual(rh.status_code, 200)
+                t_harryt = rh.json().get("teamily_thread_id")
+                self.assertNotEqual(t_harryt, t_sofia_1)
+                self.assertEqual(get_verified_user_thread_id("staff_harryt"), t_harryt)
+
+                # 4. Turno con id_token alterado -> anónimo, 0 filas nuevas en verified_user_threads
+                rows_before = db.q("SELECT sub, thread_id FROM verified_user_threads ORDER BY sub")
+                valid_id_tok = sessionSecurity.issue_identity_id_token(
+                    {"subject_id": "999_fake", "role": "tutor", "display_name": "Intruso", "pets": []},
+                    ttl_seconds=120,
+                    now_epoch=int(time.time()),
+                )
+                p_b64, s_b64 = valid_id_tok.split(".", 1)
+                tampered = f"{p_b64}.{s_b64[:-1]}{'A' if s_b64[-1] != 'A' else 'B'}"
+                r_bad = self.client.post(
+                    "/api/v1/avatar/chat",
+                    headers={"X-MP-Identity-Token": tampered},
+                    json={"agent_id": "margaret", "message": "Intento alterado", "sessionId": "sess_bad"},
+                )
+                self.assertEqual(r_bad.status_code, 200)
+                self.assertFalse(r_bad.json().get("verified"))
+                self.assertEqual(r_bad.json().get("auth_level"), "anonymous")
+                self.assertEqual(sent_payloads[-1]["thread"], {"mode": "new"})
+                self.assertIsNone(sent_payloads[-1]["verified_sub"])
+                rows_after = db.q("SELECT sub, thread_id FROM verified_user_threads ORDER BY sub")
+                self.assertEqual(rows_before, rows_after)
+
+                # 5. Cliente intenta enviar thread_id ajeno (el de Sofía) -> ignorado, auditado, no entra en hilo de Sofía
+                r_hijack = self.client.post(
+                    "/api/v1/avatar/chat",
+                    json={
+                        "agent_id": "margaret",
+                        "message": "Intento secuestro hilo",
+                        "thread_id": t_sofia_1,
+                        "sessionId": "sess_hijack",
+                    },
+                )
+                self.assertEqual(r_hijack.status_code, 200)
+                self.assertNotEqual(r_hijack.json().get("teamily_thread_id"), t_sofia_1)
+                self.assertEqual(sent_payloads[-1]["thread"], {"mode": "new"})
+                audit_rows = db.q(
+                    "SELECT action, result, resource_id FROM audit_log WHERE action='client_thread_id_ignored' AND resource_id=%s",
+                    (t_sofia_1,),
+                )
+                self.assertGreaterEqual(len(audit_rows), 1)
+                self.assertEqual(audit_rows[0]["result"], "denied")
+        finally:
+            db.execute("DELETE FROM verified_user_threads")
+            if orig_key is not None:
+                os.environ["IDENTITY_SIGNING_KEY"] = orig_key
+            else:
+                os.environ.pop("IDENTITY_SIGNING_KEY", None)
+
 if __name__ == "__main__":
     unittest.main()

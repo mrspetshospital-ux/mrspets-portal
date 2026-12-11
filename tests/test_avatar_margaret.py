@@ -303,7 +303,8 @@ class TestAvatarMargaret(unittest.TestCase):
         )
         payload_cust_2 = req_customer_2.to_payload()
         self.assertEqual(payload_cust_2["thread"]["mode"], "continue")
-        self.assertEqual(payload_cust_2["thread"]["thread_id"], "tmly_thread_abc_123")
+        self.assertEqual(payload_cust_2["thread"]["id"], "tmly_thread_abc_123")
+        self.assertNotIn("thread_id", payload_cust_2["thread"])
         self.assertNotIn("board_id", payload_cust_2)
 
     def test_14_independent_channels_and_dual_orchestration_governance(self):

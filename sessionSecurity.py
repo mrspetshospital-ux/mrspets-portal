@@ -398,6 +398,12 @@ def init_security_schema() -> bool:
         consumed_at TIMESTAMPTZ
     );
     CREATE INDEX IF NOT EXISTS ix_avatar_turn_proofs_exp ON avatar_turn_proofs(expires_at);
+
+    CREATE TABLE IF NOT EXISTS verified_user_threads (
+        sub TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     """
     try:
         for stmt in sql.strip().split(";"):
@@ -1871,10 +1877,10 @@ def get_conversation_memory(
         rows = db.q(
             """SELECT speaker, content, created_at FROM conversation_memory
                WHERE subject_id=%s AND thread_id=%s
-               ORDER BY created_at ASC LIMIT %s""",
+               ORDER BY created_at DESC LIMIT %s""",
             (str(subject_id), str(thread_id), limit)
         ) or []
-        return [dict(r) for r in rows]
+        return [dict(r) for r in reversed(rows)]
     except Exception as _e:
         log.warning("No se pudo leer conversation_memory: %s", _e)
         return []

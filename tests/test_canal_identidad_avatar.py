@@ -391,9 +391,12 @@ class TestCanalIdentidadAvatar(unittest.TestCase):
             }
         )
         self.assertEqual(resp.status_code, 200)
+        server_th_id = resp.json().get("thread_id")
+        # El servidor debe ignorar el thread_id propuesto por el cliente y usar el propio del sujeto
+        self.assertNotEqual(server_th_id, th_id)
 
-        # Validar persistencia en memoria compartida (accesible para Teamily)
-        mem = sessionSecurity.get_conversation_memory(subj, th_id)
+        # Validar persistencia en memoria compartida bajo el hilo asignado por el servidor
+        mem = sessionSecurity.get_conversation_memory(subj, server_th_id)
         user_turn_found = any(distinctive_user_msg in m.get("content", "") for m in mem)
         avatar_turn_found = any(m.get("speaker") == "avatar" for m in mem)
 
