@@ -375,6 +375,8 @@ def init_security_schema() -> bool:
         resolved_identity TEXT,
         user_input TEXT NOT NULL,
         agent_reply TEXT,
+        teamily_raw_body TEXT,
+        id_token_audit TEXT,
         endpoint_engine TEXT NOT NULL,
         delivery_status TEXT NOT NULL,
         error_code TEXT,
@@ -415,6 +417,8 @@ def init_security_schema() -> bool:
             "ALTER TABLE sessions ADD COLUMN subject_id TEXT",
             "ALTER TABLE avatar_turn_audit ADD COLUMN declared_identity TEXT",
             "ALTER TABLE avatar_turn_audit ADD COLUMN resolved_identity TEXT",
+            "ALTER TABLE avatar_turn_audit ADD COLUMN teamily_raw_body TEXT",
+            "ALTER TABLE avatar_turn_audit ADD COLUMN id_token_audit TEXT",
         ]:
             try:
                 db.execute(alter_stmt)
@@ -434,7 +438,8 @@ def record_turn_pre_call(
     user_input: str,
     endpoint_engine: str,
     declared_identity: Optional[str] = None,
-    resolved_identity: Optional[str] = None
+    resolved_identity: Optional[str] = None,
+    id_token_audit: Optional[str] = None
 ) -> bool:
     """
     D.1 & B5: Registra la fila de entrada en la bitácora con estado 'en_curso'
@@ -450,19 +455,20 @@ def record_turn_pre_call(
             db.execute("""
                 INSERT INTO avatar_turn_audit (
                     correlation_id, timestamp_utc, session_id, sender, declared_identity, resolved_identity,
-                    user_input, endpoint_engine, delivery_status, expires_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'en_curso', %s)
+                    user_input, id_token_audit, endpoint_engine, delivery_status, expires_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'en_curso', %s)
                 ON CONFLICT (correlation_id) DO UPDATE SET
                     delivery_status='en_curso', timestamp_utc=EXCLUDED.timestamp_utc,
-                    declared_identity=EXCLUDED.declared_identity, resolved_identity=EXCLUDED.resolved_identity
-            """, (correlation_id, now_ts, session_id, sender, declared_identity, resolved_identity, user_input, endpoint_engine, expires_at))
+                    declared_identity=EXCLUDED.declared_identity, resolved_identity=EXCLUDED.resolved_identity,
+                    id_token_audit=EXCLUDED.id_token_audit
+            """, (correlation_id, now_ts, session_id, sender, declared_identity, resolved_identity, user_input, id_token_audit, endpoint_engine, expires_at))
         else:
             db.execute("""
                 INSERT OR REPLACE INTO avatar_turn_audit (
                     correlation_id, timestamp_utc, session_id, sender, declared_identity, resolved_identity,
-                    user_input, endpoint_engine, delivery_status, expires_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'en_curso', %s)
-            """, (correlation_id, now_ts, session_id, sender, declared_identity, resolved_identity, user_input, endpoint_engine, expires_at))
+                    user_input, id_token_audit, endpoint_engine, delivery_status, expires_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'en_curso', %s)
+            """, (correlation_id, now_ts, session_id, sender, declared_identity, resolved_identity, user_input, id_token_audit, endpoint_engine, expires_at))
         return True
     except Exception as e:
         log.warning("Fallo al registrar entrada en avatar_turn_audit: %s", e)
@@ -474,21 +480,23 @@ def record_turn_post_call(
     agent_reply: Optional[str] = None,
     delivery_status: str = "completado",
     error_code: Optional[str] = None,
-    latency_ms: float = 0.0
+    latency_ms: float = 0.0,
+    teamily_raw_body: Optional[str] = None
 ) -> bool:
     """
     D.2: Actualiza la misma fila de la bitácora al recibir la respuesta,
-    con el texto exacto, latencia, estado final y código de error si lo hubo.
+    con el texto exacto, raw_body de Teamily, latencia, estado final y código de error si lo hubo.
     """
     try:
         db.execute("""
             UPDATE avatar_turn_audit SET
                 agent_reply = %s,
+                teamily_raw_body = %s,
                 delivery_status = %s,
                 error_code = %s,
                 latency_ms = %s
             WHERE correlation_id = %s
-        """, (agent_reply, delivery_status, error_code, latency_ms, correlation_id))
+        """, (agent_reply, teamily_raw_body, delivery_status, error_code, latency_ms, correlation_id))
         return True
     except Exception as e:
         log.warning("Fallo al actualizar salida en avatar_turn_audit: %s", e)
@@ -497,13 +505,14 @@ def record_turn_post_call(
 
 def get_audit_bitacora(limit: int = 50) -> List[Dict[str, Any]]:
     """
-    D.4: Bitácora consultable desde fuera de la consola de Render,
-    con los 9 campos mínimos exigidos, sin secretos ni tokens.
+    D.4: Bitácora consultable desde fuera de la consola de Render (protegida con 401),
+    con los campos mínimos exigidos y raw_body de Teamily, sin credenciales ni server keys.
     """
     try:
         rows = db.q("""
             SELECT correlation_id, timestamp_utc, session_id, sender, declared_identity, resolved_identity,
-                   user_input, agent_reply, endpoint_engine, delivery_status, error_code, latency_ms, expires_at
+                   user_input, agent_reply, teamily_raw_body, id_token_audit,
+                   endpoint_engine, delivery_status, error_code, latency_ms, expires_at
             FROM avatar_turn_audit
             ORDER BY timestamp_utc DESC
             LIMIT %s
@@ -519,6 +528,8 @@ def get_audit_bitacora(limit: int = 50) -> List[Dict[str, Any]]:
                 "resolved_identity": r.get("resolved_identity"),
                 "user_input": r.get("user_input"),
                 "agent_reply": r.get("agent_reply"),
+                "teamily_raw_body": r.get("teamily_raw_body"),
+                "id_token_audit": r.get("id_token_audit"),
                 "endpoint_engine": r.get("endpoint_engine"),
                 "delivery_status": r.get("delivery_status"),
                 "error_code": r.get("error_code"),

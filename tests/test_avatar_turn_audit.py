@@ -306,5 +306,48 @@ class TestAvatarTurnAudit(unittest.TestCase):
             else:
                 os.environ.pop("IDENTITY_SIGNING_KEY", None)
 
+    def test_no_public_html_or_js_credential_leak_and_cctv_auth_guard(self):
+        """
+        Punto 1 de Margarette:
+        - El HTML público (/) y JS público NO exponen el token de Tukan, clave NVR ni token GEO.
+        - Los endpoints /api/v1/misipet/(cctv|tukan|cameras) devuelven 401 sin autenticación y 200 con staff.
+        """
+        leaked_values = [
+            "GEO_HARRY_DALYBELL_SECURE",
+            "AdminGeo2026*",
+            "GEO-TOKEN-HARRY-DALYBELL-2026-TUKAN-SECURE",
+        ]
+
+        # 1. HTML público (GET /)
+        r_html = self.client.get("/")
+        self.assertEqual(r_html.status_code, 200)
+        for val in leaked_values:
+            self.assertNotIn(val, r_html.text, f"Fuga en HTML público: {val}")
+
+        # 2. JS público
+        r_js = self.client.get("/js/misipetCommandEngine.js")
+        self.assertEqual(r_js.status_code, 200)
+        for val in leaked_values:
+            self.assertNotIn(val, r_js.text, f"Fuga en JS público: {val}")
+
+        # 3. Endpoints CCTV/Tukan sin autenticación -> 401
+        for ep in [
+            "/api/v1/misipet/cctv/config",
+            "/api/v1/misipet/tukan/config",
+            "/api/v1/misipet/cameras",
+        ]:
+            r_unauth = self.client.get(ep)
+            self.assertEqual(r_unauth.status_code, 401, f"{ep} debe devolver 401 sin autenticación")
+
+        # 4. Con sesión de staff autenticada -> 200
+        for ep in [
+            "/api/v1/misipet/cctv/config",
+            "/api/v1/misipet/tukan/config",
+            "/api/v1/misipet/cameras",
+        ]:
+            staff_jwt = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_auth = self.client.get(ep, headers={"Authorization": f"Bearer {staff_jwt}"})
+            self.assertEqual(r_auth.status_code, 200, f"{ep} debe devolver 200 con staff autenticado")
+
 if __name__ == "__main__":
     unittest.main()

@@ -3365,6 +3365,7 @@ async def _execute_teamily_channel(
                 "success": True,
                 "reply": clean_reply,
                 "raw_endpoint_reply": res.response_text,
+                "teamily_raw_body": res.raw_body,
                 "teamily_thread_id": tm_thread,
                 "sent_thread_ref": getattr(res, "sent_thread_ref", None),
                 "agent": "margaret",
@@ -3726,6 +3727,7 @@ async def orchestrate_dual_ai_chat(
         "channel": active_channel,
         "reply": reply_text,
         "raw_endpoint_reply": res.get("raw_endpoint_reply") if isinstance(res, dict) else None,
+        "teamily_raw_body": res.get("teamily_raw_body") if isinstance(res, dict) else None,
         "teamily_thread_id": res.get("teamily_thread_id") if isinstance(res, dict) else None,
         "sent_thread_ref": res.get("sent_thread_ref") if isinstance(res, dict) else None,
         "agent": responder_agent,
@@ -7263,9 +7265,53 @@ def misipet_power_ping():
     return {"status": "error", "message": "Engine no disponible"}
 
 
-# --- CCTV & PASARELA TUKAN ---
+# --- CCTV & PASARELA TUKAN (requieren sesión de staff autenticada; 401 sin credenciales) ---
+def _is_authenticated_staff_for_cctv(request: Request) -> bool:
+    """Verifica sesión de staff autenticada (cookie de portal, Segundo Cinturón o Bearer JWT staff)."""
+    import sessionSecurity
+    # 1. Cookie de sesión clásica del portal (/api/auth/login)
+    try:
+        u = current_user(request)
+        if u and u.get("tipo") == "staff":
+            return True
+    except Exception:
+        pass
+    # 2. Cookie de Segundo Cinturón (/api/session/login)
+    try:
+        v_sess = sessionSecurity.get_verified_session(request)
+        if v_sess and v_sess.get("verified") and str(v_sess.get("role", "")).lower() in ("staff", "staff_admin", "admin"):
+            return True
+    except Exception:
+        pass
+    # 3. Bearer JWT de staff
+    auth_h = (request.headers.get("authorization") or request.headers.get("Authorization") or "").strip()
+    if auth_h.lower().startswith("bearer "):
+        ok_jwt, sess_jwt, _, _ = sessionSecurity.verify_avatar_jwt(auth_h, request=request)
+        if ok_jwt and sess_jwt and str(sess_jwt.get("role", "")).lower() in ("staff", "staff_admin", "admin"):
+            return True
+    return False
+
+
+def _unauthorized_cctv_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=401,
+        content={
+            "ok": False,
+            "status": "error",
+            "error": "unauthorized",
+            "message": "Autenticación de staff requerida para consultar o modificar CCTV/Tukan."
+        },
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "WWW-Authenticate": "Bearer"
+        }
+    )
+
+
 @app.get("/api/v1/misipet/cameras")
-def misipet_cameras(role: Optional[str] = "supervisor"):
+def misipet_cameras(request: Request, role: Optional[str] = "supervisor"):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             return misipet_engine.get_cameras(role=role)
@@ -7275,7 +7321,9 @@ def misipet_cameras(role: Optional[str] = "supervisor"):
 
 
 @app.get("/api/v1/misipet/cctv/config")
-def misipet_cctv_config():
+def misipet_cctv_config(request: Request):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             return misipet_engine.get_cctv_config()
@@ -7286,6 +7334,8 @@ def misipet_cctv_config():
 
 @app.post("/api/v1/misipet/cctv/config")
 async def misipet_update_cctv_config(request: Request):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             body = await request.json()
@@ -7296,7 +7346,9 @@ async def misipet_update_cctv_config(request: Request):
 
 
 @app.post("/api/v1/misipet/cctv/ping")
-def misipet_cctv_ping():
+def misipet_cctv_ping(request: Request):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             return misipet_engine.ping_cctv_connection()
@@ -7306,7 +7358,9 @@ def misipet_cctv_ping():
 
 
 @app.get("/api/v1/misipet/tukan/config")
-def misipet_tukan_config(role: Optional[str] = "supervisor"):
+def misipet_tukan_config(request: Request, role: Optional[str] = "supervisor"):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             return misipet_engine.get_tukan_config(role=role)
@@ -7317,6 +7371,8 @@ def misipet_tukan_config(role: Optional[str] = "supervisor"):
 
 @app.post("/api/v1/misipet/tukan/config")
 async def misipet_update_tukan_config(request: Request):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             body = await request.json()
@@ -8759,7 +8815,8 @@ async def teamily_chat(request: Request):
             user_input=raw_user_msg or msg,
             endpoint_engine=MARGARETTE_AGENT_ENDPOINT,
             declared_identity=declared_identity_val,
-            resolved_identity=(u_name if (is_jwt_valid and trusted_session) else None)
+            resolved_identity=(u_name if (is_jwt_valid and trusted_session) else None),
+            id_token_audit=id_token_val
         )
 
         # 3. Orquestación Dual con Canales Independientes (session_id=None; hilo atado solo a verified_sub)
@@ -8799,7 +8856,8 @@ async def teamily_chat(request: Request):
             agent_reply=res_text,
             delivery_status=turn_status,
             error_code=orch.get("error") if turn_status == "error" else None,
-            latency_ms=call_latency_ms
+            latency_ms=call_latency_ms,
+            teamily_raw_body=orch.get("teamily_raw_body")
         )
 
         if res_text:
