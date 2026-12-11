@@ -722,43 +722,54 @@ def verify_passphrase_hash(passphrase: str, salt: str, expected_hash: str) -> bo
 
 
 def seed_staff_credentials():
-    """Siembra las credenciales institucionales mínimas de staff y sus palabras clave."""
+    """Siembra las palabras clave de staff solo desde entorno en staging/Render/Postgres (sin defaults débiles)."""
     try:
+        is_remote_or_staging = bool(
+            getattr(db, "IS_POSTGRES", False)
+            or os.environ.get("APP_ENV", "").strip().lower() == "staging"
+            or os.environ.get("RENDER")
+        )
         # 1. Staff Fundador: Sr. Harryt Luzardo (staff_admin)
-        harryt_passphrase = os.environ.get("HARRYT_PASSPHRASE", "Luzardo2026!")
-        row_h = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_harryt",), one=True)
-        if not row_h:
-            h_hash, h_salt = hash_passphrase(harryt_passphrase)
-            db.execute(
-                """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
-                   VALUES (%s, %s, %s, NOW(), 0)""",
-                ("staff_harryt", h_hash, h_salt)
-            )
-            log.info("Palabra clave sembrada para Staff Fundador (staff_harryt).")
+        harryt_env = os.environ.get("HARRYT_PASSPHRASE", "").strip()
+        harryt_passphrase = harryt_env if is_remote_or_staging else (harryt_env or "Luzardo2026!")
+        if harryt_passphrase:
+            row_h = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_harryt",), one=True)
+            if not row_h:
+                h_hash, h_salt = hash_passphrase(harryt_passphrase)
+                db.execute(
+                    """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
+                       VALUES (%s, %s, %s, NOW(), 0)""",
+                    ("staff_harryt", h_hash, h_salt)
+                )
+                log.info("Palabra clave sembrada para Staff Fundador (staff_harryt).")
 
         # 2. Staff Operativo: Dalybell Ramírez
-        daly_passphrase = os.environ.get("DALYBELL_PASSPHRASE", "Dalybell2026!")
-        row_d = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_dalybell",), one=True)
-        if not row_d:
-            d_hash, d_salt = hash_passphrase(daly_passphrase)
-            db.execute(
-                """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
-                   VALUES (%s, %s, %s, NOW(), 0)""",
-                ("staff_dalybell", d_hash, d_salt)
-            )
-            log.info("Palabra clave sembrada para Staff Operativo (staff_dalybell).")
+        daly_env = os.environ.get("DALYBELL_PASSPHRASE", "").strip()
+        daly_passphrase = daly_env if is_remote_or_staging else (daly_env or "Dalybell2026!")
+        if daly_passphrase:
+            row_d = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_dalybell",), one=True)
+            if not row_d:
+                d_hash, d_salt = hash_passphrase(daly_passphrase)
+                db.execute(
+                    """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
+                       VALUES (%s, %s, %s, NOW(), 0)""",
+                    ("staff_dalybell", d_hash, d_salt)
+                )
+                log.info("Palabra clave sembrada para Staff Operativo (staff_dalybell).")
 
         # 3. Staff Administrador Principal: staff_admin
-        admin_passphrase = os.environ.get("ADMIN_PASSPHRASE", os.environ.get("ADMIN_PASSWORD", "Admin2026!"))
-        row_a = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_admin",), one=True)
-        if not row_a:
-            a_hash, a_salt = hash_passphrase(admin_passphrase)
-            db.execute(
-                """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
-                   VALUES (%s, %s, %s, NOW(), 0)""",
-                ("staff_admin", a_hash, a_salt)
-            )
-            log.info("Palabra clave sembrada para Staff Administrador (staff_admin).")
+        admin_env = (os.environ.get("ADMIN_PASSPHRASE") or os.environ.get("ADMIN_PASSWORD") or "").strip()
+        admin_passphrase = admin_env if is_remote_or_staging else (admin_env or "Admin2026!")
+        if admin_passphrase:
+            row_a = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_admin",), one=True)
+            if not row_a:
+                a_hash, a_salt = hash_passphrase(admin_passphrase)
+                db.execute(
+                    """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
+                       VALUES (%s, %s, %s, NOW(), 0)""",
+                    ("staff_admin", a_hash, a_salt)
+                )
+                log.info("Palabra clave sembrada para Staff Administrador (staff_admin).")
     except Exception as e:
         log.warning("No se pudieron sembrar palabras clave de staff: %s", e)
 

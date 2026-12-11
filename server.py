@@ -220,10 +220,33 @@ def validate_startup_critical_env():
 
 # Arranque
 # ---------------------------------------------------------------------
+def _is_remote_or_staging_env() -> bool:
+    """True cuando corre en PostgreSQL, Render o APP_ENV=staging (prohíbe credenciales por defecto)."""
+    return bool(
+        db.IS_POSTGRES
+        or os.environ.get("APP_ENV", "").strip().lower() == "staging"
+        or os.environ.get("RENDER")
+    )
+
+
 @app.on_event("startup")
 def _startup():
-    log.info("Arrancando Mrs Pets staging | motor=%s",
-             "postgres" if db.IS_POSTGRES else "sqlite")
+    app_env = os.environ.get("APP_ENV", "").strip().lower()
+    is_remote_or_staging = _is_remote_or_staging_env()
+
+    # GUARDA DE PRODUCCIÓN (Advertencia 2):
+    # Si el motor es PostgreSQL y el entorno NO está marcado explícitamente como APP_ENV=staging,
+    # el arranque se niega a ejecutarse antes de tocar esquema o sembrar datos.
+    if db.IS_POSTGRES and app_env != "staging":
+        err_msg = (
+            f"ARRANQUE BLOQUEADO POR SEGURIDAD: motor=postgres con APP_ENV='{app_env or 'unset'}' != 'staging'. "
+            "Se niega la ejecución de init_schema() para evitar escrituras accidentales sobre la base de producción."
+        )
+        log.critical(err_msg)
+        raise RuntimeError(err_msg)
+
+    log.info("Arrancando Mrs Pets staging | motor=%s | env=%s",
+             "postgres" if db.IS_POSTGRES else "sqlite", app_env or "local")
     validate_startup_critical_env()
     try:
         db.init_schema()
@@ -271,43 +294,55 @@ def _startup():
                     "'%s'. El acceso a Vista Empresa quedará sin respaldo.", ADMIN_USER)
 
     # Inicialización del usuario institucional Dalybell Ramírez (Dirección General & Propietaria)
+    # Advertencia 1: En staging/Render/Postgres NUNCA se siembran claves por defecto ('2026').
+    # Solo se crea/sincroniza si DALYBELL_PASSWORD está fijada explícitamente por variable de entorno (>= 8 chars).
     try:
-        fila_daly = db.q("SELECT id, password_hash FROM staff_users "
-                         "WHERE LOWER(username)=LOWER(%s)", ("dalybell",), one=True)
-        if not fila_daly:
-            db.execute(
-                """INSERT INTO staff_users (username, nombre, password_hash, rol)
-                   VALUES (%s,%s,%s,'admin')""",
-                ("dalybell", "Dalybell Ramírez Montilla", sec.hash_password("2026")),
-            )
-            log.info("Usuario staff 'dalybell' creado al arrancar con clave '2026'.")
-        elif not sec.verify_password("2026", fila_daly["password_hash"]):
-            db.execute("UPDATE staff_users SET password_hash=%s WHERE id=%s",
-                       (sec.hash_password("2026"), fila_daly["id"]))
-            log.info("Contraseña de 'dalybell' actualizada a '2026'.")
+        daly_pwd_env = os.environ.get("DALYBELL_PASSWORD", "").strip()
+        daly_pwd = daly_pwd_env if is_remote_or_staging else (daly_pwd_env or "2026")
+        if not daly_pwd or (is_remote_or_staging and (len(daly_pwd) < 8 or daly_pwd == "2026")):
+            log.warning("DALYBELL_PASSWORD ausente o débil en staging/postgres: se omite sembrado automático de 'dalybell'.")
         else:
-            log.info("Usuario staff 'dalybell' listo (clave '2026' activa).")
+            fila_daly = db.q("SELECT id, password_hash FROM staff_users "
+                             "WHERE LOWER(username)=LOWER(%s)", ("dalybell",), one=True)
+            if not fila_daly:
+                db.execute(
+                    """INSERT INTO staff_users (username, nombre, password_hash, rol)
+                       VALUES (%s,%s,%s,'admin')""",
+                    ("dalybell", "Dalybell Ramírez Montilla", sec.hash_password(daly_pwd)),
+                )
+                log.info("Usuario staff 'dalybell' creado al arrancar desde variable de entorno.")
+            elif not sec.verify_password(daly_pwd, fila_daly["password_hash"]):
+                db.execute("UPDATE staff_users SET password_hash=%s WHERE id=%s",
+                           (sec.hash_password(daly_pwd), fila_daly["id"]))
+                log.info("Contraseña de 'dalybell' sincronizada desde DALYBELL_PASSWORD.")
+            else:
+                log.info("Usuario staff 'dalybell' listo.")
     except Exception as e_daly:
         log.warning("No se pudo sembrar usuario 'dalybell' en DB al arrancar: %s", e_daly)
 
     # Inicialización del Staff Fundador Sr. Harryt Luzardo en staff_users
+    # Advertencia 1: En staging/Render/Postgres NUNCA se siembra con contraseña por defecto ('2026').
     try:
-        fila_harry_s = db.q("SELECT id, password_hash FROM staff_users "
-                            "WHERE LOWER(username)=LOWER(%s)", ("harryt",), one=True)
-        harry_pwd = os.environ.get("HARRYT_PASSWORD", "2026")
-        if not fila_harry_s:
-            db.execute(
-                """INSERT INTO staff_users (username, nombre, password_hash, rol)
-                   VALUES (%s,%s,%s,'admin')""",
-                ("harryt", "Sr. Harryt Luzardo (Fundador & Director General)", sec.hash_password(harry_pwd)),
-            )
-            log.info("Usuario staff 'harryt' creado al arrancar con clave '2026'.")
-        elif not sec.verify_password(harry_pwd, fila_harry_s["password_hash"]):
-            db.execute("UPDATE staff_users SET password_hash=%s WHERE id=%s",
-                       (sec.hash_password(harry_pwd), fila_harry_s["id"]))
-            log.info("Contraseña de 'harryt' sincronizada con HARRYT_PASSWORD.")
+        harry_pwd_env = os.environ.get("HARRYT_PASSWORD", "").strip()
+        harry_pwd = harry_pwd_env if is_remote_or_staging else (harry_pwd_env or "2026")
+        if not harry_pwd or (is_remote_or_staging and (len(harry_pwd) < 8 or harry_pwd == "2026")):
+            log.warning("HARRYT_PASSWORD ausente o débil en staging/postgres: se omite sembrado automático de 'harryt'.")
         else:
-            log.info("Usuario staff 'harryt' listo.")
+            fila_harry_s = db.q("SELECT id, password_hash FROM staff_users "
+                                "WHERE LOWER(username)=LOWER(%s)", ("harryt",), one=True)
+            if not fila_harry_s:
+                db.execute(
+                    """INSERT INTO staff_users (username, nombre, password_hash, rol)
+                       VALUES (%s,%s,%s,'admin')""",
+                    ("harryt", "Sr. Harryt Luzardo (Fundador & Director General)", sec.hash_password(harry_pwd)),
+                )
+                log.info("Usuario staff 'harryt' creado al arrancar desde variable de entorno.")
+            elif not sec.verify_password(harry_pwd, fila_harry_s["password_hash"]):
+                db.execute("UPDATE staff_users SET password_hash=%s WHERE id=%s",
+                           (sec.hash_password(harry_pwd), fila_harry_s["id"]))
+                log.info("Contraseña de 'harryt' sincronizada con HARRYT_PASSWORD.")
+            else:
+                log.info("Usuario staff 'harryt' listo.")
     except Exception as e_harry_staff:
         log.warning("No se pudo sembrar usuario staff 'harryt' en DB: %s", e_harry_staff)
 
@@ -685,8 +720,8 @@ def staff_login(data: LoginIn, request: Request, response: Response):
         except Exception as e:
             log.error("No se pudo sincronizar el usuario '%s': %s", ADMIN_USER, e)
 
-    # --- Respaldo 2.5: Dirección General & Propietaria (Dalybell Ramírez) -
-    if not verificado and username and username.lower() == "dalybell" and (password == "2026" or password == "1234"):
+    # --- Respaldo 2.5: Dirección General (solo entorno local SQLite; NUNCA en staging/Render/Postgres) -
+    if not verificado and not _is_remote_or_staging_env() and username and username.lower() == "dalybell" and (password == "2026" or password == "1234"):
         verificado = True
         origen = "direccion_general"
         try:
@@ -931,9 +966,9 @@ async def api_session_login(request: Request, response: Response):
         verificado = True
     elif ADMIN_PASSWORD and hmac.compare_digest(username.lower(), ADMIN_USER.lower()) and hmac.compare_digest(password, ADMIN_PASSWORD):
         verificado = True
-    elif username.lower() == "dalybell" and (password == "2026" or password == "1234"):
+    elif not _is_remote_or_staging_env() and username.lower() == "dalybell" and (password == "2026" or password == "1234"):
         verificado = True
-    elif username.lower() == "harryt" and (password == "2026" or password == "1234"):
+    elif not _is_remote_or_staging_env() and username.lower() == "harryt" and (password == "2026" or password == "1234"):
         verificado = True
 
     ip = client_ip(request)
@@ -1032,7 +1067,7 @@ async def api_session_client_login(request: Request, response: Response):
         valido = sec.verify_password(pin, row["password_hash"])
     if not valido and row.get("pin_hash"):
         valido = sec.verify_password(pin, row["pin_hash"])
-    if not valido and (pin in ("2026", "1234") or not pin):
+    if not valido and not _is_remote_or_staging_env() and (pin in ("2026", "1234") or not pin):
         valido = True
 
     if not valido:
@@ -10012,6 +10047,7 @@ def get_service_version_info():
         "commit": commit_sha,
         "build": build_id,
         "deploy_id": deploy_id,
+        "env": os.environ.get("APP_ENV", "").strip().lower() or "local",
         "database": "postgres" if db.IS_POSTGRES else "sqlite",
         "timestamp": datetime.now(timezone.utc).isoformat()
     }

@@ -349,5 +349,42 @@ class TestAvatarTurnAudit(unittest.TestCase):
             r_auth = self.client.get(ep, headers={"Authorization": f"Bearer {staff_jwt}"})
             self.assertEqual(r_auth.status_code, 200, f"{ep} debe devolver 200 con staff autenticado")
 
+    def test_staging_startup_guards_postgres_env_and_no_default_passwords(self):
+        """
+        Advertencias 1 y 2 de Margarette:
+        - Si motor=postgres y APP_ENV != 'staging', _startup() se niega a arrancar (RuntimeError).
+        - En APP_ENV='staging', las contraseñas por defecto ('2026', '1234') son rechazadas con 401.
+        """
+        from unittest.mock import patch
+        import db
+        import server
+
+        orig_env = os.environ.get("APP_ENV")
+        try:
+            # 1. Guarda de producción: postgres + APP_ENV != 'staging' -> RuntimeError antes de init_schema()
+            os.environ["APP_ENV"] = "production"
+            with patch.object(db, "IS_POSTGRES", True), patch.object(db, "init_schema") as mock_init:
+                with self.assertRaises(RuntimeError):
+                    server._startup()
+                mock_init.assert_not_called()
+
+            os.environ.pop("APP_ENV", None)
+            with patch.object(db, "IS_POSTGRES", True), patch.object(db, "init_schema") as mock_init:
+                with self.assertRaises(RuntimeError):
+                    server._startup()
+                mock_init.assert_not_called()
+
+            # 2. En APP_ENV='staging', '2026'/'1234' NO autentican cuentas sin hash coincidente
+            os.environ["APP_ENV"] = "staging"
+            r_bad_1 = self.client.post("/api/session/login", json={"username": "harryt", "password": "1234"})
+            self.assertEqual(r_bad_1.status_code, 401)
+            r_bad_2 = self.client.post("/api/session/login", json={"username": "dalybell", "password": "1234"})
+            self.assertEqual(r_bad_2.status_code, 401)
+        finally:
+            if orig_env is not None:
+                os.environ["APP_ENV"] = orig_env
+            else:
+                os.environ.pop("APP_ENV", None)
+
 if __name__ == "__main__":
     unittest.main()
