@@ -510,7 +510,8 @@ class TeamilyGeoAClient:
         if "responses" in str(target_endpoint).lower() or "margarette" in str(target_endpoint).lower():
             payload.pop("group_id", None)
             payload.pop("board_id", None)
-            payload.pop("context", None)
+            if not payload.get("context"):
+                payload.pop("context", None)
             payload.pop("identity_directive", None)
             payload.pop("role", None)
             payload.pop("auth_level", None)

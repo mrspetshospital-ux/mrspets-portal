@@ -3745,8 +3745,8 @@ async def orchestrate_dual_ai_chat(
                 # C.1 & C.2 & G.3: Desactivación estricta de fallback generativo para Margarette.
                 # NUNCA simular conversación con Gemini: devolver aviso honesto de indisponibilidad.
                 log.warning("Canal Teamily falló para Margarette: %s. Fallback generativo desactivado por especificación.", failover_reason)
-                c_user = context.get("user_name", "") if context else ""
-                c_pet = context.get("pet_name", "") if context else ""
+                c_user = (context.get("display_name") or context.get("user_name") or "") if context else ""
+                c_pet = (context.get("pets") or context.get("pet_name") or "") if context else ""
                 reply_text = build_honest_fallback_message(user_name=c_user, pet_name=c_pet)
                 return {
                     "success": False,
@@ -3828,8 +3828,8 @@ async def orchestrate_dual_ai_chat(
         c_user = ""
         c_pet = ""
         if context:
-            c_user = context.get("staff_display_name") or context.get("user_name") or ""
-            c_pet = context.get("pet_name") or ""
+            c_user = context.get("display_name") or context.get("staff_display_name") or context.get("user_name") or ""
+            c_pet = context.get("pets") or context.get("pet_name") or ""
         reply_text = build_honest_fallback_message(user_name=c_user, pet_name=c_pet)
         responder_agent = "system"
         responder_name = "Canal de Atención (Sistema Mrs. Pets)"
@@ -8947,6 +8947,30 @@ async def teamily_chat(request: Request):
         )
 
         # 3. Orquestación Dual con Canales Independientes (session_id=None; hilo atado solo a verified_sub)
+        # ResponseIn.context con las 7 claves aprobadas (verified y pets como texto)
+        pet_names_ctx: List[str] = []
+        if is_jwt_valid and trusted_session:
+            for _p in (trusted_session.get("pets") or []):
+                _pn = (_p.get("nombre") or _p.get("name") or "").strip() if isinstance(_p, dict) else str(_p or "").strip()
+                if _pn and _pn not in pet_names_ctx:
+                    pet_names_ctx.append(_pn)
+            if isinstance(client_info, dict):
+                for _p in (client_info.get("mascotas") or []):
+                    _pn = (_p.get("nombre") or _p.get("name") or "").strip() if isinstance(_p, dict) else str(_p or "").strip()
+                    if _pn and _pn not in pet_names_ctx:
+                        pet_names_ctx.append(_pn)
+        pets_str_ctx = ",".join(pet_names_ctx)
+        ctx_role = "staff" if is_staff_auth else ("cliente" if (is_jwt_valid and trusted_session) else "anonymous")
+        teamily_context_obj = {
+            "verified": "true" if (is_jwt_valid and trusted_session) else "false",
+            "auth_level": str(v_sess.get("auth_level", "anonymous")),
+            "sub": (str(verified_sub or subject_id) if (is_jwt_valid and trusted_session and (verified_sub or subject_id)) else None),
+            "role": ctx_role,
+            "display_name": (str(u_name) if (is_jwt_valid and trusted_session and u_name) else None),
+            "pets": pets_str_ctx,
+            "id_token": id_token_val,
+        }
+
         orch = await orchestrate_dual_ai_chat(
             msg=teamily_msg,
             session_id=None,
@@ -8957,16 +8981,7 @@ async def teamily_chat(request: Request):
             history=body.get("history") or [],
             requested_agent="margaret",
             board_id=body.get("board_id") or os.environ.get("TEAMILY_BOARD_ID", "5803df5a-7127-4d28-b97c-5c840d47cdc7"),
-            context={
-                "role": role,
-                "auth_level": v_sess.get("auth_level", "anonymous"),
-                "verified": is_staff_auth,
-                "staff_id": "@9000408632300095" if is_staff_auth else None,
-                "staff_display_name": u_name if is_staff_auth else None,
-                "user_name": u_name,
-                "pet_name": p_name or ("Luna (Golden Retriever)" if is_staff_auth else None),
-                "avatar_jwt": auth_header if is_jwt_valid else None
-            },
+            context=teamily_context_obj,
             identity_directive=identity_directive_obj
         )
 

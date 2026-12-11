@@ -143,7 +143,8 @@ class TestAvatarTurnAudit(unittest.TestCase):
             self.assertIsNone(pay_none)
             self.assertEqual(r_none, "missing")
 
-            # 5. Cuerpo enviado a Margarette: solo id_token, sin nombre, cargo, mascota, URL ni clave
+            # 5. Cuerpo `input` enviado a Margarette: SIN id_token, nombre, cargo, mascota, URL ni clave
+            #    (el id_token y los 7 campos aprobados viajan únicamente en ResponseIn.context)
             body = assemble_avatar_prompt(
                 role="tutor",
                 subject_id="341",
@@ -151,8 +152,7 @@ class TestAvatarTurnAudit(unittest.TestCase):
                 trusted_session=sess_sofia,
                 id_token=tok
             )
-            self.assertIn(f"id_token: {tok}", body)
-            for forbidden in ["Sofía", "Luna", "<FICHA_STAFF>", "<FICHA_TUTOR>", "https://", test_key]:
+            for forbidden in [tok, "id_token", "Sofía", "Luna", "<FICHA_STAFF>", "<FICHA_TUTOR>", "https://", test_key]:
                 self.assertNotIn(forbidden, body)
         finally:
             if orig_key is not None:

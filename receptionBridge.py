@@ -140,20 +140,15 @@ def assemble_avatar_prompt(
     id_token: Optional[str] = None
 ) -> str:
     """
-    IDENTIDAD FIRMADA EN EL MENSAJE (HMAC-SHA256) — Ensamblado estricto.
+    Ensamblado estricto del cuerpo `input` para el avatar.
     Reglas duras:
-    - NUNCA viaja ficha, nombre, cargo, mascota, URL ni clave en el mensaje.
-    - Si existe sesión firmada y verificada por el servidor, viaja ÚNICAMENTE el campo
-      id_token (base64url(payload).base64url(hmac), TTL <= 120 s).
-    - Si no existe sesión firmada, no se incluye id_token (interlocutor anónimo).
+    - NUNCA viaja ficha, nombre, cargo, mascota, URL, clave ni id_token en `input`.
+    - La identidad verificada y el id_token viajan exclusivamente en `ResponseIn.context`.
     """
     prompt_parts = [
         "Margarette por dentro. Leia hacia el público. Una sola atención.",
         "Trato a pacientes: príncipe o princesa."
     ]
-
-    if trusted_session and id_token:
-        prompt_parts.append(f"id_token: {id_token}")
 
     clean_user_input = (user_message or "").strip()
     prompt_parts.append(
