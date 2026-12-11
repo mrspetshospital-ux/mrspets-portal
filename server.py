@@ -944,6 +944,85 @@ def staff_usuarios():
 # SEGUNDO CINTURÓN DE SEGURIDAD (Especificación Técnica v1.0 · Leia)
 # =====================================================================
 
+@app.post("/api/auth/verify-control-key")
+async def api_auth_verify_control_key(request: Request):
+    """
+    Valida la clave de control gerencial para el flujo staff (leiaChatEngine.js).
+    Requiere sesión de staff autenticada (401 sin sesión). Comparación en tiempo constante,
+    sin valores por defecto débiles en staging/Render/Postgres.
+    """
+    import sessionSecurity
+
+    if not _is_authenticated_staff_for_cctv(request):
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "valid": False, "error": "unauthorized", "message": "Sesión de staff requerida."},
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate", "WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    key_in = str(body.get("key") or body.get("control_key") or "").strip()
+    if not key_in:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "valid": False, "error": "missing_key", "message": "Clave de control requerida."},
+        )
+
+    valid = False
+    env_key = os.environ.get("STAFF_CONTROL_KEY", "").strip()
+    if env_key and hmac.compare_digest(key_in.lower(), env_key.lower()):
+        valid = True
+
+    if not valid:
+        # Validar también contra staff_passphrases del usuario staff autenticado
+        staff_id_candidates = []
+        v_sess = sessionSecurity.get_verified_session(request)
+        if v_sess and v_sess.get("staff_id"):
+            staff_id_candidates.append(str(v_sess["staff_id"]))
+        u_cur = current_user(request)
+        if u_cur and u_cur.get("tipo") == "staff":
+            uname = str(u_cur.get("nombre") or "").lower()
+            if "harryt" in uname:
+                staff_id_candidates.append("staff_harryt")
+            elif "dalybell" in uname:
+                staff_id_candidates.append("staff_dalybell")
+            staff_id_candidates.append("staff_admin")
+        for sid in staff_id_candidates:
+            try:
+                row_p = db.q(
+                    "SELECT passphrase_hash, salt FROM staff_passphrases WHERE staff_id=%s AND revoked_at IS NULL LIMIT 1",
+                    (sid,),
+                    one=True,
+                )
+                if row_p and sessionSecurity.verify_passphrase_hash(key_in, row_p["salt"], row_p["passphrase_hash"]):
+                    valid = True
+                    break
+            except Exception:
+                pass
+
+    sessionSecurity.log_audit_event(
+        action="VERIFY_CONTROL_KEY",
+        result="allowed" if valid else "denied",
+        resource_type="control_key",
+        ip=client_ip(request),
+        user_agent=request.headers.get("user-agent", ""),
+    )
+    if not valid:
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "valid": False, "error": "invalid_control_key", "message": "Clave de control incorrecta."},
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+    return JSONResponse(
+        status_code=200,
+        content={"ok": True, "valid": True},
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
 @app.post("/api/session/login")
 async def api_session_login(request: Request, response: Response):
     """
@@ -2376,18 +2455,20 @@ async def portal_gate(request: Request, call_next):
 
 
 # =====================================================================
-# DEPLOYMENT HOOK & AUTO-DEPLOY (HARRYT 1-CLICK DEPLOY)
+# DEPLOYMENT HOOK & AUTO-DEPLOY (PROTEGIDO: SOLO STAFF AUTENTICADO, POST)
 # =====================================================================
 @app.post("/api/v1/system/auto-deploy")
-@app.get("/api/v1/system/auto-deploy")
 @app.post("/api/v1/war-room/system-auto-deploy")
-@app.get("/api/v1/war-room/system-auto-deploy")
 async def system_auto_deploy(request: Request):
     """
-    Dispara la actualización y despliegue del sistema:
-    1. Si está en entorno local y existe el script deploy_auto.sh, lo ejecuta (git add, commit, push, hook).
-    2. En Render, invoca directamente el Render Deploy Hook configurado vía POST.
+    Dispara la actualización y despliegue del sistema (requiere sesión de staff autenticada; 401 sin credenciales).
     """
+    if not _is_authenticated_staff_for_cctv(request):
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "status": "error", "error": "unauthorized", "message": "Autenticación de staff requerida para disparar despliegues."},
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate", "WWW-Authenticate": "Bearer"},
+        )
     hook_url = os.environ.get("RENDER_DEPLOY_HOOK", RENDER_DEPLOY_HOOK)
     deploy_script = "/Users/dalybellramirezmontilla/.gemini/antigravity/scratch/deploy_auto.sh"
 
@@ -2431,10 +2512,14 @@ async def system_auto_deploy(request: Request):
 
 
 @app.post("/api/v1/render/deploy")
-@app.get("/api/v1/render/deploy")
 @app.post("/api/v1/war-room/trigger-render-deploy")
-@app.get("/api/v1/war-room/trigger-render-deploy")
-async def render_deploy():
+async def render_deploy(request: Request):
+    if not _is_authenticated_staff_for_cctv(request):
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "status": "error", "error": "unauthorized", "message": "Autenticación de staff requerida para disparar despliegues."},
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate", "WWW-Authenticate": "Bearer"},
+        )
     hook_url = os.environ.get("RENDER_DEPLOY_HOOK", RENDER_DEPLOY_HOOK)
     try:
         req = urllib.request.Request(hook_url, data=b"", headers={"User-Agent": "MrsPets-WarRoom/2.4.0"}, method="POST")
@@ -8145,6 +8230,7 @@ async def teamily_orchestrate(request: Request):
     # -----------------------------------------------------------------
     live_teamly_reply = ""
     teamly_dispatched = False
+    teamly_err = None
     if teamily_geo_a_client and TeamilyGeoARequest and query:
         try:
             cabal_group = os.environ.get("TEAMILY_CABAL_GROUP_ID") or "524471990"
@@ -8158,7 +8244,10 @@ async def teamily_orchestrate(request: Request):
             if t_resp.success and t_resp.response_text:
                 live_teamly_reply = t_resp.response_text.strip()
                 teamly_dispatched = True
+            else:
+                teamly_err = t_resp.error or "Sin respuesta de Teamily"
         except Exception as _e_t:
+            teamly_err = str(_e_t)
             log.warning("Error despachando deliberación a Teamily: %s", _e_t)
 
     no_resp_msg = "⚠️ Sin respuesta de Teamily."
@@ -8170,14 +8259,17 @@ async def teamily_orchestrate(request: Request):
     mike_rec = live_teamly_reply if ("mike" in live_teamly_reply.lower() or "infraestructura" in live_teamly_reply.lower()) else no_resp_msg
 
     exec_summary = live_teamly_reply if live_teamly_reply else "⚠️ Sin respuesta de Teamily para la directriz solicitada."
+    has_live_consensus = bool(teamly_dispatched and live_teamly_reply)
 
     res_id = f"VOLTURI-RES-{secrets.token_hex(3).upper()}"
     return {
-        "status": "success",
-        "orchestration": "completed",
+        "status": "success" if has_live_consensus else "degraded",
+        "orchestration": "completed" if has_live_consensus else "failed",
+        "dispatched": teamly_dispatched,
+        "error": None if has_live_consensus else (teamly_err or "Sin respuesta de Teamily"),
         "agent_id": agent_id,
         "resolutionId": res_id,
-        "consensus": "APROBADO_UNANIME",
+        "consensus": "RECIBIDO_TEAMILY" if has_live_consensus else "SIN_RESPUESTA_TEAMILY",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "executiveSummary": exec_summary,
         "deliberation": {

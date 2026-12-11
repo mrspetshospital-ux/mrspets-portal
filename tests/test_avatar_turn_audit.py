@@ -386,5 +386,55 @@ class TestAvatarTurnAudit(unittest.TestCase):
             else:
                 os.environ.pop("APP_ENV", None)
 
+    def test_verify_control_key_autodeploy_401_and_orchestrate_honesty(self):
+        """
+        Verifica los 3 hallazgos de auditoría de Margarette:
+        1. POST /api/auth/verify-control-key montado (no 404), 401 sin staff, valida STAFF_CONTROL_KEY con staff.
+        2. Endpoints de auto-deploy devuelven 401 sin staff (y GET devuelve 405).
+        3. /api/v1/teamily/orchestrate nunca devuelve APROBADO_UNANIME si Teamily no respondió.
+        """
+        # 1. verify-control-key: no 404, 401 sin autenticación
+        r_unauth = self.client.post("/api/auth/verify-control-key", json={"key": "cualquiera"})
+        self.assertEqual(r_unauth.status_code, 401)
+
+        orig_ck = os.environ.get("STAFF_CONTROL_KEY")
+        try:
+            os.environ["STAFF_CONTROL_KEY"] = "ClaveGerencialTest_9911"
+            jwt_1 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_wrong = self.client.post(
+                "/api/auth/verify-control-key",
+                headers={"Authorization": f"Bearer {jwt_1}"},
+                json={"key": "clave_incorrecta"},
+            )
+            self.assertEqual(r_wrong.status_code, 401)
+            self.assertFalse(r_wrong.json().get("valid"))
+
+            jwt_2 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_ok = self.client.post(
+                "/api/auth/verify-control-key",
+                headers={"Authorization": f"Bearer {jwt_2}"},
+                json={"key": "ClaveGerencialTest_9911"},
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertTrue(r_ok.json().get("valid"))
+        finally:
+            if orig_ck is not None:
+                os.environ["STAFF_CONTROL_KEY"] = orig_ck
+            else:
+                os.environ.pop("STAFF_CONTROL_KEY", None)
+
+        # 2. Auto-deploy endpoints: 401 sin staff en POST, 405 en GET
+        for ep in ["/api/v1/system/auto-deploy", "/api/v1/render/deploy"]:
+            self.assertEqual(self.client.post(ep).status_code, 401)
+            self.assertEqual(self.client.get(ep).status_code, 405)
+
+        # 3. /api/v1/teamily/orchestrate sin respuesta de Teamily -> SIN_RESPUESTA_TEAMILY (nunca APROBADO_UNANIME)
+        r_orch = self.client.post("/api/v1/teamily/orchestrate", json={"query": "Prueba honestidad"})
+        self.assertEqual(r_orch.status_code, 200)
+        d_orch = r_orch.json()
+        self.assertNotEqual(d_orch.get("consensus"), "APROBADO_UNANIME")
+        self.assertEqual(d_orch.get("consensus"), "SIN_RESPUESTA_TEAMILY")
+        self.assertEqual(d_orch.get("status"), "degraded")
+
 if __name__ == "__main__":
     unittest.main()
