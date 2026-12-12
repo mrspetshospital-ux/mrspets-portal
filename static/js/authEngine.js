@@ -176,8 +176,19 @@ class AuthEngine {
       }
       if (window.adminEngine) {
         window.adminEngine.isEnterpriseAuthenticated = true;
+        window.adminEngine.permissionMode = 'edit';
         window.adminEngine.activeRole = sessionStorage.getItem('mrs_pets_staff_role') || 'admin';
         window.adminEngine.viewEnvironment = 'enterprise';
+        if (typeof window.adminEngine.renderStaffProfilesManager === 'function') {
+          window.adminEngine.renderStaffProfilesManager();
+        }
+        if (typeof window.adminEngine.loadLiveAgenda === 'function') {
+          window.adminEngine._hasLoadedLiveAgenda = false;
+          window.adminEngine.loadLiveAgenda().then(() => {
+            if (typeof window.adminEngine.renderPendingAppointmentsManager === 'function') window.adminEngine.renderPendingAppointmentsManager();
+            if (typeof window.adminEngine.renderAgendaManager === 'function') window.adminEngine.renderAgendaManager();
+          });
+        }
       }
       console.log("[AuthEngine] Sesión de Staff restaurada correctamente.");
       this.hidePortalAndShowApp();

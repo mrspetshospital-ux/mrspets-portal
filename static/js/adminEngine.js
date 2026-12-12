@@ -2298,7 +2298,16 @@ class AdminEngine {
     const container = document.getElementById('admin-staff-profiles-container');
     if (!container) return;
 
-    const isReadOnly = this.permissionMode === 'view';
+    const isStaffSession = Boolean(
+      this.isEnterpriseAuthenticated
+      || this.viewEnvironment === 'enterprise'
+      || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('mrs_pets_enterprise_authenticated') === 'true')
+      || (window.authEngine && window.authEngine.userRole === 'staff' && window.authEngine.isAuthenticated)
+    );
+    if (isStaffSession && this.permissionMode === 'view') {
+      this.permissionMode = 'edit';
+    }
+    const isReadOnly = !isStaffSession && this.permissionMode === 'view';
 
     const stationMap = [
       { key: 'recepcion', label: '📥 Recepción' },
