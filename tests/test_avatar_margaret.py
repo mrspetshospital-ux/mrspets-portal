@@ -156,7 +156,7 @@ class TestAvatarMargaret(unittest.TestCase):
 
         # 2. Procesamiento de reserva en modo manual (aprobación staff)
         booking_manual = process_and_persist_booking(
-            msg="Deseo agendar cita de grooming para mi perrito Toby mañana a las 10 am, mi telefono es 04146799510 y me llamo Carlos",
+            msg="Deseo agendar cita de grooming para mi perrito Toby el lunes a las 10 am, mi telefono es 04146799510 y me llamo Carlos",
             client_info=new_client,
             body={"userName": "Carlos", "petName": "Toby"},
             approval_mode="manual"

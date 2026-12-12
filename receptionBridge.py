@@ -17,7 +17,7 @@ import logging
 import urllib.parse
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 import db
 from calendarEngine import calendar_engine
@@ -139,6 +139,253 @@ def _format_pet_honorific(pet_name: str, sexo: str = "") -> str:
     return f"princesa {clean_name}"
 
 
+def _row_date_vzla(val: Any) -> str:
+    """Devuelve YYYY-MM-DD en hora Venezuela (UTC-4) tanto para datetime (Postgres) como str (SQLite)."""
+    if isinstance(val, datetime):
+        if val.tzinfo is not None:
+            return val.astimezone(timezone(timedelta(hours=-4))).strftime("%Y-%m-%d")
+        return val.strftime("%Y-%m-%d")
+    return str(val or "")[:10]
+
+
+def _format_vzla_datetime(val: Any) -> str:
+    """Formatea fecha/hora en hora local Venezuela (UTC-4) legible para el avatar."""
+    if isinstance(val, datetime):
+        dt = val.astimezone(timezone(timedelta(hours=-4))) if val.tzinfo is not None else val
+        return dt.strftime("%Y-%m-%d %H:%M")
+    return str(val or "").replace("T", " ")[:16]
+
+
+def _extract_requested_date_time(msg: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extrae fecha (YYYY-MM-DD, hora Venezuela UTC-4) y hora 24h (HH:MM) de un mensaje en español."""
+    lower = (msg or "").lower()
+    vzla_now = datetime.now(timezone(timedelta(hours=-4)))
+    target_date = vzla_now.strftime("%Y-%m-%d")
+    explicit_date = False
+    if "pasado mañana" in lower or "pasado manana" in lower:
+        target_date = (vzla_now + timedelta(days=2)).strftime("%Y-%m-%d")
+        explicit_date = True
+    elif "mañana" in lower or "manana" in lower:
+        target_date = (vzla_now + timedelta(days=1)).strftime("%Y-%m-%d")
+        explicit_date = True
+    elif "hoy" in lower:
+        target_date = vzla_now.strftime("%Y-%m-%d")
+        explicit_date = True
+    else:
+        weekdays = {
+            "lunes": 0, "martes": 1, "miércoles": 2, "miercoles": 2,
+            "jueves": 3, "viernes": 4, "sábado": 5, "sabado": 5, "domingo": 6,
+        }
+        for w_name, w_idx in weekdays.items():
+            if re.search(rf"\b{w_name}\b", lower):
+                delta = (w_idx - vzla_now.weekday()) % 7
+                if delta == 0:
+                    delta = 7
+                target_date = (vzla_now + timedelta(days=delta)).strftime("%Y-%m-%d")
+                explicit_date = True
+                break
+    dm = re.search(r"(\d{4}-\d{2}-\d{2})", msg or "")
+    if dm:
+        target_date = dm.group(1)
+        explicit_date = True
+
+    target_time = None
+    tm = re.search(r"\b(?:a\s+las?\s+)?(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", lower)
+    if not tm:
+        tm = re.search(r"\b(\d{1,2}):(\d{2})\b", lower)
+    if not tm:
+        tm = re.search(r"\ba\s+las?\s+(\d{1,2})\b", lower)
+    if tm:
+        h = int(tm.group(1))
+        m_str = tm.group(2) if len(tm.groups()) >= 2 and tm.group(2) else "00"
+        ampm = (tm.group(3) or "").replace(".", "") if len(tm.groups()) >= 3 and tm.group(3) else ""
+        if ampm == "pm" and h < 12:
+            h += 12
+        elif ampm == "am" and h == 12:
+            h = 0
+        elif not ampm and 1 <= h <= 6:
+            # Horario operativo 08:00–18:00: "a las 4" sin AM/PM corresponde a las 16:00 (4:00 p.m.)
+            h += 12
+        if 0 <= h <= 23:
+            target_time = f"{h:02d}:{m_str}"
+    return (target_date if (explicit_date or target_time) else None), target_time
+
+
+def _lookup_service_price_usd(area: str, service_name: str = "") -> float:
+    """Consulta el precio oficial USD en tabla servicios (con respaldo de tarifa base oficial)."""
+    defaults = {"grooming": 25.0, "clinica": 30.0, "hotel": 45.0, "tienda": 0.0}
+    try:
+        rows = db.q(
+            "SELECT nombre, precio_usd FROM servicios WHERE area=%s AND activo=TRUE ORDER BY precio_usd ASC",
+            (area,),
+        ) or []
+        if rows:
+            s_low = (service_name or "").lower()
+            for r in rows:
+                if s_low and s_low[:10] in str(r.get("nombre") or "").lower():
+                    return float(r.get("precio_usd") or defaults.get(area, 25.0))
+            return float(rows[0].get("precio_usd") or defaults.get(area, 25.0))
+    except Exception:
+        pass
+    return defaults.get(area, 25.0)
+
+
+def build_portal_live_data_block(
+    role: str,
+    user_message: str,
+    trusted_session: Optional[Dict[str, Any]],
+    client_info: Optional[Dict[str, Any]],
+    bcv_cfg: Optional[Dict[str, Any]],
+    booking_result: Optional[Dict[str, Any]] = None,
+    unverified_spoof_detected: bool = False,
+) -> str:
+    """
+    Construye el bloque factual [DATOS_EN_VIVO_PORTAL] respetando estrictamente los roles:
+    - Público (todos): tarifario de servicios, catálogo de tienda + BCV y disponibilidad de cupos sin PII.
+    - Cliente verificado: reserva recién creada (número de confirmación, monto USD/Bs, enlace Google Calendar)
+      y sus propias citas activas.
+    - Staff verificado: resumen real de la agenda del día desde PostgreSQL (conteo exacto por área).
+    """
+    if unverified_spoof_detected:
+        return ""
+
+    msg_text = str(user_message or "").strip()
+    lower = msg_text.lower()
+    cfg = bcv_cfg or get_bcv_cached_data()
+    eff_rate = float(cfg.get("effective_rate") or cfg.get("manual_rate") or 924.35)
+    norm_role = str(role or "visitor").strip().lower()
+    is_verified = bool(trusted_session)
+    is_staff = is_verified and norm_role in ("staff", "staff_admin")
+    is_client = is_verified and norm_role in ("client", "cliente", "tutor")
+
+    sections: List[str] = []
+
+    # 1. Catálogo público: servicios/tarifas y productos de tienda (seguro para todos los roles)
+    is_booking_or_price_q = any(k in lower for k in [
+        "precio", "precios", "cuánto", "cuanto", "costo", "tarifa", "monto", "pagar", "cancelar",
+        "reserva", "reservar", "cita", "citas", "agendar", "turno", "disponibilidad", "cupo",
+        "grooming", "baño", "peluquer", "consulta", "veterinari", "hotel", "hospedaje", "suite", "bcv"
+    ])
+    if is_booking_or_price_q:
+        srv_dir = get_contextual_services_directive(msg_text + " precio", cfg)
+        if srv_dir:
+            sections.append(srv_dir.strip())
+
+    prod_dir = get_contextual_products_directive(msg_text, cfg)
+    if prod_dir:
+        sections.append(prod_dir.strip())
+
+    # 2. Disponibilidad real de calendario (sin PII) cuando consultan fecha/hora o reserva
+    req_date, req_time = _extract_requested_date_time(msg_text)
+    if calendar_engine and (req_date or req_time) and any(k in lower for k in ["reserva", "reservar", "cita", "agendar", "disponib", "cupo", "hora", "grooming", "baño", "consulta", "hotel"]):
+        vzla_today = datetime.now(timezone(timedelta(hours=-4))).strftime("%Y-%m-%d")
+        check_d = req_date or vzla_today
+        avail_lines = [f"[DISPONIBILIDAD REAL DEL CALENDARIO DEL PORTAL PARA {check_d}{(' a las ' + req_time) if req_time else ''}]:"]
+        for ar, label in [("grooming", "Grooming Spa"), ("clinica", "Clínica Veterinaria"), ("hotel", "Hotel VIP 5★")]:
+            try:
+                av = calendar_engine.check_availability(check_d, req_time, ar)
+                p_usd = _lookup_service_price_usd(ar)
+                p_bs = round(p_usd * eff_rate, 2)
+                if av.get("available"):
+                    avail_lines.append(
+                        f"• {label}: DISPONIBLE | Tarifa base oficial: ${p_usd:.2f} USD (~{p_bs:,.2f} Bs a tasa BCV {eff_rate:,.2f})."
+                    )
+                else:
+                    sugg = ", ".join((av.get("slots_available") or av.get("suggested_slots") or [])[:4])
+                    sugg_d = av.get("suggested_date")
+                    avail_lines.append(
+                        f"• {label}: NO DISPONIBLE ({av.get('reason') or 'sin cupo'})."
+                        + (f" Próximo día hábil sugerido: {sugg_d}." if sugg_d else "")
+                        + (f" Horarios sugeridos: {sugg}." if sugg else "")
+                    )
+            except Exception:
+                pass
+        if len(avail_lines) > 1:
+            sections.append("\n".join(avail_lines))
+
+    # 3. Datos de reserva recién procesada (solo para sesión verificada)
+    if is_verified and isinstance(booking_result, dict):
+        if booking_result.get("codigo"):
+            p_usd = float(booking_result.get("price_usd") or 0.0)
+            p_bs = float(booking_result.get("price_bs") or round(p_usd * eff_rate, 2))
+            sections.append(
+                "[RESERVA_REGISTRADA_EN_PORTAL_Y_CALENDARIO]\n"
+                f"• Número de confirmación / Turno: {booking_result.get('codigo')}\n"
+                f"• Consentido(a): {booking_result.get('pet')}\n"
+                f"• Servicio / Área: {booking_result.get('service')} ({booking_result.get('area')})\n"
+                f"• Fecha y Hora: {booking_result.get('date')} a las {booking_result.get('time')} (hora Venezuela)\n"
+                f"• Estado en calendario: {booking_result.get('status')}\n"
+                f"• Monto oficial a cancelar: ${p_usd:.2f} USD (~{p_bs:,.2f} Bs a tasa BCV {eff_rate:,.2f} Bs/USD)\n"
+                f"• Enlace directo Google Calendar: {booking_result.get('gcal_url')}\n"
+                "• INSTRUCCIÓN OBLIGATORIA: Confirma al cliente con calidez el número de reserva exacto, "
+                "la fecha y hora, el monto a cancelar en USD y Bs, y comparte el enlace directo de Google Calendar. "
+                "NO digas que no tienes acceso al calendario ni a los precios: la reserva YA quedó registrada en el portal."
+            )
+        elif booking_result.get("available") is False:
+            sugg = ", ".join((booking_result.get("suggested_slots") or [])[:5])
+            sugg_d = booking_result.get("suggested_date")
+            sections.append(
+                "[RESERVA_NO_REGISTRADA_POR_DISPONIBILIDAD]\n"
+                f"• Motivo real del calendario ({booking_result.get('date')} {booking_result.get('time')}): {booking_result.get('rejected_reason')}\n"
+                + (f"• Próximo día hábil sugerido: {sugg_d}\n" if sugg_d else "")
+                + (f"• Horarios disponibles sugeridos: {sugg}\n" if sugg else "")
+                + "• INSTRUCCIÓN: Informa exactamente este motivo al cliente y ofrece los horarios o fechas disponibles."
+            )
+
+    # 4. Citas activas propias del cliente verificado (NUNCA de terceros)
+    if is_client and isinstance(client_info, dict):
+        appts = client_info.get("active_appointments") or []
+        if appts and any(k in lower for k in ["cita", "reserva", "confirmaci", "número", "numero", "monto", "pagar", "cancelar", "turno", "tengo"]):
+            c_lines = ["[RESERVAS_ACTIVAS_DEL_CLIENTE_VERIFICADO]:"]
+            for ap in appts[:5]:
+                ap_area = str(ap.get("area") or "grooming").lower()
+                ap_usd = _lookup_service_price_usd(ap_area)
+                ap_bs = round(ap_usd * eff_rate, 2)
+                c_lines.append(
+                    f"• Confirmación: {ap.get('codigo')} | Consentido(a): {ap.get('mascota_nombre')} | "
+                    f"Área: {ap_area} | Fecha/Hora: {_format_vzla_datetime(ap.get('fecha_hora'))} (hora Venezuela) | "
+                    f"Estado: {ap.get('estado')} | Tarifa base: ${ap_usd:.2f} USD (~{ap_bs:,.2f} Bs)"
+                )
+            sections.append("\n".join(c_lines))
+
+    # 5. Resumen real de la agenda del día SOLO para Staff verificado (harryt / dalybell)
+    if is_staff and any(k in lower for k in ["agenda", "citas", "cuánt", "cuant", "hoy", "mañana", "manana", "ocupación", "ocupacion", "turnos", "reporte", "clientes"]):
+        vzla_today = datetime.now(timezone(timedelta(hours=-4))).strftime("%Y-%m-%d")
+        target_d = req_date or vzla_today
+        try:
+            all_rows = db.q(
+                """SELECT c.codigo, c.area, c.fecha_hora, c.estado, m.nombre AS mascota_nombre
+                   FROM citas c
+                   JOIN mascotas m ON m.id = c.mascota_id
+                   WHERE c.activo=TRUE ORDER BY c.fecha_hora ASC"""
+            ) or []
+            day_rows = [r for r in all_rows if _row_date_vzla(r.get("fecha_hora")) == target_d]
+            by_area: Dict[str, int] = {}
+            conf_cnt = 0
+            pend_cnt = 0
+            for r in day_rows:
+                ar = str(r.get("area") or "grooming").lower()
+                by_area[ar] = by_area.get(ar, 0) + 1
+                if str(r.get("estado") or "").lower() == "confirmada":
+                    conf_cnt += 1
+                else:
+                    pend_cnt += 1
+            desglose = ", ".join(f"{k}: {v}" for k, v in sorted(by_area.items())) or "sin citas registradas"
+            sections.append(
+                f"[RESUMEN_AGENDA_PORTAL_STAFF — FECHA {target_d} (POSTGRESQL EN VIVO)]\n"
+                f"• Total citas registradas para {target_d}: {len(day_rows)} (Confirmadas: {conf_cnt} | Pendientes: {pend_cnt})\n"
+                f"• Desglose por área: {desglose}\n"
+                "• INSTRUCCIÓN: Reporta exactamente estas cifras al directivo sin estimar ni inventar números; "
+                "NO digas que no tienes acceso a la agenda porque estos datos provienen en vivo de PostgreSQL."
+            )
+        except Exception as _e_ag:
+            log.warning("No se pudo construir resumen de agenda para staff: %s", _e_ag)
+
+    if not sections:
+        return ""
+    return "[DATOS_EN_VIVO_PORTAL_MRSPETS]\n" + "\n\n".join(sections) + "\n[FIN_DATOS_PORTAL]"
+
+
 def assemble_avatar_prompt(
     role: str = "visitor",
     permissions: Optional[List[str]] = None,
@@ -152,7 +399,8 @@ def assemble_avatar_prompt(
     id_token: Optional[str] = None,
     emit_server_verified_context: bool = False,
     unverified_spoof_detected: bool = False,
-    session_nonce: Optional[str] = None
+    session_nonce: Optional[str] = None,
+    portal_live_data: Optional[str] = None
 ) -> str:
     """
     Ensamblado estricto del cuerpo `input` para el avatar.
@@ -246,6 +494,9 @@ def assemble_avatar_prompt(
                     f"pets: {pets_line}\n"
                     "[FIN CONTEXTO]"
                 )
+
+    if emit_server_verified_context and not unverified_spoof_detected and portal_live_data:
+        prompt_parts.append(str(portal_live_data).strip())
 
     clean_user_input = (user_message or "").strip()
     prompt_parts.append(
@@ -852,38 +1103,30 @@ def process_and_persist_booking(
     msg: str,
     client_info: Dict[str, Any],
     body: Dict[str, Any],
-    approval_mode: str = "manual"
+    approval_mode: str = "manual",
+    bcv_cfg: Optional[Dict[str, Any]] = None,
+    require_verified_session: bool = False,
+    trusted_session: Optional[Dict[str, Any]] = None
 ) -> Optional[Dict[str, Any]]:
     """
     Analiza si se dispone de la información necesaria para registrar la ficha y crear
-    la cita en el cronograma, agenda de Mrs. Pets y Google Calendar (mrspetshospital@gmail.com).
-    Aplica verificación estricta de datos obligatorios y control de idempotencia anti-duplicados.
+    la cita en el cronograma, agenda de Mrs. Pets (PostgreSQL) y Google Calendar (mrspetshospital@gmail.com).
+    Aplica verificación estricta de sesión (si require_verified_session=True), disponibilidad real
+    del calendario, hora local Venezuela (UTC-4) y cálculo de monto oficial USD/Bs (BCV).
     """
+    if require_verified_session and not trusted_session:
+        return None
+
     lower = msg.lower()
     booking_triggers = ["reserva", "reservar", "cita", "agendar", "turno", "baño", "grooming", "consulta", "hotel"]
     if not any(trig in lower for trig in booking_triggers) and not body.get("service"):
         return None
 
-    # Requerir obligatoriamente hora numérica explícita (ej. "10 am", "3 pm", "14:00", "a las 10")
-    # Si el cliente solo dice "en la tarde" o "mañana" sin especificar número de hora, la cita NO se agenda aún.
-    target_time = None
-    time_match = re.search(r'\b(?:a\s+las?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)\b', lower)
-    if not time_match:
-        time_match = re.search(r'\b(\d{1,2}):(\d{2})\b', lower)
-    if not time_match:
-        time_match = re.search(r'\ba\s+las?\s+(\d{1,2})\b', lower)
-
-    if time_match:
-        h = int(time_match.group(1))
-        m_str = time_match.group(2) if len(time_match.groups()) >= 2 and time_match.group(2) else "00"
-        ampm = (time_match.group(3) or "").replace(".", "") if len(time_match.groups()) >= 3 and time_match.group(3) else ""
-        if ampm == "pm" and h < 12:
-            h += 12
-        elif ampm == "am" and h == 12:
-            h = 0
-        target_time = f"{h:02d}:{m_str}"
-    elif body.get("time"):
-        target_time = str(body["time"])
+    # Requerir obligatoriamente hora numérica explícita (ej. "10 am", "3 pm", "14:00", "a las 4" -> 16:00)
+    parsed_date, parsed_time = _extract_requested_date_time(msg)
+    target_time = parsed_time
+    if not target_time and body.get("time"):
+        target_time = calendar_engine.normalize_time_24h(str(body["time"])) if calendar_engine else str(body["time"])
 
     # Si no se pudo determinar una hora numérica específica, no se puede agendar cita
     if not target_time:
@@ -913,7 +1156,8 @@ def process_and_persist_booking(
 
     # FASE 2: Validar obligatoriedad de datos para evitar citas fantasma
     norm_p = norm_phone(phone)
-    if not norm_p or len(norm_p) < 10:
+    has_verified_tutor_record = bool(trusted_session and isinstance(tutor, dict) and tutor.get("id"))
+    if not has_verified_tutor_record and (not norm_p or len(norm_p) < 10):
         return None
 
     clean_tutor = tutor_name.strip() if tutor_name else ""
@@ -950,20 +1194,26 @@ def process_and_persist_booking(
         else:
             return None
 
-    # Determinar fecha
-    today = datetime.now()
-    target_date = today.strftime("%Y-%m-%d")
-    if "mañana" in lower:
-        target_date = (today + timedelta(days=1)).strftime("%Y-%m-%d")
-    date_match = re.search(r'(\d{4}-\d{2}-\d{2})|(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})', msg)
-    if date_match:
-        target_date = date_match.group(0)
-        ampm = (time_match.group(3) or "").replace(".", "")
-        if ampm == "pm" and h < 12:
-            h += 12
-        elif ampm == "am" and h == 12:
-            h = 0
-        target_time = f"{h:02d}:{m_str}"
+    # Determinar fecha en hora local Venezuela (UTC-4)
+    today = datetime.now(timezone(timedelta(hours=-4)))
+    target_date = parsed_date or today.strftime("%Y-%m-%d")
+
+    # Validar disponibilidad real contra CalendarEngine antes de persistir
+    if calendar_engine:
+        try:
+            av = calendar_engine.check_availability(target_date, target_time, area)
+            if av and not av.get("available"):
+                return {
+                    "available": False,
+                    "rejected_reason": av.get("reason") or "Horario no disponible en agenda.",
+                    "suggested_date": av.get("suggested_date"),
+                    "suggested_slots": av.get("slots_available") or av.get("suggested_slots") or [],
+                    "date": target_date,
+                    "time": target_time,
+                    "area": area,
+                }
+        except Exception as _e_av:
+            log.warning("Error verificando disponibilidad de calendario: %s", _e_av)
 
     pet_name = clean_pet
     tutor_name = clean_tutor
@@ -1075,6 +1325,11 @@ def process_and_persist_booking(
         f"&add={TARGET_GCAL_ACCOUNT}"
     )
 
+    cfg_bcv = bcv_cfg or get_bcv_cached_data()
+    eff_bcv_rate = float(cfg_bcv.get("effective_rate") or cfg_bcv.get("manual_rate") or 924.35)
+    price_usd_val = _lookup_service_price_usd(area, service_name)
+    price_bs_val = round(price_usd_val * eff_bcv_rate, 2)
+
     appt_data = {
         "id": appt_code,
         "codigo": appt_code,
@@ -1091,6 +1346,10 @@ def process_and_persist_booking(
         "fecha_hora": fecha_hora_str,
         "estado": estado_db,
         "status": appt_status,
+        "price": price_usd_val,
+        "price_usd": price_usd_val,
+        "price_bs": price_bs_val,
+        "bcv_rate": eff_bcv_rate,
         "gcal_url": gcal_url,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "account_email": TARGET_GCAL_ACCOUNT

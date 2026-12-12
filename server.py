@@ -9279,10 +9279,38 @@ async def teamily_chat(request: Request):
                 traceable_sub = first_code or (f"tutor_{traceable_sub}" if traceable_sub.isdigit() else traceable_sub)
             log.info("SESSION_NONCE %s %s", traceable_sub, session_nonce)
 
+        # 2.5 Procesar reserva real ANTES de llamar a Leia (solo para sesiones firmadas válidas)
+        # para que Leia reciba en este mismo turno el número de confirmación, monto USD/Bs y enlace Google Calendar.
+        booking_result_pre = None
+        if is_jwt_valid and trusted_session and not unverified_spoof_turn:
+            try:
+                booking_result_pre = process_and_persist_booking(
+                    msg=msg,
+                    client_info=client_info,
+                    body=body,
+                    approval_mode=approval_mode,
+                    bcv_cfg=bcv_cfg,
+                    require_verified_session=True,
+                    trusted_session=trusted_session
+                )
+            except Exception as _e_book_pre:
+                log.warning("Error procesando reserva previa al turno: %s", _e_book_pre)
+
+        from receptionBridge import build_portal_live_data_block
+        portal_live_data_block = build_portal_live_data_block(
+            role=role,
+            user_message=msg,
+            trusted_session=(trusted_session if (is_jwt_valid and not unverified_spoof_turn) else None),
+            client_info=client_info,
+            bcv_cfg=bcv_cfg,
+            booking_result=booking_result_pre,
+            unverified_spoof_detected=unverified_spoof_turn,
+        )
+
         # Ensamblado estricto en servidor (cierra el portal, no el endpoint directo):
         # - Solo el backend emite [CONTEXTO DE SESION VERIFICADA] tras validar __Host-mp_session / JWT (staff o client).
         # - Ante intento de suplantación, emite [CONTEXTO DE SESION NO VERIFICADA].
-        # - Visitante normal sin sesión: sin bloque de contexto.
+        # - Visitante normal sin sesión: sin bloque de contexto de identidad; solo catálogo público/disponibilidad sin PII.
         teamily_msg = assemble_avatar_prompt(
             role=role,
             permissions=permissions,
@@ -9296,7 +9324,8 @@ async def teamily_chat(request: Request):
             id_token=id_token_val,
             emit_server_verified_context=True,
             unverified_spoof_detected=unverified_spoof_turn,
-            session_nonce=session_nonce
+            session_nonce=session_nonce,
+            portal_live_data=portal_live_data_block
         )
 
         # Directiva tipada según la Sección 1.5 de la especificación
@@ -9388,17 +9417,12 @@ async def teamily_chat(request: Request):
                 # Si fallaron los motores de IA pero la sesión está verificada, el respaldo nombra a la persona desde la ficha
                 res_text = build_honest_fallback_message(user_name=u_name, pet_name=p_name)
 
-        # 4. Procesar y persistir reserva si los datos están completos
-        booking_data = None
-        try:
-            booking_data = process_and_persist_booking(
-                msg=msg,
-                client_info=client_info,
-                body=body,
-                approval_mode=approval_mode
-            )
-        except Exception as _e_book:
-            log.warning("Error procesando reserva: %s", _e_book)
+        # 4. Exponer la reserva registrada en el payload (ya persistida en el paso 2.5 antes de llamar a Leia)
+        booking_data = (
+            booking_result_pre
+            if (isinstance(booking_result_pre, dict) and booking_result_pre.get("codigo"))
+            else None
+        )
 
         # Debilidad 4 & 5: Registro de salud, detección de fallback y traspaso a humano tras 2 fallos
         is_system_fallback = (orch.get("active_channel") == "fallback" or responder_agent == "system" or not res_text)

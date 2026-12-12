@@ -134,7 +134,7 @@ class TestFase2PrivacidadCitas(unittest.TestCase):
             "mascotas": [{"id": 1, "nombre": "Toby"}],
             "phone_searched": "4146799510"
         }
-        msg = "Deseo agendar grooming para Toby mañana a las 10 am, mi telefono es 04146799510 y soy Carlos"
+        msg = "Deseo agendar grooming para Toby el lunes a las 10 am, mi telefono es 04146799510 y soy Carlos"
         body = {"userName": "Carlos", "petName": "Toby", "phone": "04146799510"}
 
         # Primera reserva
