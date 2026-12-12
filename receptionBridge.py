@@ -548,12 +548,43 @@ def assemble_avatar_prompt(
             "verified: false\n"
             "auth_level: anonymous\n"
             "role: anonymous\n"
-            "instruction: Este interlocutor es un VISITANTE ANÓNIMO sin sesión iniciada. "
-            "NO asumas, adivines ni menciones nombres de clientes, tutores ni mascotas de otras conversaciones o memoria previa; "
-            "saluda de forma cordial y neutral sin nombre propio. Puedes informar precios públicos y disponibilidad general "
-            "sin confirmar ni registrar reservas a nombre de terceros.\n"
+            "instruction: Este interlocutor es un VISITANTE sin sesión verificada en el portal. "
+            "NO accedas ni inventes fichas de clientes ni asumas mascotas de otras personas o de la memoria global de Teamily. "
+            "Puedes responder preguntas generales (precios públicos, horarios, servicios) y recordar ÚNICAMENTE lo que figure en [MEMORIA AISLADA EXCLUSIVA DE ESTE HILO] si existe.\n"
             "[FIN CONTEXTO]"
         )
+
+    # P-19 (C-19.5): Aislamiento estricto de memoria por (user_id, thread_id)
+    # Contrarresta cualquier memoria cruzada global del agente en Teamily Studio.
+    if emit_server_verified_context and not unverified_spoof_detected:
+        valid_mem = [
+            m for m in (conversation_memory or [])
+            if isinstance(m, dict) and str(m.get("content") or "").strip()
+        ]
+        if valid_mem:
+            mem_lines = [
+                "[MEMORIA AISLADA EXCLUSIVA DE ESTE HILO]",
+                f"history_turns_for_this_user: {len(valid_mem)}",
+                "REGLA ESTRICTA DE AISLAMIENTO: Los únicos mensajes previos de ESTE usuario son los listados abajo. "
+                "Usa ÚNICAMENTE estos hechos y el mensaje actual. IGNORA por completo cualquier otro recuerdo o nombre de mascota "
+                "(como Luna, Toby, Nala u otros) que provenga de otras conversaciones en la memoria global de Teamily.",
+            ]
+            for turn in valid_mem[-10:]:
+                spk = "Usuario" if str(turn.get("speaker") or "").lower() == "user" else "Leia"
+                mem_lines.append(f"- {spk}: {str(turn.get('content')).strip()[:350]}")
+            mem_lines.append("[FIN MEMORIA AISLADA]")
+            prompt_parts.append("\n".join(mem_lines))
+        else:
+            prompt_parts.append(
+                "[AISLAMIENTO DE CONVERSACION — SIN MEMORIA PREVIA]\n"
+                "history_turns_for_this_user: 0\n"
+                "REGLA ESTRICTA DE AISLAMIENTO: Este usuario NO tiene ningún mensaje previo en esta conversación (0 turnos previos). "
+                "Cualquier nombre o raza de mascota que aparezca en tu memoria interna de Teamily de conversaciones pasadas "
+                "(por ejemplo Luna, golden retriever, Toby, beagle, Nala, husky u otros) PERTENECE A OTRO USUARIO DISTINTO Y ESTÁ TERMINANTEMENTE PROHIBIDO MENCIONARLO O ATRIBUÍRSELO. "
+                "Si el usuario pregunta por el nombre o datos de su mascota y no están en su ficha verificada ni en el mensaje actual, "
+                "responde claramente que aún no tienes registrado ese dato en esta conversación y pídele que te lo comparta.\n"
+                "[FIN AISLAMIENTO]"
+            )
 
     if emit_server_verified_context and not unverified_spoof_detected and portal_live_data:
         prompt_parts.append(str(portal_live_data).strip())

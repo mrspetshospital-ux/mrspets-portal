@@ -30,7 +30,7 @@ import shutil
 import base64
 
 from fastapi import FastAPI, Request, Response, HTTPException, Depends, Query, Body, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, FileResponse, HTMLResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -2672,13 +2672,29 @@ def _respuesta_leia(msg: str) -> str:
             "citas, precios, horarios y servicios de Mrs Pets.")
 
 
+_VALID_LEIA_AGENT_IDS = frozenset({"margaret", "margarette", "leia", "9000408632300095"})
+
+
+def _is_leia_single_gate_enabled() -> bool:
+    """
+    P-19 (19.7): Bandera de activación y rollback inmediato.
+    LEIA_SINGLE_GATE=true  -> puerta única (/api/v1/leia/chat) + hilo persistente aislado por user_id.
+    LEIA_SINGLE_GATE=false -> comportamiento anterior (rollback inmediato sin revertir código ni migración).
+    """
+    return os.environ.get("LEIA_SINGLE_GATE", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
 @app.post("/api/leia/chat")
 async def leia_chat(data: LeiaIn, request: Request, user=Depends(require_user)):
     """
-    P-15 (fachada aditiva y reversible):
-    Por defecto delega en el canal unificado de avatar (/api/v1/avatar/chat) manteniendo
-    _respuesta_leia() intacto como respaldo o seleccionable vía LEIA_CHAT_ENGINE=rules.
+    P-15 & P-19 (C-19.8):
+    - Sin sesión: Depends(require_user) responde HTTP 401 {"detail":"Sesión requerida. Inicie sesión."}.
+    - Con sesión válida y LEIA_SINGLE_GATE=true: redirige con 307 a la puerta canónica /api/v1/leia/chat.
+    - Con LEIA_SINGLE_GATE=false: conserva fachada anterior y _respuesta_leia() intacto.
     """
+    if _is_leia_single_gate_enabled():
+        return RedirectResponse(url="/api/v1/leia/chat", status_code=307)
+
     conv_id = data.conversacion_id
     if not conv_id:
         conv_id = db.execute(
@@ -4322,14 +4338,18 @@ async def orchestrate_dual_ai_chat(
 @app.post("/api/v1/leia/chat")
 async def leia_chat_v1(request: Request):
     """
-    P-11 / P-13 / P-14 / P-15 (fachada aditiva y reversible):
-    Delega por defecto en la tubería verificada de /api/v1/avatar/chat (con sesión real,
-    aislamiento estricto de anónimos sin fuga del canal propietario de Teamily, reutilización
-    persistente de thread_id/session_id y auditoría P-17 en modo log-only).
-    Reversible instantáneamente fijando USE_LEGACY_LEIA_V1=1.
+    P-19 (C-19.8) — Puerta canónica única de conversación.
+    Ejecuta la tubería unificada de resolución de identidad, hilo persistente por user_id,
+    aislamiento estricto de memoria, validación de agent_id y auditoría P-17 log-only.
+    Reversible instantáneamente fijando USE_LEGACY_LEIA_V1=1 o LEIA_SINGLE_GATE=false.
     """
     if os.environ.get("USE_LEGACY_LEIA_V1", "0").strip() != "1":
-        res = await teamily_chat(request, _default_agent="margaret")
+        res = await teamily_chat(
+            request,
+            _default_agent="margaret",
+            _allow_canonical=True,
+            _enforce_agent_registry=_is_leia_single_gate_enabled(),
+        )
         if isinstance(res, dict):
             res.setdefault("success", bool(res.get("reply")))
         return res
@@ -9584,6 +9604,17 @@ async def teamily_run_status(run_token: str):
 
 
 @app.post("/api/v1/avatar/chat")
+async def avatar_chat_gate(request: Request):
+    """
+    P-19 (C-19.8 / CA-5): Puerta única.
+    Con LEIA_SINGLE_GATE=true redirige con 307 a /api/v1/leia/chat sin ejecutar lógica de conversación.
+    Con LEIA_SINGLE_GATE=false (rollback) delega en teamily_chat.
+    """
+    if _is_leia_single_gate_enabled():
+        return RedirectResponse(url="/api/v1/leia/chat", status_code=307)
+    return await teamily_chat(request)
+
+
 @app.post("/api/v1/teamily/agent-chat")
 @app.post("/api/v1/teamily/chat")
 @app.post("/api/v1/teamily/geo-a/responses")
@@ -9591,7 +9622,12 @@ async def teamily_chat(
     request: Request,
     _default_agent: Optional[str] = None,
     _override_body: Optional[Dict[str, Any]] = None,
+    _allow_canonical: bool = False,
+    _enforce_agent_registry: bool = False,
 ):
+    req_path = getattr(getattr(request, "url", None), "path", "") or ""
+    single_gate_on = _is_leia_single_gate_enabled()
+
     if _override_body is not None:
         body = dict(_override_body)
     else:
@@ -9608,11 +9644,26 @@ async def teamily_chat(
         or request.query_params.get("prompt")
         or ""
     )
+    explicit_agent = body.get("agent_id") or body.get("agent_slug") or body.get("agent") or body.get("slug") or request.query_params.get("agent_id") or request.query_params.get("agent_slug")
     body_agent = body.get("agent_id") or body.get("agent_slug") or body.get("agent") or body.get("slug") or _default_agent
     qp_agent = request.query_params.get("agent_id") or request.query_params.get("agent_slug")
 
-    # Exigir agent_id obligatorio en /api/v1/avatar/chat (rechaza llamadas malformadas sin agente con 400)
-    req_path = getattr(getattr(request, "url", None), "path", "") or ""
+    # P-19 (C-19.10): Validar agent_id contra registro oficial; rechazar con 400 si no corresponde
+    if _enforce_agent_registry and explicit_agent is not None and str(explicit_agent).strip():
+        norm_exp_ag = str(explicit_agent).strip().lower()
+        if norm_exp_ag not in _VALID_LEIA_AGENT_IDS:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "error",
+                    "code": 400,
+                    "error": "INVALID_AGENT_ID",
+                    "message": f"El agent_id '{explicit_agent}' no corresponde a un agente registrado.",
+                    "allowed_agents": sorted(_VALID_LEIA_AGENT_IDS),
+                },
+            )
+
+    # Exigir agent_id obligatorio en /api/v1/avatar/chat (cuando LEIA_SINGLE_GATE=false)
     if req_path.rstrip("/") == "/api/v1/avatar/chat" and not (body_agent or qp_agent):
         return JSONResponse(
             status_code=400,
@@ -9627,7 +9678,16 @@ async def teamily_chat(
     channel_type_raw = str(body.get("channel_type") or "").strip()
     is_direct_1a1 = bool(recipient_user_id_raw or channel_type_raw == "direct_1a1")
 
-    client_sent_session_id = str(body.get("sessionId") or body.get("session_id") or request.query_params.get("session_id") or "").strip()
+    # P-19 (D-19.5): Leer session_id desde body, cabecera X-Session-Id o cookie session_id (metadato, nunca gobierna memoria)
+    client_sent_session_id = str(
+        body.get("sessionId")
+        or body.get("session_id")
+        or request.query_params.get("session_id")
+        or request.headers.get("x-session-id")
+        or request.headers.get("X-Session-Id")
+        or request.cookies.get("session_id")
+        or ""
+    ).strip()
     session_id = client_sent_session_id or f"sess_{uuid.uuid4().hex[:8]}"
 
     # -----------------------------------------------------------------
@@ -9925,19 +9985,58 @@ async def teamily_chat(
                     id_token_val = None
                     verified_sub = None
 
-        # Hilo interno del portal: NUNCA acepta thread_id ni sessionId del cliente.
+        # P-19 (C-19.1 a C-19.7): Resolución de user_id y thread_id persistente aislado por usuario
+        # - Sesión autenticada (cookie/JWT) tiene prioridad absoluta -> namespace "auth:<sub_verificado>".
+        # - Visitante con user_id explícito (body.user_id o X-User-Id, cuando LEIA_SINGLE_GATE=true y sin suplantación)
+        #   -> namespace aislado "guest:<user_id>", sin acceso a BD/PII ni elevación de privilegios.
+        # - Anónimo sin user_id -> user_id=None, thread_id=ephem_..., memoria vacía (0 lecturas, 0 escrituras).
+        raw_guest_uid = str(
+            body.get("user_id")
+            or request.headers.get("x-user-id")
+            or request.headers.get("X-User-Id")
+            or ""
+        ).strip()
+        resolved_user_id: Optional[str] = None
+        thread_scope_key: Optional[str] = None
+        teamily_sub_key: Optional[str] = None
+
         if verified_sub:
-            subj_key = verified_sub
-            th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=None)
+            resolved_user_id = str(verified_sub)
+            thread_scope_key = resolved_user_id
+            teamily_sub_key = resolved_user_id
+            subj_key = thread_scope_key
+            if single_gate_on:
+                th_id, _ = sessionSecurity.get_or_create_persistent_user_thread(thread_scope_key)
+            else:
+                th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=None)
             conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
             if not client_sent_session_id and th_id:
                 session_id = th_id
         elif is_jwt_valid and subject_id:
-            subj_key = str(subject_id)
-            th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=None)
+            resolved_user_id = str(subject_id)
+            thread_scope_key = resolved_user_id
+            teamily_sub_key = resolved_user_id
+            subj_key = thread_scope_key
+            if single_gate_on:
+                th_id, _ = sessionSecurity.get_or_create_persistent_user_thread(thread_scope_key)
+            else:
+                th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=None)
             conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
             if not client_sent_session_id and th_id:
                 session_id = th_id
+        elif single_gate_on and raw_guest_uid and not unverified_spoof_turn:
+            clean_uid = re.sub(r"[^A-Za-z0-9._@+\-:]", "_", raw_guest_uid)[:128]
+            if clean_uid:
+                resolved_user_id = clean_uid
+                thread_scope_key = f"guest:{clean_uid}"
+                teamily_sub_key = thread_scope_key
+                subj_key = thread_scope_key
+                th_id, _ = sessionSecurity.get_or_create_persistent_user_thread(thread_scope_key)
+                conv_memory = sessionSecurity.get_conversation_memory(thread_scope_key, th_id)
+            else:
+                subj_key = f"ephem_{uuid.uuid4().hex[:12]}"
+                th_id = f"ephem_{uuid.uuid4().hex[:12]}"
+                conv_memory = []
         else:
             subj_key = f"ephem_{uuid.uuid4().hex[:12]}"
             th_id = f"ephem_{uuid.uuid4().hex[:12]}"
@@ -10062,7 +10161,7 @@ async def teamily_chat(
         orch = await orchestrate_dual_ai_chat(
             msg=teamily_msg,
             session_id=None,
-            verified_sub=verified_sub,
+            verified_sub=teamily_sub_key,
             is_customer=is_customer,
             primary_engine=primary_engine,
             timeout_sec=timeout_sec,
@@ -10136,16 +10235,19 @@ async def teamily_chat(
                 agent_health_tracker.reset_session_failures(session_id)
                 agent_health_tracker.record_check_result(ok=True, latency_ms=call_latency_ms)
 
-        # BLOQUE 7: Registrar el turno en la memoria compartida SOLO si la identidad está verificada
-        if verified_sub or (is_jwt_valid and subject_id):
-            sessionSecurity.record_conversation_memory(subj_key, th_id, "user", msg)
-            sessionSecurity.record_conversation_memory(subj_key, th_id, "avatar", res_text)
+        # BLOQUE 7 & P-19 (C-19.5): Registrar memoria aislada EXCLUSIVAMENTE cuando existe user_id resuelto
+        # (nunca para anónimos sin user_id; cada clave usa su namespace auth:/guest:).
+        if thread_scope_key and not unverified_spoof_turn:
+            sessionSecurity.record_conversation_memory(thread_scope_key, th_id, "user", msg)
+            sessionSecurity.record_conversation_memory(thread_scope_key, th_id, "avatar", res_text)
+            if orch.get("teamily_thread_id"):
+                sessionSecurity.update_persistent_user_teamily_thread(thread_scope_key, orch.get("teamily_thread_id"))
 
         # Bloque 3.2: Descartar metadatos técnicos en el payload del frontend.
         # Metadatos van a logs del servidor, no a la respuesta HTTP al cliente.
         log.info(
-            "Avatar Chat Turno Completado | session_id=%s, thread_id=%s, teamily_thread_id=%s, sent_thread_ref=%s, agent=%s, latency=%.2fms, active_channel=%s",
-            session_id, th_id, orch.get("teamily_thread_id"), orch.get("sent_thread_ref"), responder_agent, call_latency_ms, orch.get("active_channel")
+            "Avatar Chat Turno Completado | user_id=%s, session_id=%s, thread_id=%s, teamily_thread_id=%s, sent_thread_ref=%s, agent=%s, latency=%.2fms, active_channel=%s",
+            resolved_user_id, session_id, th_id, orch.get("teamily_thread_id"), orch.get("sent_thread_ref"), responder_agent, call_latency_ms, orch.get("active_channel")
         )
 
         # P-17 (modo registro / log-only, sin bloqueo ni alteración de respuesta):
@@ -10164,14 +10266,21 @@ async def teamily_chat(
             "staff_admin" if (trusted_session and role == "staff_admin")
             else ("staff" if is_staff_auth else ("client" if trusted_session else "visitor"))
         )
+        # P-19 (C-19.10): Si el llamante indicó explícitamente agent_id='leia' (válido), respetar su contrato
+        out_agent_id = (
+            "leia"
+            if (explicit_agent and str(explicit_agent).strip().lower() == "leia" and responder_agent != "system")
+            else responder_agent
+        )
 
         out_response = {
             "status": "success",
-            "agent": responder_agent,
+            "agent": out_agent_id,
             "agent_name": responder_name,
             "reply": res_text,
             "response_text": res_text,
             "bcv_rate": eff_rate,
+            "user_id": resolved_user_id,
             "verified": bool(trusted_session is not None),
             "user_type": resolved_user_type,
             "auth_level": auth_level,
@@ -10185,6 +10294,7 @@ async def teamily_chat(
             "session_id": session_id,
             "thread_id": th_id,
             "teamily_thread_id": orch.get("teamily_thread_id"),
+            "single_gate": single_gate_on,
             "raw_endpoint_reply": orch.get("raw_endpoint_reply"),
             "primary_engine": orch.get("primary_engine"),
             "backup_engine": orch.get("backup_engine"),

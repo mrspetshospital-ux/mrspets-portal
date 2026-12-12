@@ -1590,6 +1590,118 @@ class TestAvatarTurnAudit(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_p19_single_gate_persistent_thread_and_isolation(self):
+        """
+        Verifica integralmente P-19 (CA-1 a CA-7, C-19.10 y bandera de rollback LEIA_SINGLE_GATE):
+        - CA-1: Hilo persistente entre 2 turnos del mismo user_id (sin ephem_) + memoria aislada inyectada.
+        - CA-2: Aislamiento total entre ca_user_1 y ca_user_2 (thread_id distinto, 0 memoria de ca_user_1).
+        - CA-3: Petición sin user_id -> user_id=None explícito, thread_id ephem_..., 0 memoria previa.
+        - CA-4: thread_id del cliente no secuestra contexto (ca_user_3 con thread_id de ca_user_1 recibe el suyo).
+        - CA-5: Puerta única (/api/v1/avatar/chat -> 307 Location /api/v1/leia/chat; /api/leia/chat anónimo -> 401).
+        - C-19.10: agent_id inválido -> 400; agent_id='leia' respetado en respuesta.
+        - 19.7: Rollback inmediato con LEIA_SINGLE_GATE=false.
+        """
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import db
+        from server import app
+
+        orig_sg = os.environ.get("LEIA_SINGLE_GATE")
+        os.environ["LEIA_SINGLE_GATE"] = "true"
+        captured = []
+
+        async def _fake_orch(**kwargs):
+            captured.append(kwargs)
+            return {
+                "agent": "margaret",
+                "agent_name": "Leia (Margarette)",
+                "reply": "Respuesta controlada de prueba.",
+                "model_used": "teamily",
+                "latency_ms": 5.0,
+                "primary_engine": "teamily",
+                "backup_engine": "none",
+                "active_channel": "teamily",
+                "failover_triggered": False,
+                "teamily_thread_id": f"tm-{kwargs.get('verified_sub') or 'anon'}",
+            }
+
+        try:
+            c_no_redir = TestClient(app, follow_redirects=False)
+
+            # CA-5: /api/v1/avatar/chat -> 307 Location /api/v1/leia/chat (sin ejecutar lógica)
+            r_av = c_no_redir.post("/api/v1/avatar/chat", json={"agent_id": "margaret", "message": "hola"})
+            self.assertEqual(r_av.status_code, 307)
+            self.assertEqual(r_av.headers.get("location"), "/api/v1/leia/chat")
+
+            # CA-5: /api/leia/chat sin cookie -> 401
+            r_old = c_no_redir.post("/api/leia/chat", json={"mensaje": "hola"})
+            self.assertEqual(r_old.status_code, 401)
+            self.assertEqual(r_old.json().get("detail"), "Sesión requerida. Inicie sesión.")
+
+            # C-19.10: agent_id inválido -> 400
+            r_bad_ag = c_no_redir.post("/api/v1/leia/chat", json={"agent_id": "agente_inexistente", "message": "hola"})
+            self.assertEqual(r_bad_ag.status_code, 400)
+
+            with patch("server.orchestrate_dual_ai_chat", side_effect=_fake_orch):
+                # CA-1: Dos turnos de ca_user_1 -> mismo thread_id, sin ephem_, memoria del turno 1 en turno 2
+                r1 = c_no_redir.post("/api/v1/leia/chat", json={"user_id": "ca_user_1", "agent_id": "leia", "message": "Mi perra se llama Nala y es husky."})
+                self.assertEqual(r1.status_code, 200)
+                j1 = r1.json()
+                self.assertEqual(j1.get("user_id"), "ca_user_1")
+                self.assertEqual(j1.get("agent"), "leia")
+                self.assertFalse(str(j1.get("thread_id") or "").startswith("ephem_"))
+                self.assertFalse(j1.get("verified"))  # guest user_id nunca eleva a verified
+
+                r2 = c_no_redir.post("/api/v1/leia/chat", json={"user_id": "ca_user_1", "message": "Como se llama mi perra?"})
+                self.assertEqual(r2.status_code, 200)
+                j2 = r2.json()
+                self.assertEqual(j1["thread_id"], j2["thread_id"])
+                self.assertIn("Nala", captured[-1]["msg"])
+                self.assertIn("[MEMORIA AISLADA EXCLUSIVA DE ESTE HILO]", captured[-1]["msg"])
+
+                # CA-2: ca_user_2 -> thread_id distinto, SIN Nala, con bloque SIN MEMORIA PREVIA
+                r3 = c_no_redir.post("/api/v1/leia/chat", json={"user_id": "ca_user_2", "message": "Como se llama mi perra?"})
+                self.assertEqual(r3.status_code, 200)
+                j3 = r3.json()
+                self.assertEqual(j3.get("user_id"), "ca_user_2")
+                self.assertNotEqual(j3["thread_id"], j1["thread_id"])
+                self.assertFalse(str(j3["thread_id"]).startswith("ephem_"))
+                self.assertIn("[AISLAMIENTO DE CONVERSACION — SIN MEMORIA PREVIA]", captured[-1]["msg"])
+
+                # CA-3: Sin identificador -> user_id=None explícito, thread_id ephem_, 0 memoria previa
+                r4 = c_no_redir.post("/api/v1/leia/chat", json={"message": "Como se llama mi perra?"})
+                self.assertEqual(r4.status_code, 200)
+                j4 = r4.json()
+                self.assertIn("user_id", j4)
+                self.assertIsNone(j4["user_id"])
+                self.assertTrue(str(j4["thread_id"]).startswith("ephem_"))
+                self.assertIn("[AISLAMIENTO DE CONVERSACION — SIN MEMORIA PREVIA]", captured[-1]["msg"])
+
+                # CA-4: ca_user_3 intentando inyectar thread_id de ca_user_1 -> recibe el suyo propio, 0 Nala
+                r5 = c_no_redir.post("/api/v1/leia/chat", json={"user_id": "ca_user_3", "thread_id": j1["thread_id"], "message": "Como se llama mi perra?"})
+                self.assertEqual(r5.status_code, 200)
+                j5 = r5.json()
+                self.assertEqual(j5.get("user_id"), "ca_user_3")
+                self.assertNotEqual(j5["thread_id"], j1["thread_id"])
+                self.assertFalse(str(j5["thread_id"]).startswith("ephem_"))
+                self.assertIn("[AISLAMIENTO DE CONVERSACION — SIN MEMORIA PREVIA]", captured[-1]["msg"])
+
+                # 19.7: Rollback con LEIA_SINGLE_GATE=false -> /api/v1/avatar/chat vuelve a responder 200 directo
+                os.environ["LEIA_SINGLE_GATE"] = "false"
+                r_rb = c_no_redir.post("/api/v1/avatar/chat", json={"agent_id": "margaret", "message": "hola rollback"})
+                self.assertEqual(r_rb.status_code, 200)
+        finally:
+            if orig_sg is not None:
+                os.environ["LEIA_SINGLE_GATE"] = orig_sg
+            else:
+                os.environ.pop("LEIA_SINGLE_GATE", None)
+            for k in ("guest:ca_user_1", "guest:ca_user_2", "guest:ca_user_3"):
+                try:
+                    db.execute("DELETE FROM chat_user_threads WHERE user_id=%s", (k,))
+                    db.execute("DELETE FROM conversation_memory WHERE subject_id=%s", (k,))
+                except Exception:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

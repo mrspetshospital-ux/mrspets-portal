@@ -1977,6 +1977,109 @@ def get_conversation_memory(
         return []
 
 
+_CHAT_USER_THREADS_TABLE_READY = False
+
+
+def _ensure_chat_user_threads_table() -> None:
+    """
+    P-19 (C-19.1 & 19.7): Tabla aditiva y tolerante a rollback para persistir
+    (user_id -> thread_id, teamily_thread_id, created_at, last_seen_at).
+    """
+    global _CHAT_USER_THREADS_TABLE_READY
+    if _CHAT_USER_THREADS_TABLE_READY:
+        return
+    try:
+        if getattr(db, "IS_POSTGRES", False):
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS chat_user_threads (
+                    user_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    teamily_thread_id TEXT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )"""
+            )
+        else:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS chat_user_threads (
+                    user_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    teamily_thread_id TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+        _CHAT_USER_THREADS_TABLE_READY = True
+    except Exception as _e_ct:
+        log.warning("No se pudo inicializar tabla chat_user_threads: %s", _e_ct)
+
+
+def get_or_create_persistent_user_thread(scope_key: str) -> Tuple[str, Optional[str]]:
+    """
+    P-19 (C-19.1, C-19.2, C-19.3, C-19.5):
+    Exige scope_key no vacío. Resuelve o crea un thread_id persistente (NUNCA ephem_)
+    en chat_user_threads y actualiza last_seen_at.
+    Retorna (thread_id, teamily_thread_id).
+    """
+    clean_key = str(scope_key or "").strip()
+    if not clean_key:
+        raise ValueError("scope_key obligatorio para resolver hilo persistente")
+
+    _ensure_chat_user_threads_table()
+    stable_tid = f"th_{hashlib.sha256(clean_key.encode('utf-8')).hexdigest()[:16]}"
+    try:
+        row = db.q(
+            "SELECT thread_id, teamily_thread_id FROM chat_user_threads WHERE user_id=%s LIMIT 1",
+            (clean_key,),
+            one=True,
+        )
+        if row and row.get("thread_id") and not str(row["thread_id"]).startswith("ephem_"):
+            if getattr(db, "IS_POSTGRES", False):
+                db.execute("UPDATE chat_user_threads SET last_seen_at=NOW() WHERE user_id=%s", (clean_key,))
+            else:
+                db.execute("UPDATE chat_user_threads SET last_seen_at=CURRENT_TIMESTAMP WHERE user_id=%s", (clean_key,))
+            return str(row["thread_id"]).strip(), (str(row["teamily_thread_id"]).strip() if row.get("teamily_thread_id") else None)
+
+        if getattr(db, "IS_POSTGRES", False):
+            db.execute(
+                """INSERT INTO chat_user_threads (user_id, thread_id, created_at, last_seen_at)
+                   VALUES (%s, %s, NOW(), NOW())
+                   ON CONFLICT (user_id) DO UPDATE SET thread_id=EXCLUDED.thread_id, last_seen_at=NOW()""",
+                (clean_key, stable_tid),
+            )
+        else:
+            db.execute(
+                """INSERT OR REPLACE INTO chat_user_threads (user_id, thread_id, created_at, last_seen_at)
+                   VALUES (%s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
+                (clean_key, stable_tid),
+            )
+    except Exception as _e_gpt:
+        log.warning("Fallback determinístico en get_or_create_persistent_user_thread(%s): %s", clean_key, _e_gpt)
+    return stable_tid, None
+
+
+def update_persistent_user_teamily_thread(scope_key: str, teamily_thread_id: Optional[str]) -> None:
+    """Actualiza el teamily_thread_id asociado al usuario en chat_user_threads."""
+    clean_key = str(scope_key or "").strip()
+    clean_tm = str(teamily_thread_id or "").strip()
+    if not clean_key or not clean_tm:
+        return
+    _ensure_chat_user_threads_table()
+    try:
+        if getattr(db, "IS_POSTGRES", False):
+            db.execute(
+                "UPDATE chat_user_threads SET teamily_thread_id=%s, last_seen_at=NOW() WHERE user_id=%s",
+                (clean_tm, clean_key),
+            )
+        else:
+            db.execute(
+                "UPDATE chat_user_threads SET teamily_thread_id=%s, last_seen_at=CURRENT_TIMESTAMP WHERE user_id=%s",
+                (clean_tm, clean_key),
+            )
+    except Exception as _e_utm:
+        log.warning("No se pudo actualizar teamily_thread_id en chat_user_threads: %s", _e_utm)
+
+
 def audit_reply_identity_consistency(
     reply_text: str,
     trusted_session: Optional[Dict[str, Any]] = None,

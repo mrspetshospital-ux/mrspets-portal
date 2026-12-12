@@ -917,7 +917,7 @@
                     reqHeaders['X-MP-Session'] = avatarToken;
                 }
 
-                const res = await fetch('/api/v1/avatar/chat', {
+                const res = await fetch('/api/v1/leia/chat', {
                     method: 'POST',
                     credentials: 'same-origin',
                     headers: reqHeaders,
