@@ -517,14 +517,15 @@ def _startup():
             # P-06: Corregir atribución histórica errónea (Harryt Luzardo) en 3 citas de auditoría
             luna_sofia = db.q(
                 """SELECT m.id FROM mascotas m JOIN tutores t ON t.id = m.tutor_id
-                   WHERE UPPER(m.codigo)='PET-104' OR (LOWER(t.nombre) LIKE '%sof%' AND LOWER(m.nombre)='luna')
+                   WHERE UPPER(m.codigo)=%s OR (LOWER(t.nombre) LIKE %s AND LOWER(m.nombre)=%s)
                    LIMIT 1""",
+                ("PET-104", "%sof%", "luna"),
                 one=True,
             )
             if luna_sofia:
                 db.execute(
-                    "UPDATE citas SET mascota_id=%s WHERE codigo='AUDIT-TEST-001' AND mascota_id != %s",
-                    (luna_sofia["id"], luna_sofia["id"]),
+                    "UPDATE citas SET mascota_id=%s WHERE codigo=%s AND mascota_id != %s",
+                    (luna_sofia["id"], "AUDIT-TEST-001", luna_sofia["id"]),
                 )
             audit_mis = db.q(
                 """SELECT c.id, c.codigo, t.nombre AS tutor_nombre
@@ -535,19 +536,20 @@ def _startup():
             ) or []
             needs_prueba = [r for r in audit_mis if "harry" in str(r.get("tutor_nombre") or "").lower()]
             if needs_prueba:
-                t_prueba = db.q("SELECT id FROM tutores WHERE LOWER(nombre)='prueba' LIMIT 1", one=True)
+                t_prueba = db.q("SELECT id FROM tutores WHERE LOWER(nombre)=%s LIMIT 1", ("prueba",), one=True)
                 t_prueba_id = t_prueba["id"] if t_prueba else db.execute(
-                    "INSERT INTO tutores (nombre, telefono, sector, activo) VALUES ('Prueba', '', 'Staging', TRUE) RETURNING id",
+                    "INSERT INTO tutores (nombre, telefono, sector, activo) VALUES (%s, %s, %s, TRUE) RETURNING id",
+                    ("Prueba", "", "Staging"),
                     returning=True,
                 )
                 m_prueba = db.q(
-                    "SELECT id FROM mascotas WHERE tutor_id=%s AND LOWER(nombre)='prueba' LIMIT 1",
-                    (t_prueba_id,),
+                    "SELECT id FROM mascotas WHERE (tutor_id=%s AND LOWER(nombre)=%s) OR UPPER(codigo)=%s LIMIT 1",
+                    (t_prueba_id, "prueba", "PET-PRUEBA-01"),
                     one=True,
                 )
                 m_prueba_id = m_prueba["id"] if m_prueba else db.execute(
-                    "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES ('PET-PRUEBA-01', %s, 'Prueba', 'Perro', TRUE) RETURNING id",
-                    (t_prueba_id,),
+                    "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES (%s, %s, %s, %s, TRUE) RETURNING id",
+                    ("PET-PRUEBA-01", t_prueba_id, "Prueba", "Perro"),
                     returning=True,
                 )
                 if m_prueba_id:
