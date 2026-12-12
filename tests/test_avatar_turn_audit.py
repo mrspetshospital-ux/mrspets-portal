@@ -699,7 +699,7 @@ class TestAvatarTurnAudit(unittest.TestCase):
             self.assertEqual(r_no_user.json(), r_bad_pin.json())
             self.assertEqual(r_bad_pin.json().get("message"), "No se pudo verificar el acceso.")
 
-            # 3. Canario SESSION_NONCE en staging para staff y cliente
+            # 3. En main (producción): SESSION_NONCE retirado — sin sufijo alfanumérico en display_name
             captured_reqs = []
 
             def _cap_send(self_c, req, **kw):
@@ -718,24 +718,22 @@ class TestAvatarTurnAudit(unittest.TestCase):
                 r_s = c_anon.post(
                     "/api/v1/avatar/chat",
                     headers={"Authorization": f"Bearer {staff_jwt_3}"},
-                    json={"agent_id": "margaret", "message": "¿Cómo me llamo exactamente?"},
+                    json={"agent_id": "margaret", "message": "Buenos días"},
                 )
                 self.assertEqual(r_s.status_code, 200)
                 inp_s, ctx_s = captured_reqs[-1]
-                m_s = _re.search(r"display_name: .* · ([0-9A-F]{6})\b", inp_s)
-                self.assertIsNotNone(m_s, f"Faltó SESSION_NONCE en input staff: {inp_s}")
-                self.assertIn(m_s.group(1), str(ctx_s.get("display_name") or ""))
+                self.assertIsNone(_re.search(r"display_name: .* · [0-9A-F]{6}\b", inp_s))
+                self.assertNotIn(" · ", str(ctx_s.get("display_name") or ""))
 
                 r_c = c_cli.post(
                     "/api/v1/avatar/chat",
-                    json={"agent_id": "margaret", "message": "¿Cómo me llamo exactamente?"},
+                    json={"agent_id": "margaret", "message": "Buenos días"},
                 )
                 self.assertEqual(r_c.status_code, 200)
                 inp_c, ctx_c = captured_reqs[-1]
-                m_c = _re.search(r"display_name: Sofía Rodríguez · ([0-9A-F]{6})\b", inp_c)
-                self.assertIsNotNone(m_c, f"Faltó SESSION_NONCE en input cliente: {inp_c}")
-                self.assertIn(m_c.group(1), str(ctx_c.get("display_name") or ""))
-                self.assertNotEqual(m_s.group(1), m_c.group(1))
+                self.assertIn("display_name: Sofía Rodríguez\n", inp_c)
+                self.assertIsNone(_re.search(r"display_name: .* · [0-9A-F]{6}\b", inp_c))
+                self.assertEqual(str(ctx_c.get("display_name") or ""), "Sofía Rodríguez")
         finally:
             if calendar_engine:
                 calendar_engine._memory_appointments = [

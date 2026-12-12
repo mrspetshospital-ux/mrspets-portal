@@ -9130,21 +9130,11 @@ async def teamily_chat(request: Request):
             th_id = f"ephem_{uuid.uuid4().hex[:12]}"
             conv_memory = []
 
-        # Canario temporal SESSION_NONCE (solo en APP_ENV=staging y solo para sesiones firmadas válidas)
-        session_nonce = None
-        if (
-            is_jwt_valid
-            and trusted_session
-            and not unverified_spoof_turn
-            and os.environ.get("APP_ENV", "").strip().lower() == "staging"
-        ):
-            session_nonce = secrets.token_hex(3).upper()
-            log.info("SESSION_NONCE %s %s", str(subject_id or verified_sub or "unknown"), session_nonce)
-
         # Ensamblado estricto en servidor (cierra el portal, no el endpoint directo):
         # - Solo el backend emite [CONTEXTO DE SESION VERIFICADA] tras validar __Host-mp_session / JWT (staff o client).
         # - Ante intento de suplantación, emite [CONTEXTO DE SESION NO VERIFICADA].
         # - Visitante normal sin sesión: sin bloque de contexto.
+        # - Sin canario SESSION_NONCE en producción (main).
         teamily_msg = assemble_avatar_prompt(
             role=role,
             permissions=permissions,
@@ -9157,8 +9147,7 @@ async def teamily_chat(request: Request):
             conversation_memory=conv_memory,
             id_token=id_token_val,
             emit_server_verified_context=True,
-            unverified_spoof_detected=unverified_spoof_turn,
-            session_nonce=session_nonce
+            unverified_spoof_detected=unverified_spoof_turn
         )
 
         # Directiva tipada según la Sección 1.5 de la especificación
@@ -9167,10 +9156,6 @@ async def teamily_chat(request: Request):
         # D.1 & B5: Identificador de correlación único y registro previo en la bitácora ('en_curso')
         correlation_id = str(body.get("correlation_id") or body.get("message_id") or request.headers.get("x-message-id") or f"MSP-{uuid.uuid4().hex[:12].upper()}").strip()
         from teamilyClient import MARGARETTE_AGENT_ENDPOINT
-        resolved_display_audit = (
-            f"{u_name} · {session_nonce}" if (is_jwt_valid and trusted_session and u_name and session_nonce)
-            else (u_name if (is_jwt_valid and trusted_session) else None)
-        )
         sessionSecurity.record_turn_pre_call(
             correlation_id=correlation_id,
             session_id=th_id,
@@ -9178,7 +9163,7 @@ async def teamily_chat(request: Request):
             user_input=raw_user_msg or msg,
             endpoint_engine=MARGARETTE_AGENT_ENDPOINT,
             declared_identity=declared_identity_val,
-            resolved_identity=resolved_display_audit,
+            resolved_identity=(u_name if (is_jwt_valid and trusted_session) else None),
             id_token_audit=id_token_val
         )
 
@@ -9197,16 +9182,12 @@ async def teamily_chat(request: Request):
                         pet_names_ctx.append(_pn)
         pets_str_ctx = ",".join(pet_names_ctx)
         ctx_role = "staff" if is_staff_auth else ("cliente" if (is_jwt_valid and trusted_session) else "anonymous")
-        ctx_display_name = (
-            f"{u_name} · {session_nonce}" if (is_jwt_valid and trusted_session and u_name and session_nonce)
-            else (str(u_name) if (is_jwt_valid and trusted_session and u_name) else None)
-        )
         teamily_context_obj = {
             "verified": "true" if (is_jwt_valid and trusted_session) else "false",
             "auth_level": str(v_sess.get("auth_level", "anonymous")),
             "sub": (str(verified_sub or subject_id) if (is_jwt_valid and trusted_session and (verified_sub or subject_id)) else None),
             "role": ctx_role,
-            "display_name": ctx_display_name,
+            "display_name": (str(u_name) if (is_jwt_valid and trusted_session and u_name) else None),
             "pets": pets_str_ctx,
             "id_token": id_token_val,
         }
