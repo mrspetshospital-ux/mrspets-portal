@@ -4256,13 +4256,13 @@ class AdminEngine {
         body: JSON.stringify({ action: 'direct_gcal_sync', timestamp: new Date().toISOString() })
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.configured) {
+      if (res.ok && data.configured && ((data.synced || 0) > 0 || (data.total_upcoming || 0) === 0)) {
         if (window.app && typeof window.app.showToast === 'function') {
           window.app.showToast(`✅ Google Calendar sincronizado directamente (${data.synced || 0}/${data.total_upcoming || 0} citas en ${data.calendar_id || 'Google Calendar'}).`, 'success');
         }
-      } else if (res.ok && data.configured === false) {
+      } else if (res.ok && (data.configured === false || (data.failed || 0) > 0)) {
         if (window.app && typeof window.app.showToast === 'function') {
-          window.app.showToast('⚠️ Falta configurar GOOGLE_CALENDAR_SERVICE_ACCOUNT_JSON en Render para escribir directo en Google Calendar.', 'warning');
+          window.app.showToast(`⚠️ Google Calendar: ${data.reason || 'Falta configurar GOOGLE_CALENDAR_SERVICE_ACCOUNT_JSON en Render.'}`, 'warning');
         }
       } else {
         if (window.app && typeof window.app.showToast === 'function') {

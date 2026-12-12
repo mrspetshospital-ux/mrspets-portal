@@ -570,16 +570,21 @@ class CalendarEngine:
         if not sa_json:
             return None, "GOOGLE_CALENDAR_SERVICE_ACCOUNT_JSON no configurada en Render."
 
-        try:
-            creds = json.loads(sa_json)
-        except Exception as e:
-            return None, f"JSON de Service Account inválido: {e}"
+        # Limpiar posibles comillas exteriores o saltos literales al pegar en Render
+        cleaned_sa = sa_json.strip()
+        if (cleaned_sa.startswith("'") and cleaned_sa.endswith("'")) or (cleaned_sa.startswith('"') and cleaned_sa.endswith('"') and not cleaned_sa.startswith('{"')):
+            cleaned_sa = cleaned_sa[1:-1].strip()
 
-        client_email = creds.get("client_email")
-        private_key = creds.get("private_key")
+        try:
+            creds = json.loads(cleaned_sa, strict=False)
+        except Exception as e:
+            return None, f"JSON de Service Account inválido en Render (revisa que empiece en {{ y termine en }}): {e}"
+
+        client_email = str(creds.get("client_email") or "").strip()
+        private_key = str(creds.get("private_key") or "").replace("\\n", "\n").strip()
         token_uri = creds.get("token_uri", "https://oauth2.googleapis.com/token")
         if not client_email or not private_key:
-            return None, "Credenciales de Service Account incompletas (client_email/private_key)."
+            return None, "Credenciales de Service Account incompletas (falta client_email o private_key)."
 
         try:
             import jwt
