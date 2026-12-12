@@ -284,6 +284,31 @@ def _seed_staging_test_client_pin_if_configured() -> bool:
     return True
 
 
+def _revoke_burned_legacy_client_pins_in_production(app_env: str) -> int:
+    """
+    Revoca automáticamente en producción cualquier pin_hash o password_hash heredado de clientes
+    que coincida con los PINs quemados/por defecto ('1234', '2026'), cerrando el acceso fail-closed
+    sin eliminar la ficha del tutor ni requerir intervención manual en SQL/consola.
+    """
+    if str(app_env or "").strip().lower() != "production":
+        return 0
+    revoked = 0
+    rows = db.q("SELECT id, pin_hash, password_hash FROM tutores WHERE pin_hash IS NOT NULL OR password_hash IS NOT NULL") or []
+    for r in rows:
+        tid = r.get("id")
+        bad_pin = bool(r.get("pin_hash")) and any(sec.verify_password(p, r["pin_hash"]) for p in ("1234", "2026"))
+        bad_pwd = bool(r.get("password_hash")) and any(sec.verify_password(p, r["password_hash"]) for p in ("1234", "2026"))
+        if bad_pin or bad_pwd:
+            db.execute(
+                "UPDATE tutores SET pin_hash = CASE WHEN %s THEN NULL ELSE pin_hash END, "
+                "password_hash = CASE WHEN %s THEN NULL ELSE password_hash END WHERE id = %s",
+                (bad_pin, bad_pwd, tid),
+            )
+            revoked += 1
+            log.warning("INSECURE_LEGACY_PIN_REVOKED tutor_id=%s", tid)
+    return revoked
+
+
 @app.on_event("startup")
 def _startup():
     raw_app_env = os.environ.get("APP_ENV", "").strip().lower()
@@ -458,6 +483,13 @@ def _startup():
         _seed_staging_test_client_pin_if_configured()
     except Exception as e_seed_pin:
         log.warning("No se pudo sincronizar STAGING_TEST_CLIENT_PIN: %s", e_seed_pin)
+
+    # Cierre automático de PINs heredados quemados ('1234', '2026') en producción
+    try:
+        if app_env == "production":
+            _revoke_burned_legacy_client_pins_in_production(app_env)
+    except Exception as e_rev_pin:
+        log.warning("No se pudo revocar PINs heredados en producción: %s", e_rev_pin)
 
     # Inicialización de la Tutora Propietaria Dalybell Ramírez y Princesa / Sofía (Yorkshire)
     try:

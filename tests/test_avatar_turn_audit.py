@@ -734,6 +734,17 @@ class TestAvatarTurnAudit(unittest.TestCase):
                 self.assertIn("display_name: Sofía Rodríguez\n", inp_c)
                 self.assertIsNone(_re.search(r"display_name: .* · [0-9A-F]{6}\b", inp_c))
                 self.assertEqual(str(ctx_c.get("display_name") or ""), "Sofía Rodríguez")
+
+            # 4. Revocación automática de PIN heredado '1234' en producción
+            from server import _revoke_burned_legacy_client_pins_in_production
+            import security as _sec
+            sof_row = db.q("SELECT id FROM tutores WHERE LOWER(nombre) LIKE %s LIMIT 1", ("%sof%",), one=True)
+            if sof_row:
+                db.execute("UPDATE tutores SET pin_hash=%s WHERE id=%s", (_sec.hash_password("1234"), sof_row["id"]))
+                rev_cnt = _revoke_burned_legacy_client_pins_in_production("production")
+                self.assertGreaterEqual(rev_cnt, 1)
+                sof_after = db.q("SELECT pin_hash FROM tutores WHERE id=%s", (sof_row["id"],), one=True)
+                self.assertIsNone(sof_after.get("pin_hash"))
         finally:
             if calendar_engine:
                 calendar_engine._memory_appointments = [
