@@ -1217,6 +1217,251 @@ class TestAvatarTurnAudit(unittest.TestCase):
             else:
                 os.environ.pop("APP_ENV", None)
 
+    def test_margarette_deep_acceptance_matrix_and_isolation(self):
+        """
+        Regresión profunda exigida por Margarette antes de promover a producción:
+        1. P-01/P-02: Aislamiento estricto cliente A vs cliente B vs anónimo, y no elevación con cookies combinadas/alteradas.
+        2. P-04: Todas las variantes de rechazo en POST /upload-video (cabecera antigua, vacía, sin cookies, expirada, cliente 403, staff 400).
+        3. P-05/P-07/P-08: Solapamientos 60/90/120 min, límites 08:00 y 18:00, cruce de mediodía y cierre.
+        4. P-10: Matriz real de los 5 roles (recepcion, groomer, veterinario, gerencia, admin) sobre los 7 endpoints efectivos.
+        5. Regresión del puente de identidad del avatar: identidad visible != autenticación != autorización != alcance de datos.
+        """
+        from fastapi.testclient import TestClient
+        import db
+        import security as sec
+        from server import app, calendar_engine
+
+        orig_env = os.environ.get("APP_ENV")
+        orig_pin = os.environ.get("STAGING_TEST_CLIENT_PIN")
+        os.environ["APP_ENV"] = "staging"
+        os.environ["STAGING_TEST_CLIENT_PIN"] = "PinMatrix99!"
+        created_codes = []
+        created_roles = ["m_recepcion", "m_groomer", "m_veterinario", "m_gerencia", "m_admin"]
+        created_tutors = []
+        created_pets = []
+        try:
+            # Sembrar 5 usuarios con los 5 roles oficiales
+            db.execute("DELETE FROM staff_users WHERE username IN ('m_recepcion','m_groomer','m_veterinario','m_gerencia','m_admin')")
+            role_map = {
+                "m_recepcion": "recepcion",
+                "m_groomer": "groomer",
+                "m_veterinario": "veterinario",
+                "m_gerencia": "gerencia",
+                "m_admin": "admin",
+            }
+            for uname, rname in role_map.items():
+                db.execute(
+                    "INSERT INTO staff_users (username, nombre, password_hash, rol, activo) VALUES (%s,%s,%s,%s,TRUE)",
+                    (uname, f"Staff {rname.title()}", sec.hash_password("ClaveMatriz_88!"), rname),
+                )
+
+            # Sembrar Cliente A y Cliente B aislados con sus propias mascotas y citas
+            tid_a = db.execute(
+                "INSERT INTO tutores (nombre, telefono, telefono_norm, pin_hash, sector, activo) VALUES (%s,%s,%s,%s,%s,TRUE) RETURNING id",
+                ("Cliente Aislado A", "+58 414-7000001", "4147000001", sec.hash_password("PinCliA_77"), "Norte"),
+                returning=True,
+            )
+            tid_b = db.execute(
+                "INSERT INTO tutores (nombre, telefono, telefono_norm, pin_hash, sector, activo) VALUES (%s,%s,%s,%s,%s,TRUE) RETURNING id",
+                ("Cliente Aislado B", "+58 414-7000002", "4147000002", sec.hash_password("PinCliB_77"), "Sur"),
+                returning=True,
+            )
+            created_tutors.extend([tid_a, tid_b])
+            pid_a = db.execute(
+                "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES (%s,%s,%s,%s,TRUE) RETURNING id",
+                ("PET-ISO-A", tid_a, "MascotaA", "Perro"),
+                returning=True,
+            )
+            pid_b = db.execute(
+                "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES (%s,%s,%s,%s,TRUE) RETURNING id",
+                ("PET-ISO-B", tid_b, "MascotaB", "Gato"),
+                returning=True,
+            )
+            created_pets.extend([pid_a, pid_b])
+
+            db.execute(
+                "INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, activo) VALUES (%s,%s,%s,%s,%s,'confirmada',TRUE)",
+                ("ISO-CITA-A", pid_a, "grooming", "2026-12-23 09:00:00-04:00", 60),
+            )
+            db.execute(
+                "INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, activo) VALUES (%s,%s,%s,%s,%s,'confirmada',TRUE)",
+                ("ISO-CITA-B", pid_b, "grooming", "2026-12-23 10:00:00-04:00", 60),
+            )
+            created_codes.extend(["ISO-CITA-A", "ISO-CITA-B"])
+
+            # 1. P-01 / P-02: Aislamiento Cliente A vs Cliente B vs Anónimo + No elevación con cookies combinadas
+            c_anon = TestClient(app)
+            self.assertEqual(c_anon.get("/api/citas").status_code, 401)
+            r_ev_an = c_anon.get("/api/v1/calendario/eventos?desde=2026-12-23&hasta=2026-12-23")
+            self.assertEqual(r_ev_an.status_code, 200)
+            self.assertEqual(r_ev_an.json()["caller_role"], "anonymous")
+            self.assertEqual(r_ev_an.json()["citas"], [])
+            self.assertNotIn("Cliente Aislado", r_ev_an.text)
+
+            c_cli_a = TestClient(app)
+            r_log_a = c_cli_a.post("/api/auth/cliente/login", json={"identificador": "4147000001", "password": "PinCliA_77"})
+            self.assertEqual(r_log_a.status_code, 200)
+            r_citas_a = c_cli_a.get("/api/citas")
+            self.assertEqual(r_citas_a.status_code, 200)
+            codes_a = [c["codigo"] for c in r_citas_a.json()["citas"]]
+            self.assertIn("ISO-CITA-A", codes_a)
+            self.assertNotIn("ISO-CITA-B", codes_a)
+
+            r_ev_a = c_cli_a.get("/api/v1/calendario/eventos?desde=2026-12-23&hasta=2026-12-23")
+            self.assertEqual(r_ev_a.status_code, 200)
+            self.assertEqual(r_ev_a.json()["caller_role"], "client")
+            ev_codes_a = [c["codigo"] for c in r_ev_a.json()["citas"]]
+            self.assertIn("ISO-CITA-A", ev_codes_a)
+            self.assertNotIn("ISO-CITA-B", ev_codes_a)
+
+            # Intento de elevación mezclando cookie cliente válida + cookie staff falsificada
+            c_mix = TestClient(app)
+            c_mix.cookies.set("mrspets_session", r_log_a.cookies.get("mrspets_session"))
+            c_mix.cookies.set("__Host-mp_session", "fake.staff.admin.token")
+            self.assertEqual(c_mix.get("/api/staff/users").status_code, 403)
+            self.assertEqual(c_mix.get("/api/auditoria").status_code, 403)
+            self.assertEqual(c_mix.post("/upload-video", content=b"x").status_code, 403)
+
+            # 2. P-04: Variantes completas de rechazo en POST /upload-video
+            self.assertEqual(c_anon.post("/upload-video", headers={"X-Staff-Control-Key": "nicole"}, content=b"x").status_code, 401)
+            self.assertEqual(c_anon.post("/upload-video", headers={"X-Staff-Control-Key": ""}, content=b"x").status_code, 401)
+            self.assertEqual(c_anon.post("/upload-video", content=b"x").status_code, 401)
+            c_exp = TestClient(app)
+            c_exp.cookies.set("mrspets_session", "expired_token_000.invalid_sig")
+            c_exp.cookies.set("mp_session", "expired_token_000.invalid_sig")
+            self.assertEqual(c_exp.post("/upload-video", content=b"x").status_code, 401)
+            self.assertEqual(c_cli_a.post("/upload-video", content=b"x").status_code, 403)
+
+            # 3. P-10: Matriz real de los 5 roles (recepcion, groomer, veterinario, gerencia, admin)
+            expected_matrix = {
+                "recepcion":   {"exp": 403, "rep": 403, "aud": 403, "del": 403, "staff": 403},
+                "groomer":     {"exp": 403, "rep": 403, "aud": 403, "del": 403, "staff": 403},
+                "veterinario": {"exp": 200, "rep": 403, "aud": 403, "del": 403, "staff": 403},
+                "gerencia":    {"exp": 200, "rep": 200, "aud": 200, "del": 200, "staff": 200},
+                "admin":       {"exp": 200, "rep": 200, "aud": 200, "del": 200, "staff": 200},
+            }
+            for uname, rname in role_map.items():
+                cl = TestClient(app)
+                self.assertEqual(cl.post("/api/auth/login", json={"username": uname, "password": "ClaveMatriz_88!"}).status_code, 200)
+                exp = expected_matrix[rname]
+
+                # /api/auth/permisos coincide con la matriz real
+                rp = cl.get("/api/auth/permisos")
+                self.assertEqual(rp.status_code, 200)
+                pm = rp.json()["permisos"]
+                self.assertEqual(pm["expedientes"], exp["exp"] == 200, f"permisos.expedientes mismatch para {rname}")
+                self.assertEqual(pm["reportes"], exp["rep"] == 200, f"permisos.reportes mismatch para {rname}")
+                self.assertEqual(pm["auditoria"], exp["aud"] == 200, f"permisos.auditoria mismatch para {rname}")
+                self.assertEqual(pm["borrar_citas"], exp["del"] == 200, f"permisos.borrar_citas mismatch para {rname}")
+                self.assertEqual(pm["gestionar_staff"], exp["staff"] == 200, f"permisos.gestionar_staff mismatch para {rname}")
+
+                # Lectura operativa (todos staff -> 200) y /upload-video vacío (todos staff -> 400 pasa auth)
+                self.assertEqual(cl.get("/api/citas").status_code, 200, f"lectura {rname}")
+                self.assertEqual(cl.post("/upload-video", content=b"").status_code, 400, f"upload-video staff {rname}")
+
+                # Escritura citas (todos staff -> 200)
+                c_code = f"MTX-{rname[:3].upper()}-1"
+                r_wr = cl.post(
+                    "/api/v1/calendario/citas",
+                    json={"id": c_code, "tutor_id": tid_a, "mascota_id": pid_a, "fecha": "2026-12-24", "hora": "08:00", "area": "grooming"},
+                )
+                self.assertEqual(r_wr.status_code, 200, f"escritura {rname}: {r_wr.text}")
+                created_codes.append(c_code)
+
+                # Expedientes (POST historial)
+                r_exp = cl.post(f"/api/mascotas/{pid_a}/historial", json={"motivo": "Control matriz", "diagnostico": "Sano"})
+                self.assertEqual(r_exp.status_code, exp["exp"], f"expedientes {rname}")
+
+                # Reportes y Auditoría
+                self.assertEqual(cl.get("/api/reportes/ventas").status_code, exp["rep"], f"reportes {rname}")
+                self.assertEqual(cl.get("/api/auditoria").status_code, exp["aud"], f"auditoria {rname}")
+
+                # Borrado lógico vía DELETE y bloqueo de bypass vía PATCH activo=false
+                cid_num = r_wr.json()["cita"]["cita_id"]
+                self.assertEqual(cl.patch(f"/api/citas/{cid_num}", json={"activo": False}).status_code, exp["del"], f"patch activo {rname}")
+                self.assertEqual(cl.delete(f"/api/citas/{c_code}").status_code, exp["del"], f"delete {rname}")
+
+                # Gestión de staff (POST /api/staff/users)
+                r_st = cl.post(
+                    "/api/staff/users",
+                    json={"username": f"tmp_sub_{rname}", "nombre": "Sub Prueba", "rol": "recepcion", "password": "ClaveSub_99!"},
+                )
+                self.assertEqual(r_st.status_code, exp["staff"], f"gestionar_staff {rname}")
+                if r_st.status_code == 200:
+                    db.execute("DELETE FROM staff_users WHERE username=%s", (f"tmp_sub_{rname}",))
+
+            # 4. P-05 / P-07 / P-08: Solapamientos 60/90/120 min, límites 08:00-18:00 y cruce mediodía/cierre
+            c_adm = TestClient(app)
+            self.assertEqual(c_adm.post("/api/auth/login", json={"username": "m_admin", "password": "ClaveMatriz_88!"}).status_code, 200)
+            # Límites exactos
+            self.assertEqual(c_adm.post("/api/v1/calendario/citas", json={"tutor_id": tid_a, "mascota_id": pid_a, "fecha": "2026-12-26", "hora": "07:30", "area": "grooming"}).status_code, 422)
+            self.assertEqual(c_adm.post("/api/v1/calendario/citas", json={"tutor_id": tid_a, "mascota_id": pid_a, "fecha": "2026-12-26", "hora": "18:00", "area": "grooming"}).status_code, 422)
+            # Cruce de cierre: 17:00 + 90 min (Corte) = 18:30 -> 422; 17:00 + 120 min (Circuito 7 Estaciones) = 19:00 -> 422
+            self.assertEqual(c_adm.post("/api/v1/calendario/citas", json={"tutor_id": tid_a, "mascota_id": pid_a, "fecha": "2026-12-26", "hora": "17:00", "area": "grooming", "service": "Corte de Raza"}).status_code, 422)
+            self.assertEqual(c_adm.post("/api/v1/calendario/citas", json={"tutor_id": tid_a, "mascota_id": pid_a, "fecha": "2026-12-26", "hora": "17:00", "area": "grooming", "service": "Circuito Grooming Spa 7 Estaciones"}).status_code, 422)
+            # 17:00 + 60 min (exactamente 18:00) -> 200
+            r_17 = c_adm.post("/api/v1/calendario/citas", json={"id": "OVL-1700-60", "tutor_id": tid_a, "mascota_id": pid_a, "fecha": "2026-12-26", "hora": "17:00", "area": "grooming", "service": "Baño Express"})
+            self.assertEqual(r_17.status_code, 200)
+            self.assertEqual(r_17.json()["duracion_min"], 60)
+            created_codes.append("OVL-1700-60")
+            # Cruce mediodía: 11:30 + 90 min (Corte -> 11:30-13:00) debe bloquear 11:00 y 12:00 en disponibilidad
+            r_mid = c_adm.post("/api/v1/calendario/citas", json={"id": "OVL-MID-90", "tutor_id": tid_a, "mascota_id": pid_a, "fecha": "2026-12-26", "hora": "11:30", "area": "grooming", "service": "Corte de Raza"})
+            self.assertEqual(r_mid.status_code, 200)
+            self.assertEqual(r_mid.json()["duracion_min"], 90)
+            created_codes.append("OVL-MID-90")
+            r_disp26 = c_anon.get("/api/v1/calendario/disponibilidad?fecha=2026-12-26&area=grooming")
+            horas26 = [s["hora"] for s in r_disp26.json()["slots"]]
+            self.assertNotIn("11:00", horas26)
+            self.assertNotIn("12:00", horas26)
+            self.assertNotIn("17:00", horas26)
+            self.assertIn("08:00", horas26)
+            self.assertIn("13:00", horas26)
+
+            # 5. Regresión del puente de identidad del avatar (4 capas separadas)
+            # (a) Identidad visible sin sesión -> /api/session/context sigue anonymous y /api/citas da 401
+            r_ctx_an = c_anon.get("/api/session/context")
+            self.assertEqual(r_ctx_an.status_code, 200)
+            self.assertEqual(r_ctx_an.json().get("auth_level"), "anonymous")
+            self.assertEqual(c_anon.get("/api/citas").status_code, 401)
+            # (b) Autenticación real de cliente -> /api/session/context = client_verified, alcance limitado a sus citas, 403 en staff
+            r_ctx_cli = c_cli_a.get("/api/session/context")
+            self.assertEqual(r_ctx_cli.status_code, 200)
+            self.assertEqual(r_ctx_cli.json().get("auth_level"), "client_verified")
+            self.assertEqual(c_cli_a.get("/api/staff/users").status_code, 403)
+        finally:
+            for cd in created_codes:
+                try:
+                    db.execute("DELETE FROM citas WHERE codigo=%s", (cd,))
+                except Exception:
+                    pass
+                if calendar_engine:
+                    calendar_engine._memory_appointments = [
+                        a for a in calendar_engine._memory_appointments if a.get("codigo") != cd and a.get("id") != cd
+                    ]
+            for pid in created_pets:
+                try:
+                    db.execute("DELETE FROM historial_clinico WHERE mascota_id=%s", (pid,))
+                    db.execute("DELETE FROM mascotas WHERE id=%s", (pid,))
+                except Exception:
+                    pass
+            for tid in created_tutors:
+                try:
+                    db.execute("DELETE FROM tutores WHERE id=%s", (tid,))
+                except Exception:
+                    pass
+            try:
+                db.execute("DELETE FROM staff_users WHERE username IN ('m_recepcion','m_groomer','m_veterinario','m_gerencia','m_admin')")
+            except Exception:
+                pass
+            if orig_env is not None:
+                os.environ["APP_ENV"] = orig_env
+            else:
+                os.environ.pop("APP_ENV", None)
+            if orig_pin is not None:
+                os.environ["STAGING_TEST_CLIENT_PIN"] = orig_pin
+            else:
+                os.environ.pop("STAGING_TEST_CLIENT_PIN", None)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -510,10 +510,31 @@ def _startup():
             db.execute(
                 "UPDATE citas SET duracion_min=120 WHERE codigo='PEND-RES-1215-006' AND (duracion_min IS NULL OR duracion_min != 120)"
             )
-            # P-09: Desactivar las 2 filas de QA ya canceladas (borrado lógico)
-            db.execute(
-                "UPDATE citas SET activo=FALSE, estado='cancelada' WHERE codigo IN ('QA-TEST-DELETE-ME', 'APT-46B3AB') AND activo=TRUE"
-            )
+            # P-09 & higiene QA/temporal: Desactivar filas QA y temporales de verificación + auditoría + limpieza GCal
+            qa_tmp_codes = ("QA-TEST-DELETE-ME", "APT-46B3AB", "APT-120650", "APT-8E5598")
+            for q_code in qa_tmp_codes:
+                q_row = db.q("SELECT id, activo, estado FROM citas WHERE codigo=%s LIMIT 1", (q_code,), one=True)
+                if q_row:
+                    if q_row.get("activo") or q_row.get("estado") != "cancelada":
+                        db.execute("UPDATE citas SET activo=FALSE, estado='cancelada' WHERE id=%s", (q_row["id"],))
+                    aud_exists = db.q(
+                        "SELECT id FROM auditoria WHERE tabla=%s AND accion=%s AND registro_id=%s LIMIT 1",
+                        ("citas", "DELETE", q_row["id"]),
+                        one=True,
+                    )
+                    if not aud_exists:
+                        sec.audit(
+                            "citas", "DELETE", q_row["id"], campo="activo",
+                            antes="True", despues="False",
+                            usuario={"tipo": "staff", "id": 0, "nombre": "staging_hygiene"},
+                        )
+                    if calendar_engine:
+                        try:
+                            g_del = calendar_engine.delete_appointment_from_google_calendar(q_code)
+                            if g_del.get("deleted_count"):
+                                log.info("Limpieza Google Calendar staging: %s -> %s", q_code, g_del)
+                        except Exception:
+                            pass
             # P-06: Corregir atribución histórica errónea (Harryt Luzardo) en 3 citas de auditoría
             luna_sofia = db.q(
                 """SELECT m.id FROM mascotas m JOIN tutores t ON t.id = m.tutor_id
@@ -1990,13 +2011,15 @@ def movimiento_inventario(pid: int, tipo: str = Body(...), cantidad: int = Body(
 # =====================================================================
 @app.get("/api/citas")
 def listar_citas(request: Request, desde: Optional[str] = None, hasta: Optional[str] = None,
-                 area: Optional[str] = None, user=Depends(require_user)):
-    sql = """SELECT c.*, m.nombre AS mascota_nombre, m.codigo AS mascota_codigo,
+                 area: Optional[str] = None, incluir_inactivas: bool = False,
+                 user=Depends(require_user)):
+    where_activo = "WHERE 1=1" if (incluir_inactivas and user["tipo"] == "staff") else "WHERE c.activo=TRUE"
+    sql = f"""SELECT c.*, m.nombre AS mascota_nombre, m.codigo AS mascota_codigo,
                     t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
              FROM citas c
              JOIN mascotas m ON m.id = c.mascota_id
              JOIN tutores t ON t.id = m.tutor_id
-             WHERE c.activo=TRUE"""
+             {where_activo}"""
     params = []
     if user["tipo"] == "cliente":
         sql += " AND m.tutor_id = %s"
@@ -2139,6 +2162,8 @@ def actualizar_cita(cid: int, estado: Optional[str] = Body(None),
                     activo: Optional[bool] = Body(None),
                     duracion_min: Optional[int] = Body(None),
                     request: Request = None, user=Depends(require_staff)):
+    if activo is not None and user.get("rol") not in ("admin", "gerencia"):
+        raise HTTPException(403, "Solo admin o gerencia puede activar o desactivar una cita.")
     c = db.q("SELECT * FROM citas WHERE id=%s", (cid,), one=True)
     if not c:
         raise HTTPException(404, "Cita no encontrada.")
@@ -2150,21 +2175,26 @@ def actualizar_cita(cid: int, estado: Optional[str] = Body(None),
                             duracion_min=COALESCE(%s,duracion_min) WHERE id=%s""",
         (estado, step_index, notas, activo, duracion_min, cid),
     )
+    gcal_del = None
     if activo is False and calendar_engine:
         calendar_engine._memory_appointments = [
             a for a in (calendar_engine._memory_appointments or [])
             if str(a.get("cita_id") or "") != str(cid) and str(a.get("codigo") or "") != str(c.get("codigo") or "")
         ]
+        try:
+            gcal_del = calendar_engine.delete_appointment_from_google_calendar(c.get("codigo"))
+        except Exception:
+            gcal_del = None
     sec.audit("citas", "UPDATE", cid, campo="estado", antes=c["estado"], despues=estado or c["estado"],
               usuario=user, ip=client_ip(request))
-    return ok(id=cid, activo=c["activo"] if activo is None else activo, duracion_min=c.get("duracion_min") if duracion_min is None else duracion_min)
+    return ok(id=cid, activo=c["activo"] if activo is None else activo, duracion_min=c.get("duracion_min") if duracion_min is None else duracion_min, google_calendar=gcal_del)
 
 
 @app.delete("/api/citas/{cid_or_code}")
 def eliminar_cita(cid_or_code: str, request: Request,
                   user=Depends(require_roles("admin", "gerencia"))):
     """
-    P-09: Borrado lógico auditado de citas (activo=FALSE, estado='cancelada').
+    P-09: Borrado lógico auditado de citas (activo=FALSE, estado='cancelada') + limpieza en Google Calendar.
     Exclusivo para roles 'admin' y 'gerencia' (recepcion -> 403, anónimo -> 401).
     """
     raw_ref = str(cid_or_code or "").strip()
@@ -2176,6 +2206,7 @@ def eliminar_cita(cid_or_code: str, request: Request,
     if not c:
         raise HTTPException(404, "Cita no encontrada.")
     db.execute("UPDATE citas SET activo=FALSE, estado='cancelada' WHERE id=%s", (c["id"],))
+    gcal_del = None
     if calendar_engine:
         calendar_engine._memory_appointments = [
             a for a in (calendar_engine._memory_appointments or [])
@@ -2183,9 +2214,13 @@ def eliminar_cita(cid_or_code: str, request: Request,
             and str(a.get("codigo") or "") != str(c.get("codigo") or "")
             and str(a.get("id") or "") != str(c.get("codigo") or "")
         ]
+        try:
+            gcal_del = calendar_engine.delete_appointment_from_google_calendar(c.get("codigo"))
+        except Exception:
+            gcal_del = None
     sec.audit("citas", "DELETE", c["id"], campo="activo", antes=str(c.get("activo")), despues="False",
               usuario=user, ip=client_ip(request))
-    return ok(deleted=True, id=c["id"], codigo=c.get("codigo"))
+    return ok(deleted=True, id=c["id"], codigo=c.get("codigo"), google_calendar=gcal_del)
 
 
 # =====================================================================
@@ -4820,13 +4855,19 @@ def staff_list_users_endpoint(request: Request, user=Depends(require_staff)):
 async def staff_upsert_user_endpoint(request: Request):
     """
     Crea o actualiza un usuario de staff en PostgreSQL (staff_users) con hash PBKDF2.
-    Exclusivo para Staff autenticado (401 en otro caso). Rechaza contraseñas quemadas ('1234', '2026', '0000').
+    P-10: Exclusivo para roles 'admin' y 'gerencia' (401 anónimo/cliente, 403 recepcion/veterinario/groomer).
+    Rechaza contraseñas quemadas ('1234', '2026', '0000').
     """
     caller = _resolve_calendar_caller_role(request)
     if caller["role"] != "staff":
         return JSONResponse(
             status_code=401,
             content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
+    if str(caller.get("staff_role") or "").strip().lower() not in ("admin", "gerencia", "staff_admin"):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "forbidden", "message": "Requiere rol: admin, gerencia"}
         )
     try:
         body = await request.json()

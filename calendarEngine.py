@@ -882,6 +882,75 @@ class CalendarEngine:
                 "reason": str(e),
             }
 
+    def delete_appointment_from_google_calendar(self, codigo: str) -> dict:
+        """
+        Elimina de Google Calendar (API v3) cualquier evento vinculado a mrs_pets_code=codigo.
+        Usado al borrar lógicamente (DELETE /api/citas) o desactivar citas temporales/canceladas.
+        """
+        code = str(codigo or "").strip()
+        cal_id = self.get_google_calendar_id()
+        if not code:
+            return {"success": False, "deleted_count": 0, "reason": "Código vacío"}
+
+        token, err = self._get_google_calendar_token()
+        if err or not token:
+            return {
+                "success": False,
+                "configured": False,
+                "deleted_count": 0,
+                "calendar_id": cal_id,
+                "reason": err or "Sin token de Google Calendar",
+            }
+
+        cal_encoded = urllib.parse.quote(cal_id, safe="")
+        base_url = f"https://www.googleapis.com/calendar/v3/calendars/{cal_encoded}/events"
+        deleted_ids: List[str] = []
+        try:
+            q_prop = urllib.parse.quote(f"mrs_pets_code={code}", safe="")
+            find_req = urllib.request.Request(
+                f"{base_url}?privateExtendedProperty={q_prop}&singleEvents=true&maxResults=10",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                method="GET",
+            )
+            with urllib.request.urlopen(find_req, timeout=10) as f_resp:
+                f_data = json.loads(f_resp.read().decode("utf-8"))
+                items = f_data.get("items") or []
+            for it in items:
+                ev_id = str(it.get("id") or "").strip()
+                if not ev_id:
+                    continue
+                del_req = urllib.request.Request(
+                    f"{base_url}/{urllib.parse.quote(ev_id, safe='')}",
+                    headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                    method="DELETE",
+                )
+                try:
+                    with urllib.request.urlopen(del_req, timeout=10):
+                        deleted_ids.append(ev_id)
+                except urllib.error.HTTPError as dhe:
+                    if dhe.code in (404, 410):
+                        deleted_ids.append(ev_id)
+                    else:
+                        log.warning("Google Calendar DELETE HTTP %s para %s: %s", dhe.code, code, dhe)
+            return {
+                "success": True,
+                "configured": True,
+                "calendar_id": cal_id,
+                "codigo": code,
+                "deleted_count": len(deleted_ids),
+                "deleted_event_ids": deleted_ids,
+            }
+        except Exception as e:
+            log.warning("Error eliminando evento '%s' en Google Calendar: %s", code, e)
+            return {
+                "success": False,
+                "configured": True,
+                "calendar_id": cal_id,
+                "codigo": code,
+                "deleted_count": len(deleted_ids),
+                "reason": str(e),
+            }
+
     def build_make_gcal_payload(self, event_type: str, item_data: dict) -> dict:
         """
         Construye el payload estructurado de Google Calendar para Make.com.
