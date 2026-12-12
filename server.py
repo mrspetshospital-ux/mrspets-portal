@@ -4371,28 +4371,28 @@ async def approve_calendar_appointment_endpoint(code_or_id: str, request: Reques
                 if str(m_appt.get("codigo") or m_appt.get("id")) == str(code_or_id):
                     m_appt["estado"] = "confirmada"
                     m_appt["status"] = "Aprobado por Staff"
+        gcal_direct = None
         if c and calendar_engine:
-            raw_fh = str(c.get("fecha_hora", ""))
-            date_part = raw_fh.split(" ")[0].split("T")[0]
-            time_part = calendar_engine.normalize_time_24h(
-                raw_fh.split("T", 1)[1][:5] if "T" in raw_fh else (raw_fh.split(" ", 1)[1][:5] if " " in raw_fh else "10:00")
-            )
+            c_norm = _normalize_cita_vzla(c)
             appt_dict = {
-                "id": c["codigo"],
-                "codigo": c["codigo"],
-                "pet": c.get("mascota_nombre", "Mascota VIP"),
-                "tutor": c.get("tutor_nombre", "Cliente VIP"),
-                "phone": c.get("tutor_telefono", ""),
-                "area": c.get("area", "grooming"),
-                "service": c.get("notas", "Servicio"),
-                "date": date_part,
-                "time": time_part,
+                "id": c_norm["codigo"],
+                "codigo": c_norm["codigo"],
+                "pet": c_norm.get("mascota_nombre", "Mascota VIP"),
+                "tutor": c_norm.get("tutor_nombre", "Cliente VIP"),
+                "phone": c_norm.get("tutor_telefono", ""),
+                "area": c_norm.get("area", "grooming"),
+                "service": c_norm.get("notas", "Servicio"),
+                "date": c_norm.get("date") or calendar_engine.local_venezuela_date_iso(),
+                "time": c_norm.get("time") or "10:00",
+                "estado": "confirmada",
                 "status": "Aprobado por Staff",
                 "account_email": TARGET_GCAL_ACCOUNT
             }
-            gcal_payload = calendar_engine.build_make_gcal_payload("appointment_approved", appt_dict)
-            calendar_engine.dispatch_to_make(gcal_payload)
-        return ok(status="approved", codigo=code_or_id)
+            gcal_direct = calendar_engine.sync_appointment_to_google_calendar(appt_dict, event_type="appointment_approved")
+            if os.environ.get("MAKE_WEBHOOK_URL_LEIA"):
+                gcal_payload = calendar_engine.build_make_gcal_payload("appointment_approved", appt_dict)
+                calendar_engine.dispatch_to_make(gcal_payload)
+        return ok(status="approved", codigo=code_or_id, google_calendar=gcal_direct)
     except Exception as e:
         return ok(status="error", message=str(e))
 
@@ -4533,25 +4533,72 @@ def unblock_calendar_slot_endpoint(slot_id: str):
 
 @app.post("/api/v1/calendario/sincronizar-google")
 async def sync_google_calendar_endpoint(request: Request):
+    """
+    Sincronización DIRECTA con Google Calendar API v3 (sin Make.com) para Staff autenticado.
+    Sube/actualiza todas las citas activas vigentes de PostgreSQL en mrspetshospital@gmail.com.
+    """
     if not calendar_engine:
         raise HTTPException(500, "Motor de calendario no inicializado")
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] != "staff":
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
+
+    vzla_today = calendar_engine.local_venezuela_date_iso()
     try:
-        body = await request.json()
+        rows = db.q(
+            """SELECT c.*, m.nombre AS mascota_nombre, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
+               FROM citas c
+               JOIN mascotas m ON m.id = c.mascota_id
+               JOIN tutores t ON t.id = m.tutor_id
+               WHERE c.activo=TRUE
+               ORDER BY c.fecha_hora ASC"""
+        ) or []
     except Exception:
-        body = {}
-    
-    webhook_url = body.get("webhookUrl") or calendar_engine.config.get("make_calendar_webhook_url")
-    payload = {
-        "event": "manual_calendar_sync_requested",
-        "source": "mrs_pets_portal",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "total_rooms": 4,
-        "rooms": calendar_engine.config.get("rooms"),
-        "regular_hours": calendar_engine.config.get("regular_hours"),
-        "active_blocks_count": len(calendar_engine.config.get("blocked_dates", []))
-    }
-    dispatch_res = calendar_engine.dispatch_to_make(payload, custom_url=webhook_url)
-    return ok(dispatch=dispatch_res, last_synced_at=calendar_engine.config.get("last_synced_at"))
+        rows = []
+
+    upcoming = []
+    for r in rows:
+        rn = _normalize_cita_vzla(r)
+        if (rn.get("date") or "") >= vzla_today:
+            upcoming.append(rn)
+
+    synced = 0
+    failed = 0
+    configured = True
+    last_reason = None
+    cal_id = os.environ.get("GOOGLE_CALENDAR_ID", "").strip() or calendar_engine.config.get("google_calendar_id") or "mrspetshospital@gmail.com"
+
+    if not upcoming:
+        tok, err = calendar_engine._get_google_calendar_token()
+        if not tok:
+            configured = False
+            last_reason = err
+    else:
+        for ap in upcoming:
+            ev_type = "appointment_approved" if str(ap.get("estado") or "").lower() == "confirmada" else "create_appointment"
+            res = calendar_engine.sync_appointment_to_google_calendar(ap, event_type=ev_type)
+            if res.get("success"):
+                synced += 1
+            else:
+                failed += 1
+                last_reason = res.get("reason")
+                if res.get("configured") is False:
+                    configured = False
+                    break
+
+    return ok(
+        direct_api=True,
+        configured=configured,
+        calendar_id=cal_id,
+        total_upcoming=len(upcoming),
+        synced=synced,
+        failed=failed,
+        reason=last_reason,
+        last_synced_at=calendar_engine.config.get("last_synced_at")
+    )
 
 
 @app.get("/api/v1/calendario/feed.ics")

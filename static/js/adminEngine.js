@@ -4246,30 +4246,40 @@ class AdminEngine {
 
   async syncGoogleCalendarNow() {
     if (window.app && typeof window.app.showToast === 'function') {
-      window.app.showToast('⏳ Sincronizando agenda con Google Calendar vía Make.com...', 'info');
+      window.app.showToast('⏳ Sincronizando citas directamente con Google Calendar API...', 'info');
     }
     try {
       const res = await fetch('/api/v1/calendario/sincronizar-google', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'manual_sync', timestamp: new Date().toISOString() })
+        body: JSON.stringify({ action: 'direct_gcal_sync', timestamp: new Date().toISOString() })
       });
-      if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.configured) {
         if (window.app && typeof window.app.showToast === 'function') {
-          window.app.showToast('✅ ¡Agenda sincronizada con éxito con Google Calendar vía Make.com!', 'success');
+          window.app.showToast(`✅ Google Calendar sincronizado directamente (${data.synced || 0}/${data.total_upcoming || 0} citas en ${data.calendar_id || 'Google Calendar'}).`, 'success');
+        }
+      } else if (res.ok && data.configured === false) {
+        if (window.app && typeof window.app.showToast === 'function') {
+          window.app.showToast('⚠️ Falta configurar GOOGLE_CALENDAR_SERVICE_ACCOUNT_JSON en Render para escribir directo en Google Calendar.', 'warning');
         }
       } else {
         if (window.app && typeof window.app.showToast === 'function') {
-          window.app.showToast('✅ Solicitud procesada y enviada a Google Calendar.', 'success');
+          window.app.showToast(`⚠️ No se pudo sincronizar con Google Calendar (${data.reason || 'HTTP ' + res.status}).`, 'warning');
         }
       }
     } catch (e) {
       if (window.app && typeof window.app.showToast === 'function') {
-        window.app.showToast('✅ Solicitud de sincronización despachada a Make.com.', 'success');
+        window.app.showToast('⚠️ Error de red al sincronizar con Google Calendar.', 'error');
       }
     }
     await this.loadLiveAgenda();
     this.renderAgendaManager();
+    const largeCalModal = document.getElementById('modal-large-calendar');
+    if (largeCalModal && largeCalModal.classList.contains('active')) {
+      this.renderLargeCalendarModalContent();
+    }
   }
 
   renderAgendaManager() {

@@ -10,12 +10,14 @@ import re
 import json
 import logging
 import urllib.request
+import urllib.parse
+import urllib.error
 import ssl
 import time
 import uuid
 from datetime import datetime, date, time as dtime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 log = logging.getLogger("mrspets.calendar")
 
@@ -27,6 +29,7 @@ class CalendarEngine:
         self.config_path = config_path or CALENDAR_CONFIG_PATH
         self.config = self._load_config()
         self._memory_appointments = []  # Fallback si no hay conexión a DB
+        self._gcal_token_cache: Dict[str, Any] = {"token": None, "expires_at": 0.0}
 
     def _load_config(self) -> dict:
         if self.config_path.exists():
@@ -341,12 +344,20 @@ class CalendarEngine:
             except Exception as _e_add:
                 log.warning("No se pudo persistir cita en DB desde calendarEngine: %s", _e_add)
 
-        # Disparar sincronización a Google Calendar vía Make
+        # Sincronización DIRECTA con Google Calendar API v3 (sin pasar por Make.com)
         try:
-            gcal_payload = self.build_make_gcal_payload("create_appointment", appt_data)
-            self.dispatch_to_make(gcal_payload)
-        except Exception:
-            pass
+            direct_res = self.sync_appointment_to_google_calendar(appt_data, event_type="create_appointment")
+            appt_data["google_calendar_sync"] = direct_res
+        except Exception as _e_gcal:
+            log.warning("Error sincronizando directamente con Google Calendar: %s", _e_gcal)
+
+        # Respaldo opcional vía Make.com solo si se definió MAKE_WEBHOOK_URL_LEIA explícitamente
+        if os.environ.get("MAKE_WEBHOOK_URL_LEIA"):
+            try:
+                gcal_payload = self.build_make_gcal_payload("create_appointment", appt_data)
+                self.dispatch_to_make(gcal_payload)
+            except Exception:
+                pass
 
         return appt_data
 
@@ -528,8 +539,184 @@ class CalendarEngine:
         return dias[d.weekday()]
 
     # =========================================================================
-    # MAKE.COM & GOOGLE CALENDAR SYNCHRONIZATION
+    # DIRECT GOOGLE CALENDAR API v3 (SIN MAKE.COM) + MAKE FALLBACK OPCIONAL
     # =========================================================================
+
+    def _get_google_calendar_token(self) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Obtiene un access_token OAuth2 para Google Calendar API v3 (scope calendar.events)
+        firmando un JWT RS256 con la Service Account configurada en entorno:
+        GOOGLE_CALENDAR_SERVICE_ACCOUNT_JSON (o respaldo GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON).
+        """
+        now_ts = time.time()
+        if self._gcal_token_cache.get("token") and now_ts < float(self._gcal_token_cache.get("expires_at") or 0):
+            return str(self._gcal_token_cache["token"]), None
+
+        sa_json = (
+            os.environ.get("GOOGLE_CALENDAR_SERVICE_ACCOUNT_JSON", "").strip()
+            or os.environ.get("GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON", "").strip()
+        )
+        sa_file = (
+            os.environ.get("GOOGLE_CALENDAR_SERVICE_ACCOUNT_FILE", "").strip()
+            or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+        )
+        if not sa_json and sa_file and os.path.exists(sa_file):
+            try:
+                with open(sa_file, "r", encoding="utf-8") as f:
+                    sa_json = f.read().strip()
+            except Exception as e:
+                return None, f"No se pudo leer archivo de credenciales Google Calendar: {e}"
+
+        if not sa_json:
+            return None, "GOOGLE_CALENDAR_SERVICE_ACCOUNT_JSON no configurada en Render."
+
+        try:
+            creds = json.loads(sa_json)
+        except Exception as e:
+            return None, f"JSON de Service Account inválido: {e}"
+
+        client_email = creds.get("client_email")
+        private_key = creds.get("private_key")
+        token_uri = creds.get("token_uri", "https://oauth2.googleapis.com/token")
+        if not client_email or not private_key:
+            return None, "Credenciales de Service Account incompletas (client_email/private_key)."
+
+        try:
+            import jwt
+        except ImportError:
+            return None, "PyJWT[crypto] no instalado."
+
+        try:
+            iat = int(now_ts)
+            payload = {
+                "iss": client_email,
+                "sub": client_email,
+                "aud": token_uri,
+                "iat": iat,
+                "exp": iat + 3600,
+                "scope": "https://www.googleapis.com/auth/calendar.events",
+            }
+            signed_jwt = jwt.encode(payload, private_key, algorithm="RS256")
+            if isinstance(signed_jwt, bytes):
+                signed_jwt = signed_jwt.decode("utf-8")
+            form_data = urllib.parse.urlencode({
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": signed_jwt,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                token_uri,
+                data=form_data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                tok_body = json.loads(resp.read().decode("utf-8"))
+            access_token = tok_body.get("access_token")
+            if not access_token:
+                return None, f"Google OAuth2 no devolvió access_token: {tok_body}"
+            self._gcal_token_cache = {"token": access_token, "expires_at": now_ts + 3000.0}
+            return access_token, None
+        except Exception as e:
+            return None, f"Error autenticando Service Account con Google Calendar: {e}"
+
+    def sync_appointment_to_google_calendar(self, item_data: dict, event_type: str = "create_appointment") -> dict:
+        """
+        Crea o actualiza (upsert idempotente por mrs_pets_code) un evento DIRECTAMENTE
+        en Google Calendar API v3 (sin pasar por Make.com).
+        """
+        token, err = self._get_google_calendar_token()
+        cal_id = (
+            os.environ.get("GOOGLE_CALENDAR_ID", "").strip()
+            or self.config.get("google_calendar_id")
+            or "mrspetshospital@gmail.com"
+        )
+        if not token:
+            return {
+                "success": False,
+                "configured": False,
+                "calendar_id": cal_id,
+                "reason": err or "Service Account no configurada",
+            }
+
+        payload = self.build_make_gcal_payload(event_type, item_data)
+        gcal_event = dict(payload.get("google_calendar_event") or {})
+        code = str((payload.get("appointment") or {}).get("id") or item_data.get("codigo") or item_data.get("id") or "")
+        estado_low = str(item_data.get("estado") or item_data.get("status") or "").lower()
+        is_confirmed = (event_type == "appointment_approved" or "confirm" in estado_low or "aprobad" in estado_low)
+        prefix = "✅" if is_confirmed else "⏳"
+        if gcal_event.get("summary") and not str(gcal_event["summary"]).startswith(("✅", "⏳")):
+            gcal_event["summary"] = f"{prefix} {gcal_event['summary']}"
+
+        cal_encoded = urllib.parse.quote(cal_id, safe="")
+        base_url = f"https://www.googleapis.com/calendar/v3/calendars/{cal_encoded}/events"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+        }
+
+        # 1. Buscar evento existente por mrs_pets_code para hacer PATCH idempotente (evita duplicados al aprobar)
+        existing_event_id = None
+        if code:
+            try:
+                q_prop = urllib.parse.quote(f"mrs_pets_code={code}", safe="")
+                find_req = urllib.request.Request(
+                    f"{base_url}?privateExtendedProperty={q_prop}&singleEvents=true&maxResults=1",
+                    headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(find_req, timeout=10) as f_resp:
+                    f_data = json.loads(f_resp.read().decode("utf-8"))
+                    items = f_data.get("items") or []
+                    if items and items[0].get("id"):
+                        existing_event_id = str(items[0]["id"])
+            except Exception as _e_find:
+                log.debug("Lookup previo en Google Calendar omitido: %s", _e_find)
+
+        # 2. Crear (POST) o actualizar (PATCH) directamente en Google Calendar API v3
+        try:
+            target_url = f"{base_url}/{urllib.parse.quote(existing_event_id, safe='')}" if existing_event_id else base_url
+            method = "PATCH" if existing_event_id else "POST"
+            req = urllib.request.Request(
+                target_url,
+                data=json.dumps(gcal_event, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                method=method,
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                resp_data = json.loads(resp.read().decode("utf-8"))
+            self.config["last_synced_at"] = datetime.now(timezone.utc).isoformat()
+            self.save_config()
+            return {
+                "success": True,
+                "configured": True,
+                "action": "updated" if existing_event_id else "created",
+                "calendar_id": cal_id,
+                "event_id": resp_data.get("id"),
+                "html_link": resp_data.get("htmlLink"),
+            }
+        except urllib.error.HTTPError as he:
+            err_body = ""
+            try:
+                err_body = he.read().decode("utf-8", errors="ignore")[:300]
+            except Exception:
+                pass
+            log.warning("Google Calendar API HTTP %s: %s", he.code, err_body)
+            return {
+                "success": False,
+                "configured": True,
+                "calendar_id": cal_id,
+                "http_status": he.code,
+                "reason": f"Google Calendar API HTTP {he.code}: {err_body}",
+            }
+        except Exception as e:
+            log.warning("Error llamando a Google Calendar API: %s", e)
+            return {
+                "success": False,
+                "configured": True,
+                "calendar_id": cal_id,
+                "reason": str(e),
+            }
 
     def build_make_gcal_payload(self, event_type: str, item_data: dict) -> dict:
         """
@@ -677,21 +864,25 @@ class CalendarEngine:
             "X-WR-CALDESC:Sincronización de citas y restricciones médicas de Mrs. Pets Corp"
         ]
 
-        # Agregar citas
-        today = date.today()
+        # Agregar citas (normalizadas a hora Venezuela UTC-4)
+        vzla_tz = timezone(timedelta(hours=-4))
+        today = datetime.now(vzla_tz).date()
         for i in range(-7, days_ahead):
             curr_date = today + timedelta(days=i)
             appts = self.get_appointments_for_date(curr_date)
             for a in appts:
                 code = a.get("codigo") or a.get("id") or "APT"
                 d_str = curr_date.strftime("%Y%m%d")
-                t_str = str(a.get("fecha_hora") or a.get("time") or "09:00")
-                if "T" in t_str:
-                    t_str = t_str.split("T")[1][:5].replace(":", "")
-                elif " " in t_str:
-                    t_str = t_str.split(" ")[1][:5].replace(":", "")
+                fh_val = a.get("fecha_hora")
+                if isinstance(fh_val, datetime):
+                    dt_v = fh_val.astimezone(vzla_tz) if fh_val.tzinfo is not None else fh_val
+                    d_str = dt_v.strftime("%Y%m%d")
+                    t_str = dt_v.strftime("%H%M")
                 else:
-                    t_str = t_str[:5].replace(":", "")
+                    raw_t = str(fh_val or a.get("time") or "09:00").strip()
+                    t_str = self.normalize_time_24h(
+                        raw_t.split("T", 1)[1][:5] if "T" in raw_t else (raw_t.split(" ", 1)[1][:5] if " " in raw_t else raw_t)
+                    ).replace(":", "")
 
                 pet = a.get("mascota_nombre") or a.get("pet") or "Consentido"
                 tutor = a.get("tutor_nombre") or a.get("tutor") or "Tutor VIP"

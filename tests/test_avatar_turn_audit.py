@@ -934,6 +934,67 @@ class TestAvatarTurnAudit(unittest.TestCase):
             self.assertEqual(norm_pg["date"], "2026-12-12")
             self.assertEqual(norm_pg["time"], "16:00")
             self.assertEqual(norm_pg["fecha_hora"], "2026-12-12T16:00:00-04:00")
+
+            # 7. Sincronización directa Google Calendar API v3 (sin Make.com)
+            # 7a. Sin credenciales configuradas -> configured=False sin romper flujo
+            orig_gcal = os.environ.pop("GOOGLE_CALENDAR_SERVICE_ACCOUNT_JSON", None)
+            orig_gs = os.environ.pop("GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON", None)
+            try:
+                calendar_engine._gcal_token_cache = {"token": None, "expires_at": 0.0}
+                res_unconf = calendar_engine.sync_appointment_to_google_calendar({
+                    "codigo": "PEND-RES-1214-001", "area": "grooming", "date": "2026-12-14",
+                    "time": "10:00", "pet": "Luna", "tutor": "Sofía Rodríguez", "estado": "confirmada"
+                })
+                self.assertFalse(res_unconf["success"])
+                self.assertFalse(res_unconf["configured"])
+
+                # 7b. Con token mockeado -> envía POST directo a googleapis.com/calendar/v3 con hora Venezuela UTC-4
+                import json as _json_gc
+                gcal_calls = []
+
+                class _FakeResp:
+                    def __init__(self, payload_dict):
+                        self._b = _json_gc.dumps(payload_dict).encode("utf-8")
+                    def read(self):
+                        return self._b
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *a):
+                        return False
+
+                def _fake_urlopen(req, **kw):
+                    gcal_calls.append((req.get_method(), req.full_url, req.data.decode("utf-8") if req.data else None))
+                    if req.get_method() == "GET":
+                        return _FakeResp({"items": []})
+                    return _FakeResp({"id": "gcal_evt_123", "htmlLink": "https://calendar.google.com/event?eid=123"})
+
+                with patch.object(calendar_engine, "_get_google_calendar_token", return_value=("ya29.fake_token", None)), \
+                     patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                    res_ok = calendar_engine.sync_appointment_to_google_calendar({
+                        "codigo": "PEND-RES-1214-001", "area": "grooming", "date": "2026-12-14",
+                        "time": "10:00", "pet": "Luna", "tutor": "Sofía Rodríguez", "estado": "confirmada"
+                    }, event_type="appointment_approved")
+                self.assertTrue(res_ok["success"])
+                self.assertEqual(res_ok["action"], "created")
+                self.assertEqual(res_ok["event_id"], "gcal_evt_123")
+                post_call = [c for c in gcal_calls if c[0] == "POST"][-1]
+                self.assertIn("googleapis.com/calendar/v3/calendars/", post_call[1])
+                self.assertIn("2026-12-14T10:00:00-04:00", post_call[2])
+
+                # 7c. /api/v1/calendario/sincronizar-google exige staff (401 anónimo, 200 staff)
+                self.assertEqual(c_anon.post("/api/v1/calendario/sincronizar-google").status_code, 401)
+                staff_jwt_g = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+                r_sync_st = c_anon.post(
+                    "/api/v1/calendario/sincronizar-google",
+                    headers={"Authorization": f"Bearer {staff_jwt_g}"},
+                )
+                self.assertEqual(r_sync_st.status_code, 200)
+                self.assertTrue(r_sync_st.json().get("direct_api"))
+            finally:
+                if orig_gcal is not None:
+                    os.environ["GOOGLE_CALENDAR_SERVICE_ACCOUNT_JSON"] = orig_gcal
+                if orig_gs is not None:
+                    os.environ["GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON"] = orig_gs
         finally:
             for cd in created_codes:
                 try:
