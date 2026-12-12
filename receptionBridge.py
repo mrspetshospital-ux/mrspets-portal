@@ -494,6 +494,18 @@ def assemble_avatar_prompt(
                     f"pets: {pets_line}\n"
                     "[FIN CONTEXTO]"
                 )
+    elif emit_server_verified_context and not trusted_session:
+        prompt_parts.append(
+            "[CONTEXTO DE VISITANTE ANONIMO]\n"
+            "verified: false\n"
+            "auth_level: anonymous\n"
+            "role: anonymous\n"
+            "instruction: Este interlocutor es un VISITANTE ANÓNIMO sin sesión iniciada. "
+            "NO asumas, adivines ni menciones nombres de clientes, tutores ni mascotas de otras conversaciones o memoria previa; "
+            "saluda de forma cordial y neutral sin nombre propio. Puedes informar precios públicos y disponibilidad general "
+            "sin confirmar ni registrar reservas a nombre de terceros.\n"
+            "[FIN CONTEXTO]"
+        )
 
     if emit_server_verified_context and not unverified_spoof_detected and portal_live_data:
         prompt_parts.append(str(portal_live_data).strip())

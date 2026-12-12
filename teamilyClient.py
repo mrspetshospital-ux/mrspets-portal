@@ -13,6 +13,7 @@ import os
 import sys
 import json
 import time
+import uuid
 import datetime
 import urllib.request
 import urllib.error
@@ -524,11 +525,16 @@ class TeamilyGeoAClient:
                     th_obj["id"] = th_obj.pop("thread_id")
                 payload["thread"] = th_obj
             user_identity_for_teamily = request.verified_sub or request.session_id
-            if user_identity_for_teamily and "user" not in payload:
-                import re as _re_u
-                safe_user = _re_u.sub(r'[^A-Za-z0-9._@+\-]', '_', str(user_identity_for_teamily))[:128]
-                if safe_user:
-                    payload["user"] = safe_user
+            if "user" not in payload:
+                if user_identity_for_teamily:
+                    import re as _re_u
+                    safe_user = _re_u.sub(r'[^A-Za-z0-9._@+\-]', '_', str(user_identity_for_teamily))[:128]
+                    if safe_user:
+                        payload["user"] = safe_user
+                else:
+                    # Visitante anónimo: aislar SIEMPRE con un user efímero único para evitar
+                    # que Teamily comparta memoria de otro usuario/conversación previa bajo la Server Key.
+                    payload["user"] = f"anon_{uuid.uuid4().hex[:12]}"
         sent_thread_ref = dict(payload["thread"]) if isinstance(payload.get("thread"), dict) else None
 
         if server_key_override and str(server_key_override).strip():

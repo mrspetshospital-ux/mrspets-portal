@@ -882,6 +882,7 @@ class TestAvatarTurnAudit(unittest.TestCase):
                 self.assertEqual(r_anon.status_code, 200)
                 self.assertIsNone(r_anon.json().get("booking"))
                 inp_anon = captured[-1]
+                self.assertIn("[CONTEXTO DE VISITANTE ANONIMO]", inp_anon)
                 self.assertIn("[DATOS_EN_VIVO_PORTAL_MRSPETS]", inp_anon)
                 self.assertIn("[DISPONIBILIDAD REAL DEL CALENDARIO DEL PORTAL", inp_anon)
                 self.assertNotIn("[RESERVA_REGISTRADA_EN_PORTAL_Y_CALENDARIO]", inp_anon)
