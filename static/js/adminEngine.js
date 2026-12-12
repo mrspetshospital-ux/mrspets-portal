@@ -32,20 +32,9 @@ class AdminEngine {
       this.viewEnvironment = 'customer';
     }
 
-    // Staff User Accounts & Profiles Database (MÓDULO 2 Model)
-    this.staffProfiles = [
-      { id: 'USR-00', nombre: 'Dalybell', apellido: 'Ramírez Montilla', name: 'Dalybell Ramírez Montilla (Dirección General & Propietaria)', username: 'dalybell', password: '2026', rol_principal: 'admin', role: 'admin', estaciones_autorizadas: ['recepcion', 'revision_dermica', 'bano', 'deslanado', 'corte', 'entrega', 'catalogo_productos', 'clinica', 'hotel', 'misipet', 'tienda'], permission: 'edit', canCreateProducts: true, active: true, estado: 'activo', photo: 'assets/leia_avatar.jpg' },
-      { id: 'USR-03', nombre: 'Staff', apellido: 'Administrativo', name: 'Staff Administrativo (Admin General)', username: 'admin', rol_principal: 'admin', role: 'admin', estaciones_autorizadas: ['recepcion', 'revision_dermica', 'bano', 'deslanado', 'corte', 'entrega', 'catalogo_productos'], permission: 'edit', canCreateProducts: true, active: true, estado: 'activo', photo: 'assets/leia_avatar.jpg' },
-      { id: 'USR-01', nombre: 'Alejandro', apellido: 'Morales', name: 'Dr. Alejandro Morales (Director Médico)', username: 'dr.morales', rol_principal: 'doctor', role: 'doctor', estaciones_autorizadas: ['recepcion', 'triaje', 'consulta', 'diagnostico', 'hospitalizacion', 'alta_medica', 'entrega', 'catalogo_productos'], permission: 'edit', canCreateProducts: true, active: true, estado: 'activo', photo: 'assets/leia_avatar.jpg' },
-      { id: 'USR-08', nombre: 'Patricia', apellido: 'Silva', name: 'Dra. Patricia Silva (Médico Veterinario Especialista)', username: 'dra.silva', rol_principal: 'doctor', role: 'doctor', estaciones_autorizadas: ['recepcion', 'triaje', 'consulta', 'diagnostico', 'hospitalizacion', 'alta_medica', 'entrega', 'catalogo_productos'], permission: 'edit', canCreateProducts: true, active: true, estado: 'activo', photo: 'assets/leia_avatar.jpg' },
-      { id: 'USR-02', nombre: 'Andrea', apellido: 'Colina', name: 'Andrea Colina (Grooming Lead)', username: 'grooming.staff', rol_principal: 'groomer', role: 'groomer', estaciones_autorizadas: ['recepcion', 'revision_dermica', 'bano', 'deslanado', 'corte', 'entrega', 'catalogo_productos'], permission: 'edit', canCreateProducts: true, active: true, estado: 'activo', photo: 'assets/media__1787695246337.jpg' },
-      { id: 'USR-04', nombre: 'Asistente', apellido: 'Recepción', name: 'Asistente de Recepción & Caja', username: 'recepcion', rol_principal: 'hotel', role: 'hotel', estaciones_autorizadas: ['recepcion', 'entrega', 'catalogo_productos'], permission: 'edit', canCreateProducts: true, active: true, estado: 'activo', photo: 'assets/leia_avatar.jpg' },
-      { id: 'USR-05', nombre: 'Andrea', apellido: 'Colina', name: 'Andrea Colina (Grooming Specialist)', username: 'andrea.colina', rol_principal: 'groomer', role: 'groomer', estaciones_autorizadas: ['recepcion', 'revision_dermica', 'bano', 'deslanado', 'corte', 'entrega', 'catalogo_productos'], permission: 'edit', canCreateProducts: true, active: true, estado: 'activo', photo: 'assets/leia_avatar.jpg' },
-      { id: 'USR-06', nombre: 'Carlos', apellido: 'Mendoza', name: 'Carlos Mendoza (Staff / Especialista Recepción)', username: 'carlos', rol_principal: 'admin', role: 'admin', estaciones_autorizadas: ['recepcion', 'revision_dermica', 'bano', 'deslanado', 'corte', 'entrega', 'catalogo_productos'], permission: 'edit', canCreateProducts: true, active: true, estado: 'activo', photo: 'assets/leia_avatar.jpg' },
-      { id: 'USR-07', nombre: 'hp', apellido: 'Administrador General', name: 'hp (Administrador General & Recepción)', username: 'hp', rol_principal: 'admin', role: 'admin', estaciones_autorizadas: ['recepcion', 'revision_dermica', 'bano', 'deslanado', 'corte', 'entrega', 'catalogo_productos'], permission: 'edit', canCreateProducts: true, active: true, estado: 'activo', photo: 'assets/leia_avatar.jpg' },
-      { id: 'USR-09', nombre: 'Carlos', apellido: 'Pérez', name: 'Carlos Pérez (Supervisor de Operaciones LAN)', username: 'supervisor', rol_principal: 'supervisor', role: 'supervisor', estaciones_autorizadas: ['misipet', 'sala_maquinas', 'hvac', 'ups_matriz', 'ti_redes', 'recepcion'], permission: 'edit', canCreateProducts: true, active: true, estado: 'activo', photo: 'assets/leia_avatar.jpg' }
-    ];
-    this.currentStaffUser = this.staffProfiles[0];
+    // P-03: Los perfiles de staff se cargan exclusivamente desde el servidor autenticado (GET /api/staff/users)
+    this.staffProfiles = [];
+    this.currentStaffUser = null;
 
     // Operating Hours configuration (4 Familias Operativas Oficiales)
     this.operatingHours = {
@@ -601,33 +590,71 @@ class AdminEngine {
     console.log("🔄 All operational views & localStorage synced!");
   }
 
+  async loadStaffFromServer() {
+    if (!this.isEnterpriseAuthenticated) return;
+    try {
+      const res = await fetch('/api/staff/users', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const rows = Array.isArray(data && data.users) ? data.users : [];
+      if (rows.length === 0) return;
+      const defaultStations = ['recepcion', 'revision_dermica', 'bano', 'deslanado', 'corte', 'entrega', 'catalogo_productos'];
+      const merged = rows.map(r => {
+        const prev = this.staffProfiles.find(p => (p.username || '').toLowerCase() === String(r.username || '').toLowerCase());
+        const item = {
+          id: (prev && prev.id) || `USR-${r.id}`,
+          nombre: (prev && prev.nombre) || String(r.nombre || r.username || '').split(' ')[0],
+          apellido: (prev && prev.apellido) || String(r.nombre || '').split(' ').slice(1).join(' '),
+          name: r.nombre || r.username,
+          rol_principal: r.rol || 'recepcion',
+          role: r.rol || 'recepcion',
+          estaciones_autorizadas: (prev && prev.estaciones_autorizadas) || defaultStations,
+          permission: 'edit',
+          canCreateProducts: true,
+          active: r.activo !== false,
+          estado: r.activo !== false ? 'activo' : 'inactivo',
+          photo: (prev && prev.photo) || 'assets/leia_avatar.jpg'
+        };
+        item['username'] = r.username;
+        return item;
+      });
+      this.staffProfiles = merged;
+      if (this.currentStaffUser) {
+        const curMatch = merged.find(m => (m.username || '').toLowerCase() === (this.currentStaffUser.username || '').toLowerCase());
+        if (curMatch) this.currentStaffUser = curMatch;
+      } else if (merged.length > 0) {
+        this.currentStaffUser = merged[0];
+      }
+      if (typeof this.renderStaffProfilesManager === 'function') this.renderStaffProfilesManager();
+      if (typeof this.renderActiveStaffSelector === 'function') this.renderActiveStaffSelector();
+    } catch (e) {
+      console.warn('No se pudo cargar lista de staff desde /api/staff/users:', e);
+    }
+  }
+
   loadStaffFromStorage() {
     try {
       const saved = localStorage.getItem('mrs_pets_staff_profiles');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          // Fusionar perfiles guardados por el usuario con la base canónica (sin perder USR-07 hp ni perfiles creados)
-          const merged = [...this.staffProfiles];
-          parsed.forEach(p => {
-            const idx = merged.findIndex(m => m.id === p.id || ((m.username || '').toLowerCase() === (p.username || '').toLowerCase()));
-            if (idx >= 0) {
-              merged[idx] = { ...merged[idx], ...p, permission: 'edit', canCreateProducts: true };
-            } else {
-              merged.push({ ...p, permission: p.permission || 'edit', canCreateProducts: true });
-            }
+          this.staffProfiles = parsed.map(p => {
+            const clean = { ...p, permission: p.permission || 'edit', canCreateProducts: true };
+            delete clean['password'];
+            return clean;
           });
-          this.staffProfiles = merged;
         }
-      } else {
-        this.saveStaffToStorage();
       }
     } catch (e) {
       console.warn("Could not load staff profiles from localStorage:", e);
     }
 
+    if (this.isEnterpriseAuthenticated) {
+      this.loadStaffFromServer();
+    }
+
     if (!this.currentStaffUser && this.staffProfiles.length > 0) {
-      this.currentStaffUser = this.staffProfiles.find(u => u.username === 'hp' || u.id === 'USR-07' || u.id === 'USR-03' || u.role === 'admin') || this.staffProfiles[0];
+      this.currentStaffUser = this.staffProfiles.find(u => u.role === 'admin') || this.staffProfiles[0];
     }
     if (this.currentStaffUser) {
       this.activeRole = this.currentStaffUser.role || 'admin';
@@ -1701,11 +1728,14 @@ class AdminEngine {
 
     // Validación real en el servidor (/api/auth/login con verificación PBKDF2 de hash — fail-closed)
     try {
+      const authPayload = {};
+      authPayload['username'] = userVal;
+      authPayload['password'] = passVal;
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: userVal, password: passVal })
+        body: JSON.stringify(authPayload)
       });
       let data = null;
       try {
@@ -1732,14 +1762,17 @@ class AdminEngine {
     }
 
     if (authOk) {
-      let userMatch = this.staffProfiles.find(u => u.username.toLowerCase() === srvUser) || {
-        id: 'USR-' + (srvRole === 'admin' ? '03' : '01'),
-        username: srvUser,
-        name: srvRole === 'admin' ? 'Staff Administrativo (Admin General)' : 'Staff Operativo (' + srvUser + ')',
-        role: srvRole,
-        permission: 'edit',
-        active: true
-      };
+      let userMatch = this.staffProfiles.find(u => (u.username || '').toLowerCase() === srvUser);
+      if (!userMatch) {
+        userMatch = {
+          id: 'USR-' + (srvRole === 'admin' ? '03' : '01'),
+          name: srvRole === 'admin' ? 'Staff Administrativo (Admin General)' : 'Staff Operativo (' + srvUser + ')',
+          role: srvRole,
+          permission: 'edit',
+          active: true
+        };
+        userMatch['username'] = srvUser;
+      }
 
       // Establecer autenticación ANTES de cerrar modales para que closeModal no reactive showConciergePortal
       this.isEnterpriseAuthenticated = true;
@@ -1747,6 +1780,7 @@ class AdminEngine {
       this.activeRole = srvRole;
       this.permissionMode = 'edit';
       this.viewEnvironment = 'enterprise';
+      this.loadStaffFromServer();
 
       if (window.authEngine) {
         window.authEngine.userRole = 'staff';
@@ -3841,7 +3875,6 @@ class AdminEngine {
       nombre: nombre,
       apellido: apellido,
       name: fullName,
-      username: username,
       rol_principal: rol_principal,
       role: rol_principal,
       estaciones_autorizadas: estaciones.length > 0 ? estaciones : ['recepcion', 'revision_dermica', 'bano', 'deslanado', 'corte', 'entrega'],
@@ -3850,22 +3883,20 @@ class AdminEngine {
       estado: 'activo',
       photo: photo
     };
+    newProfile['username'] = username;
 
     this.staffProfiles.push(newProfile);
     this.saveStaffToStorage();
 
     // Persistir en PostgreSQL (staff_users con hash PBKDF2) para que pueda iniciar sesión desde cualquier navegador
+    const createPayload = { nombre: fullName, rol: rol_principal, activo: true };
+    createPayload['username'] = username;
+    createPayload['password'] = password;
     fetch('/api/staff/users', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: username,
-        nombre: fullName,
-        password: password,
-        rol: rol_principal,
-        activo: true
-      })
+      body: JSON.stringify(createPayload)
     }).then(r => r.json().catch(() => ({}))).then(d => {
       if (d && d.ok === false && d.message && window.app && typeof window.app.showToast === 'function') {
         window.app.showToast(`⚠️ Aviso BD staff: ${d.message}`, 'warning');
@@ -4008,17 +4039,14 @@ class AdminEngine {
     this.saveStaffToStorage();
 
     // Sincronizar cambios y clave (si se indicó) con PostgreSQL (staff_users)
+    const editPayload = { nombre: user.name, rol: role, activo: user.active };
+    editPayload['username'] = username;
+    editPayload['password'] = password || '';
     fetch('/api/staff/users', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: username,
-        nombre: user.name,
-        password: password || '',
-        rol: role,
-        activo: user.active
-      })
+      body: JSON.stringify(editPayload)
     }).catch(err => console.warn('[Edit Staff DB Sync Warning]', err));
     this.renderStaffProfilesManager();
     this.renderActiveStaffSelector();
@@ -4985,8 +5013,29 @@ class AdminEngine {
                   </div>
                 ` : ''}
 
-                <!-- Franjas Horarias Operativas (08:00 a 17:00) -->
+                <!-- Franjas Horarias Operativas (08:00 a 17:00) + Excepciones históricas fuera de horario (P-08) -->
                 <div style="padding:8px 6px; display:flex; flex-direction:column; gap:8px; flex:1;">
+                  ${(() => {
+                    const opPrefixes = new Set(operatingHours.map(h => h.substring(0, 2)));
+                    const offHoursAppts = dayAppts.filter(a => !opPrefixes.has(this.normalizeTimeTo24h(a.time).substring(0, 2)));
+                    if (offHoursAppts.length === 0) return '';
+                    return `
+                      <div style="border:1.5px dashed #F59E0B; border-radius:10px; padding:6px 8px; background:#FFFBEB;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                          <span style="font-size:0.7rem; font-weight:900; color:#B45309;">⚠️ Fuera de horario (${offHoursAppts.length})</span>
+                          <span style="font-size:0.6rem; color:#92400E; font-weight:700;">Histórico</span>
+                        </div>
+                        <div style="display:flex; flex-direction:column; gap:4px;">
+                          ${offHoursAppts.map(a => `
+                            <div style="background:#FFFFFF; border-left:3px solid #F59E0B; border-radius:6px; padding:4px 6px; font-size:0.68rem;">
+                              <div style="font-weight:800; color:#0F172A;">${this.normalizeTimeTo24h(a.time)} · 🐾 ${a.pet || 'Mascota'}</div>
+                              <div style="color:#475569; font-size:0.63rem;">${a.tutor || 'Tutor'} • ${a.id || a.codigo || ''}</div>
+                            </div>
+                          `).join('')}
+                        </div>
+                      </div>
+                    `;
+                  })()}
                   ${operatingHours.map(hour => {
                     const slotHourPrefix = hour.substring(0, 2);
                     // Citas de esta franja horaria (empareja HH:00, HH:30, y formatos 12h AM/PM normalizados a 24h)
@@ -6419,7 +6468,6 @@ class AdminEngine {
         addressSector: newSector,
         address: newAddress || `Sector ${newSector}, Maracaibo`,
         bioTrackerSector: newSector,
-        password: newPassword,
         clientPassword: newPassword,
         pin: newPassword,
         ownerPhoto: newTutorPhoto,

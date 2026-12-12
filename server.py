@@ -488,6 +488,74 @@ def _startup():
     except Exception as e_daly_tutor:
         log.warning("No se pudo sembrar tutora 'Dalybell Ramírez' en DB: %s", e_daly_tutor)
 
+    # P-03: En staging/Render/Postgres, revocar cualquier password_hash de staff que acepte '2026' o '1234'
+    if is_remote_or_staging:
+        try:
+            st_rows = db.q("SELECT id, username, password_hash FROM staff_users WHERE activo=TRUE") or []
+            for st_r in st_rows:
+                ph = st_r.get("password_hash") or ""
+                if ph and (sec.verify_password("2026", ph) or sec.verify_password("1234", ph)):
+                    db.execute(
+                        "UPDATE staff_users SET password_hash=%s WHERE id=%s",
+                        (sec.hash_password(secrets.token_urlsafe(32)), st_r["id"]),
+                    )
+                    log.warning("P-03: Revocado hash débil ('2026'/'1234') para staff '%s' en entorno remoto/staging.", st_r.get("username"))
+        except Exception as e_rev_st:
+            log.warning("No se pudo auditar/revocar hashes débiles de staff: %s", e_rev_st)
+
+    # Saneamiento idempotente exclusivo de staging (P-06, P-07, P-09; NO borra PEND-G-004 ni AUDIT-NIGHT-02)
+    if os.environ.get("APP_ENV", "").strip().lower() == "staging":
+        try:
+            # P-07: PEND-RES-1215-006 (Circuito Grooming Spa 7 Estaciones) dura 120 min
+            db.execute(
+                "UPDATE citas SET duracion_min=120 WHERE codigo='PEND-RES-1215-006' AND (duracion_min IS NULL OR duracion_min != 120)"
+            )
+            # P-09: Desactivar las 2 filas de QA ya canceladas (borrado lógico)
+            db.execute(
+                "UPDATE citas SET activo=FALSE, estado='cancelada' WHERE codigo IN ('QA-TEST-DELETE-ME', 'APT-46B3AB') AND activo=TRUE"
+            )
+            # P-06: Corregir atribución histórica errónea (Harryt Luzardo) en 3 citas de auditoría
+            luna_sofia = db.q(
+                """SELECT m.id FROM mascotas m JOIN tutores t ON t.id = m.tutor_id
+                   WHERE UPPER(m.codigo)='PET-104' OR (LOWER(t.nombre) LIKE '%sof%' AND LOWER(m.nombre)='luna')
+                   LIMIT 1""",
+                one=True,
+            )
+            if luna_sofia:
+                db.execute(
+                    "UPDATE citas SET mascota_id=%s WHERE codigo='AUDIT-TEST-001' AND mascota_id != %s",
+                    (luna_sofia["id"], luna_sofia["id"]),
+                )
+            audit_mis = db.q(
+                """SELECT c.id, c.codigo, t.nombre AS tutor_nombre
+                   FROM citas c
+                   JOIN mascotas m ON m.id = c.mascota_id
+                   JOIN tutores t ON t.id = m.tutor_id
+                   WHERE c.codigo IN ('AUDIT-NIGHT-02', 'AUDIT-SUNDAY')"""
+            ) or []
+            needs_prueba = [r for r in audit_mis if "harry" in str(r.get("tutor_nombre") or "").lower()]
+            if needs_prueba:
+                t_prueba = db.q("SELECT id FROM tutores WHERE LOWER(nombre)='prueba' LIMIT 1", one=True)
+                t_prueba_id = t_prueba["id"] if t_prueba else db.execute(
+                    "INSERT INTO tutores (nombre, telefono, sector, activo) VALUES ('Prueba', '', 'Staging', TRUE) RETURNING id",
+                    returning=True,
+                )
+                m_prueba = db.q(
+                    "SELECT id FROM mascotas WHERE tutor_id=%s AND LOWER(nombre)='prueba' LIMIT 1",
+                    (t_prueba_id,),
+                    one=True,
+                )
+                m_prueba_id = m_prueba["id"] if m_prueba else db.execute(
+                    "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES ('PET-PRUEBA-01', %s, 'Prueba', 'Perro', TRUE) RETURNING id",
+                    (t_prueba_id,),
+                    returning=True,
+                )
+                if m_prueba_id:
+                    for r_mis in needs_prueba:
+                        db.execute("UPDATE citas SET mascota_id=%s WHERE id=%s", (m_prueba_id, r_mis["id"]))
+        except Exception as e_stg_clean:
+            log.warning("No se pudo ejecutar saneamiento idempotente de staging: %s", e_stg_clean)
+
     if not PORTAL_PASSWORD:
         log.warning("PORTAL_PASSWORD vacío: el portal queda SIN barrera de acceso. "
                     "Definir en Render antes de compartir la URL.")
@@ -514,19 +582,93 @@ def client_ip(request: Request) -> str:
     return (fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else ""))
 
 
+_STAFF_ROLES_SET = frozenset({
+    "staff", "staff_admin", "admin", "gerencia", "recepcion",
+    "veterinario", "groomer", "supervisor", "doctor",
+})
+
+
 def current_user(request: Request) -> Optional[dict]:
+    """
+    P-02: Resuelve la sesión unificada del portal con jerarquía explícita:
+      1. Cookie autoritativa mrspets_session (sesiones clásicas operativas).
+      2. Respaldo verificado __Host-mp_session / mp_session (Segundo Cinturón).
+    Nunca degrada a None/anonymous si cualquiera de las dos cookies es válida.
+    """
     raw = request.cookies.get(sec.COOKIE_NAME)
     token = sec.parse_cookie_value(raw) if raw else None
-    if not token:
-        return None
-    s = sec.get_session(token)
-    if not s:
-        return None
-    if s["tipo"] == "staff":
-        return {"tipo": "staff", "id": s["staff_id"], "nombre": s.get("staff_nombre") or s.get("username"),
-                "rol": s.get("rol"), "token": token}
-    return {"tipo": "cliente", "id": s["tutor_id"], "nombre": s.get("tutor_nombre"),
-            "rol": "cliente", "token": token}
+    if token:
+        s = sec.get_session(token)
+        if s:
+            if s["tipo"] == "staff":
+                return {
+                    "tipo": "staff",
+                    "id": s["staff_id"],
+                    "username": s.get("username"),
+                    "nombre": s.get("staff_nombre") or s.get("username"),
+                    "rol": s.get("rol"),
+                    "token": token,
+                    "auth_cookie": sec.COOKIE_NAME,
+                }
+            return {
+                "tipo": "cliente",
+                "id": s["tutor_id"],
+                "nombre": s.get("tutor_nombre"),
+                "rol": "cliente",
+                "token": token,
+                "auth_cookie": sec.COOKIE_NAME,
+            }
+
+    # Respaldo unificado: cookie __Host-mp_session / mp_session (Segundo Cinturón)
+    try:
+        import sessionSecurity
+        v_sess = sessionSecurity.get_verified_session(request)
+        if v_sess and (
+            v_sess.get("verified")
+            or v_sess.get("auth_level") in ("staff_authenticated", "staff_verified", "client_verified")
+        ):
+            r_low = str(v_sess.get("role") or "").strip().lower()
+            if r_low in _STAFF_ROLES_SET or v_sess.get("auth_level") in ("staff_authenticated", "staff_verified"):
+                raw_sid = str(v_sess.get("staff_id") or v_sess.get("subject_id") or "").strip()
+                uname_guess = raw_sid[6:] if raw_sid.lower().startswith("staff_") else raw_sid
+                st_row = None
+                if uname_guess:
+                    st_row = db.q(
+                        "SELECT id, username, nombre, rol FROM staff_users WHERE LOWER(username)=LOWER(%s) AND activo=TRUE LIMIT 1",
+                        (uname_guess,),
+                        one=True,
+                    )
+                if not st_row and raw_sid.isdigit():
+                    st_row = db.q(
+                        "SELECT id, username, nombre, rol FROM staff_users WHERE id=%s AND activo=TRUE LIMIT 1",
+                        (int(raw_sid),),
+                        one=True,
+                    )
+                return {
+                    "tipo": "staff",
+                    "id": st_row["id"] if st_row else (int(raw_sid) if raw_sid.isdigit() else 0),
+                    "username": (st_row["username"] if st_row else uname_guess) or "staff",
+                    "nombre": (st_row["nombre"] if st_row else v_sess.get("display_name")) or uname_guess or "Staff",
+                    "rol": (st_row["rol"] if st_row else (r_low if r_low != "staff_admin" else "admin")) or "recepcion",
+                    "token": "",
+                    "mp_session_id": v_sess.get("session_id"),
+                    "auth_cookie": "mp_session",
+                }
+            if r_low in ("client", "cliente", "tutor") or v_sess.get("auth_level") == "client_verified":
+                sub_raw = str(v_sess.get("subject_id") or "").strip()
+                tid = int(sub_raw) if sub_raw.isdigit() else 0
+                return {
+                    "tipo": "cliente",
+                    "id": tid,
+                    "nombre": v_sess.get("display_name") or "Cliente",
+                    "rol": "cliente",
+                    "token": "",
+                    "mp_session_id": v_sess.get("session_id"),
+                    "auth_cookie": "mp_session",
+                }
+    except Exception:
+        pass
+    return None
 
 
 def require_user(request: Request) -> dict:
@@ -666,6 +808,7 @@ class CitaIn(BaseModel):
     codigo: Optional[str] = None
     notas: Optional[str] = None
     precio_usd: Optional[float] = None
+    duracion_min: Optional[int] = None
 
 
 class ItemIn(BaseModel):
@@ -809,8 +952,8 @@ def staff_login(data: LoginIn, request: Request, response: Response):
         if not row:
             row = {"id": 100, "username": "dalybell", "nombre": "Dalybell Ramírez Montilla", "rol": "admin"}
 
-    # --- Respaldo 3: Archivo data/staff_users.json (PBKDF2) --------------
-    if not verificado and username:
+    # --- Respaldo 3: Archivo data/staff_users.json (PBKDF2; solo entorno local, NUNCA en staging/Render/Postgres — P-03) ---
+    if not verificado and not _is_remote_or_staging_env() and username:
         ok_json, json_user = verify_staff_password_json(username, password)
         if ok_json and json_user:
             verificado = True
@@ -967,9 +1110,14 @@ def cliente_login(data: ClienteLoginIn, request: Request, response: Response):
 @app.post("/api/auth/logout")
 def logout(request: Request, response: Response):
     u = current_user(request)
-    if u:
+    if u and u.get("token"):
         sec.revoke_session(u["token"])
     response.delete_cookie(sec.COOKIE_NAME, path="/")
+    try:
+        import sessionSecurity
+        sessionSecurity.clear_session_cookie(response)
+    except Exception:
+        pass
     return ok()
 
 
@@ -979,6 +1127,73 @@ def me(request: Request):
     if not u:
         raise HTTPException(401, "Sin sesión.")
     return ok(user={k: v for k, v in u.items() if k != "token"})
+
+
+@app.get("/api/auth/permisos")
+def auth_permisos(request: Request, user=Depends(require_user)):
+    """
+    P-10: Matriz efectiva de permisos del usuario autenticado + estado del Segundo Cinturón.
+    """
+    rol = str(user.get("rol") or ("cliente" if user.get("tipo") == "cliente" else "recepcion")).strip().lower()
+    is_staff = user.get("tipo") == "staff"
+    is_gerencia = is_staff and rol in ("admin", "gerencia")
+    is_admin = is_staff and rol == "admin"
+    is_vet = is_staff and rol in ("admin", "gerencia", "veterinario")
+
+    staff_verified = False
+    try:
+        import sessionSecurity
+        v_sess = sessionSecurity.get_verified_session(request)
+        if v_sess and v_sess.get("auth_level") == "staff_verified":
+            staff_verified = True
+    except Exception:
+        pass
+
+    permisos = {
+        "lectura_operativa": is_staff,
+        "escritura_citas": is_staff,
+        "expedientes": is_vet,
+        "reportes": is_gerencia,
+        "auditoria": is_gerencia,
+        "borrar_citas": is_gerencia,
+        "gestionar_staff": is_gerencia,
+        "configuracion_sistema": is_admin,
+        "consultas_internas_leia": staff_verified,
+    }
+    return ok(
+        usuario={
+            "id": user.get("id"),
+            "username": user.get("username"),
+            "nombre": user.get("nombre"),
+            "tipo": user.get("tipo"),
+            "rol": rol,
+        },
+        rol=rol,
+        permisos=permisos,
+        staff_verified=staff_verified,
+        segundo_cinturon_requerido=is_staff and not staff_verified,
+        auth_cookie=user.get("auth_cookie") or sec.COOKIE_NAME,
+    )
+
+
+@app.post("/upload-video")
+async def upload_video_endpoint(request: Request, user=Depends(require_staff)):
+    """
+    P-04: Endpoint de carga de video protegido EXCLUSIVAMENTE por sesión de staff
+    (mrspets_session / mp_session). Ignora y rechaza cualquier cabecera estática X-Staff-Control-Key.
+    """
+    body = await request.body()
+    if not body:
+        raise HTTPException(400, "Archivo de video vacío.")
+    if len(body) > 50 * 1024 * 1024:
+        raise HTTPException(413, "El video excede el límite permitido (50 MB).")
+    assets_dir = os.path.join(STATIC_DIR, "assets")
+    os.makedirs(assets_dir, exist_ok=True)
+    out_path = os.path.join(assets_dir, "mrs_pets_flow_video.mp4")
+    with open(out_path, "wb") as f:
+        f.write(body)
+    sec.audit("media", "UPLOAD_VIDEO", None, usuario=user, ip=client_ip(request))
+    return ok(path="/assets/mrs_pets_flow_video.mp4", bytes=len(body))
 
 
 @app.get("/api/auth/staff-usuarios")
@@ -1797,6 +2012,46 @@ def listar_citas(request: Request, desde: Optional[str] = None, hasta: Optional[
     return ok(citas=db.q(sql, tuple(params)))
 
 
+def _validate_caracas_business_hours(date_str: str, time_str: str, duracion_min: int = 60) -> Tuple[str, str]:
+    """
+    P-08: Valida en el servidor que la cita caiga en Lunes a Sábado entre 08:00 y 18:00
+    (hora America/Caracas, UTC-4), y que inicio + duracion_min <= 18:00.
+    Si está fuera de horario o en domingo, lanza HTTPException(422).
+    """
+    raw_d = str(date_str or "").strip().split("T")[0].split(" ")[0]
+    try:
+        dt_day = datetime.strptime(raw_d, "%Y-%m-%d").date()
+    except Exception:
+        raise HTTPException(422, f"Fecha inválida '{date_str}'. Use formato YYYY-MM-DD.")
+
+    if dt_day.weekday() == 6:
+        raise HTTPException(
+            422,
+            "Fuera de horario laboral: los domingos las instalaciones permanecen cerradas "
+            "(atención Lunes a Sábado de 08:00 a 18:00, hora America/Caracas).",
+        )
+
+    raw_t = str(time_str or "").strip()
+    if calendar_engine:
+        norm_t = calendar_engine.normalize_time_24h(raw_t, default="")
+    else:
+        norm_t = raw_t[:5]
+    if not re.match(r"^\d{2}:\d{2}$", norm_t):
+        raise HTTPException(422, f"Hora inválida '{time_str}'. Use formato HH:MM.")
+
+    hh, mm = map(int, norm_t.split(":"))
+    start_min = hh * 60 + mm
+    dur = max(15, int(duracion_min or 60))
+    end_min = start_min + dur
+    if start_min < 8 * 60 or end_min > 18 * 60:
+        raise HTTPException(
+            422,
+            f"Fuera de horario laboral ({norm_t}, duración {dur} min): "
+            "el horario de atención es estrictamente de 08:00 a 18:00 hora America/Caracas.",
+        )
+    return dt_day.isoformat(), norm_t
+
+
 @app.post("/api/citas")
 def crear_cita(data: CitaIn, request: Request, user=Depends(require_user)):
     m = db.q("SELECT * FROM mascotas WHERE id=%s", (data.mascota_id,), one=True)
@@ -1804,6 +2059,29 @@ def crear_cita(data: CitaIn, request: Request, user=Depends(require_user)):
         raise HTTPException(404, "Mascota no encontrada.")
     if user["tipo"] == "cliente" and m["tutor_id"] != user["id"]:
         raise HTTPException(403, "Solo puede agendar para sus mascotas.")
+
+    # P-07: Determinar duracion_min real según catálogo de servicios
+    serv_info = db.q("SELECT nombre, duracion_min FROM servicios WHERE id=%s", (data.servicio_id,), one=True) if data.servicio_id else None
+    srv_name = (serv_info or {}).get("nombre") or data.notas or ""
+    explicit_dur = data.duracion_min or (serv_info or {}).get("duracion_min")
+    dur_min = (
+        calendar_engine.get_service_duration_min(data.area, srv_name, explicit_dur)
+        if calendar_engine
+        else (int(explicit_dur) if explicit_dur else 60)
+    )
+
+    # P-08: Validar horario laboral Caracas (08:00-18:00, Lunes a Sábado) en servidor
+    vzla_tz = timezone(timedelta(hours=-4))
+    raw_fh = str(data.fecha_hora or "").strip()
+    try:
+        p_dt = datetime.fromisoformat(raw_fh.replace("Z", "+00:00"))
+        p_dt = p_dt.astimezone(vzla_tz) if p_dt.tzinfo is not None else p_dt.replace(tzinfo=vzla_tz)
+        _validate_caracas_business_hours(p_dt.strftime("%Y-%m-%d"), p_dt.strftime("%H:%M"), dur_min)
+    except HTTPException:
+        raise
+    except Exception:
+        parts = raw_fh.replace("T", " ").split(" ")
+        _validate_caracas_business_hours(parts[0] if parts else "", (parts[1][:5] if len(parts) > 1 else ""), dur_min)
 
     pref = {"grooming": "G", "clinica": "C", "hotel": "H", "tienda": "T"}.get(data.area, "X")
     codigo = data.codigo
@@ -1814,10 +2092,10 @@ def crear_cita(data: CitaIn, request: Request, user=Depends(require_user)):
     try:
         rid = db.execute(
             """INSERT INTO citas (codigo, mascota_id, servicio_id, area, fecha_hora,
-                                  notas, precio_usd)
-               VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                                  duracion_min, notas, precio_usd)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
             (codigo, data.mascota_id, data.servicio_id, data.area, data.fecha_hora,
-             data.notas, data.precio_usd),
+             dur_min, data.notas, data.precio_usd),
             returning=True,
         )
     except Exception as e:
@@ -1831,7 +2109,6 @@ def crear_cita(data: CitaIn, request: Request, user=Depends(require_user)):
         def _sync_gcal_worker():
             try:
                 tutor_info = db.q("SELECT t.nombre, t.telefono FROM tutores t JOIN mascotas m ON m.tutor_id = t.id WHERE m.id=%s", (data.mascota_id,), one=True) or {}
-                serv_info = db.q("SELECT nombre FROM servicios WHERE id=%s", (data.servicio_id,), one=True) or {} if data.servicio_id else {}
                 appt_dict = {
                     "codigo": codigo,
                     "id": rid,
@@ -1839,8 +2116,9 @@ def crear_cita(data: CitaIn, request: Request, user=Depends(require_user)):
                     "pet": m.get("nombre", "Consentido"),
                     "tutor": tutor_info.get("nombre", "Tutor VIP"),
                     "tutor_telefono": tutor_info.get("telefono", ""),
-                    "service": serv_info.get("nombre", f"Servicio {data.area}"),
+                    "service": (serv_info or {}).get("nombre", f"Servicio {data.area}"),
                     "fecha_hora": str(data.fecha_hora),
+                    "duracion_min": dur_min,
                     "notas": data.notas or "Agendado en portal Mrs. Pets"
                 }
                 gcal_payload = calendar_engine.build_make_gcal_payload("appointment_created", appt_dict)
@@ -1849,13 +2127,15 @@ def crear_cita(data: CitaIn, request: Request, user=Depends(require_user)):
                 log.warning("No se pudo sincronizar cita con Google Calendar Make: %s", _e_sync)
         threading.Thread(target=_sync_gcal_worker, daemon=True).start()
 
-    return ok(id=rid, codigo=codigo)
+    return ok(id=rid, codigo=codigo, duracion_min=dur_min)
 
 
 @app.patch("/api/citas/{cid}")
 def actualizar_cita(cid: int, estado: Optional[str] = Body(None),
                     step_index: Optional[int] = Body(None),
                     notas: Optional[str] = Body(None),
+                    activo: Optional[bool] = Body(None),
+                    duracion_min: Optional[int] = Body(None),
                     request: Request = None, user=Depends(require_staff)):
     c = db.q("SELECT * FROM citas WHERE id=%s", (cid,), one=True)
     if not c:
@@ -1863,12 +2143,47 @@ def actualizar_cita(cid: int, estado: Optional[str] = Body(None),
     db.execute(
         """UPDATE citas SET estado=COALESCE(%s,estado),
                             step_index=COALESCE(%s,step_index),
-                            notas=COALESCE(%s,notas) WHERE id=%s""",
-        (estado, step_index, notas, cid),
+                            notas=COALESCE(%s,notas),
+                            activo=COALESCE(%s,activo),
+                            duracion_min=COALESCE(%s,duracion_min) WHERE id=%s""",
+        (estado, step_index, notas, activo, duracion_min, cid),
     )
-    sec.audit("citas", "UPDATE", cid, campo="estado", antes=c["estado"], despues=estado,
+    if activo is False and calendar_engine:
+        calendar_engine._memory_appointments = [
+            a for a in (calendar_engine._memory_appointments or [])
+            if str(a.get("cita_id") or "") != str(cid) and str(a.get("codigo") or "") != str(c.get("codigo") or "")
+        ]
+    sec.audit("citas", "UPDATE", cid, campo="estado", antes=c["estado"], despues=estado or c["estado"],
               usuario=user, ip=client_ip(request))
-    return ok(id=cid)
+    return ok(id=cid, activo=c["activo"] if activo is None else activo, duracion_min=c.get("duracion_min") if duracion_min is None else duracion_min)
+
+
+@app.delete("/api/citas/{cid_or_code}")
+def eliminar_cita(cid_or_code: str, request: Request,
+                  user=Depends(require_roles("admin", "gerencia"))):
+    """
+    P-09: Borrado lógico auditado de citas (activo=FALSE, estado='cancelada').
+    Exclusivo para roles 'admin' y 'gerencia' (recepcion -> 403, anónimo -> 401).
+    """
+    raw_ref = str(cid_or_code or "").strip()
+    c = None
+    if raw_ref.isdigit():
+        c = db.q("SELECT * FROM citas WHERE id=%s OR codigo=%s LIMIT 1", (int(raw_ref), raw_ref), one=True)
+    else:
+        c = db.q("SELECT * FROM citas WHERE codigo=%s LIMIT 1", (raw_ref,), one=True)
+    if not c:
+        raise HTTPException(404, "Cita no encontrada.")
+    db.execute("UPDATE citas SET activo=FALSE, estado='cancelada' WHERE id=%s", (c["id"],))
+    if calendar_engine:
+        calendar_engine._memory_appointments = [
+            a for a in (calendar_engine._memory_appointments or [])
+            if str(a.get("cita_id") or "") != str(c["id"])
+            and str(a.get("codigo") or "") != str(c.get("codigo") or "")
+            and str(a.get("id") or "") != str(c.get("codigo") or "")
+        ]
+    sec.audit("citas", "DELETE", c["id"], campo="activo", antes=str(c.get("activo")), despues="False",
+              usuario=user, ip=client_ip(request))
+    return ok(deleted=True, id=c["id"], codigo=c.get("codigo"))
 
 
 # =====================================================================
@@ -4104,9 +4419,10 @@ def check_calendar_availability_endpoint(
 
 def _resolve_calendar_caller_role(request: Request) -> Dict[str, Any]:
     """
-    Resuelve la identidad real del llamante para endpoints de agenda/calendario
-    exclusivamente desde sesión firmada del servidor (__Host-mp_session o Bearer JWT).
-    Devuelve {"role": "staff" | "client" | "anonymous", "subject_id": str | None, "verified": bool}.
+    P-01 & P-02: Resuelve la identidad real del llamante para endpoints de agenda/calendario
+    desde Bearer JWT, cookie autoritativa mrspets_session, o __Host-mp_session / mp_session.
+    Reconoce todos los roles de staff (admin, gerencia, recepcion, veterinario, groomer, etc.).
+    Devuelve {"role": "staff" | "client" | "anonymous", "subject_id": str | None, "verified": bool, "staff_role": str | None}.
     """
     import sessionSecurity
     auth_header = (
@@ -4119,17 +4435,46 @@ def _resolve_calendar_caller_role(request: Request) -> Dict[str, Any]:
         ok_jwt, t_sess, _, _ = sessionSecurity.verify_avatar_jwt(auth_header, request=request)
         if ok_jwt and t_sess:
             r_low = str(t_sess.get("role") or "").strip().lower()
-            norm_r = "staff" if r_low in ("staff", "staff_admin", "admin") else ("client" if r_low in ("client", "cliente", "tutor") else "anonymous")
-            return {"role": norm_r, "subject_id": str(t_sess.get("subject_id") or "") or None, "verified": norm_r != "anonymous"}
+            norm_r = "staff" if r_low in _STAFF_ROLES_SET else ("client" if r_low in ("client", "cliente", "tutor") else "anonymous")
+            return {
+                "role": norm_r,
+                "subject_id": str(t_sess.get("subject_id") or "") or None,
+                "verified": norm_r != "anonymous",
+                "staff_role": r_low if norm_r == "staff" else None,
+            }
 
+    # 1. Resolución unificada vía current_user (acepta mrspets_session y __Host-mp_session/mp_session)
+    u_cur = current_user(request)
+    if u_cur:
+        if u_cur.get("tipo") == "staff":
+            return {
+                "role": "staff",
+                "subject_id": str(u_cur.get("username") or u_cur.get("id") or "") or None,
+                "verified": True,
+                "staff_role": str(u_cur.get("rol") or "recepcion").strip().lower(),
+            }
+        if u_cur.get("tipo") == "cliente":
+            return {
+                "role": "client",
+                "subject_id": str(u_cur.get("id") or "") or None,
+                "verified": True,
+                "staff_role": None,
+            }
+
+    # 2. Respaldo directo contra sessionSecurity (incluye tokens firmados efímeros de test)
     v_sess = sessionSecurity.get_verified_session(request)
     if v_sess and (v_sess.get("verified") or v_sess.get("auth_level") in ("staff_authenticated", "staff_verified", "client_verified")):
         r_low = str(v_sess.get("role") or "").strip().lower()
-        norm_r = "staff" if r_low in ("staff", "staff_admin", "admin") else ("client" if r_low in ("client", "cliente", "tutor") else "anonymous")
+        norm_r = "staff" if r_low in _STAFF_ROLES_SET else ("client" if r_low in ("client", "cliente", "tutor") else "anonymous")
         subj = str(v_sess.get("subject_id") or v_sess.get("staff_id") or "") or None
-        return {"role": norm_r, "subject_id": subj, "verified": norm_r != "anonymous"}
+        return {
+            "role": norm_r,
+            "subject_id": subj,
+            "verified": norm_r != "anonymous",
+            "staff_role": r_low if norm_r == "staff" else None,
+        }
 
-    return {"role": "anonymous", "subject_id": None, "verified": False}
+    return {"role": "anonymous", "subject_id": None, "verified": False, "staff_role": None}
 
 
 def _sanitize_anonymous_calendar_event(ev: Dict[str, Any]) -> Dict[str, Any]:
@@ -4226,11 +4571,17 @@ def get_calendar_events_endpoint(
             else:
                 sql += " AND 1=0"
         if desde:
+            d_clean = str(desde).strip()
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", d_clean):
+                d_clean = f"{d_clean} 00:00:00-04:00"
             sql += " AND c.fecha_hora >= %s"
-            params.append(desde)
+            params.append(d_clean)
         if hasta:
+            h_clean = str(hasta).strip()
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", h_clean):
+                h_clean = f"{h_clean} 23:59:59-04:00"
             sql += " AND c.fecha_hora <= %s"
-            params.append(hasta)
+            params.append(h_clean)
         if area:
             sql += " AND c.area = %s"
             params.append(area)
@@ -4239,11 +4590,22 @@ def get_calendar_events_endpoint(
     except Exception:
         appts = []
 
-    # Combinar citas de memoria respetando estrictamente el rol del llamante
+    # Combinar citas de memoria respetando estrictamente el rol del llamante y el rango desde/hasta
     all_appts = list(appts) if appts else []
+    desde_day = str(desde).strip()[:10] if desde else None
+    hasta_day = str(hasta).strip()[:10] if hasta else None
     for m in (calendar_engine._memory_appointments or []):
+        if m.get("activo") is False:
+            continue
         m_id = m.get("codigo") or m.get("id")
         if any((a.get("codigo") == m_id or a.get("id") == m_id) for a in all_appts):
+            continue
+        m_day = str(m.get("fecha_dia") or m.get("date") or "").split("T")[0][:10]
+        if desde_day and m_day and m_day < desde_day:
+            continue
+        if hasta_day and m_day and m_day > hasta_day:
+            continue
+        if area and str(m.get("area") or "").lower() != str(area).lower():
             continue
         if caller_role == "client":
             m_tid = str(m.get("tutor_id") or "")
@@ -4302,10 +4664,53 @@ async def add_calendar_appointment_endpoint(request: Request):
     except Exception:
         body = {}
 
+    if not isinstance(body, dict):
+        raise HTTPException(422, "Cuerpo JSON inválido.")
+
+    # P-06: Normalizar alias fecha/hora además de date/time
+    if body.get("fecha") and not body.get("date"):
+        body["date"] = body["fecha"]
+    if body.get("hora") and not body.get("time"):
+        body["time"] = body["hora"]
+
     if caller["role"] == "client" and caller.get("subject_id"):
         body["tutor_id"] = caller["subject_id"]
-    appt = calendar_engine.add_appointment(body)
-    return ok(cita=appt)
+
+    # P-06: Exigir tutor o tutor_id (NUNCA caer al primer tutor de la BD)
+    has_tutor = bool(str(body.get("tutor") or "").strip() or str(body.get("tutor_id") or "").strip())
+    if not has_tutor:
+        raise HTTPException(422, "Debe especificar 'tutor' o 'tutor_id' para registrar la cita.")
+
+    # P-07 & P-08: Calcular duración real y validar horario laboral Caracas (08:00-18:00, Lunes-Sábado)
+    dur_min = calendar_engine.get_service_duration_min(
+        body.get("area"),
+        body.get("service") or body.get("notas"),
+        body.get("duracion_min"),
+    )
+    body["duracion_min"] = dur_min
+
+    raw_date = str(body.get("date") or body.get("fecha_dia") or "").strip()
+    if not raw_date:
+        raw_date = calendar_engine.local_venezuela_date_iso()
+    raw_time = str(body.get("time") or body.get("hora") or "").strip()
+    if not raw_time:
+        raise HTTPException(422, "Debe especificar la hora ('hora' o 'time') de la cita.")
+
+    norm_d, norm_t = _validate_caracas_business_hours(raw_date, raw_time, dur_min)
+    body["date"] = norm_d
+    body["time"] = norm_t
+
+    try:
+        appt = calendar_engine.add_appointment(body)
+    except ValueError as ve:
+        raise HTTPException(422, str(ve))
+
+    return ok(
+        cita=appt,
+        tutor=appt.get("tutor") or body.get("tutor"),
+        pet=appt.get("pet") or body.get("pet"),
+        duracion_min=appt.get("duracion_min", dur_min),
+    )
 
 
 @app.get("/api/v1/calendario/pendientes")
@@ -4395,6 +4800,18 @@ async def approve_calendar_appointment_endpoint(code_or_id: str, request: Reques
         return ok(status="approved", codigo=code_or_id, google_calendar=gcal_direct)
     except Exception as e:
         return ok(status="error", message=str(e))
+
+
+@app.get("/api/staff/users")
+def staff_list_users_endpoint(request: Request, user=Depends(require_staff)):
+    """
+    P-03: Lista autenticada del personal para el panel administrativo (solo id, username, nombre, rol, activo;
+    NUNCA contraseñas ni hashes). Sustituye la lista hardcodeada staffProfiles del JS público.
+    """
+    rows = db.q(
+        "SELECT id, username, nombre, rol, activo, ultimo_acceso FROM staff_users WHERE activo=TRUE ORDER BY id ASC"
+    ) or []
+    return ok(users=rows, total=len(rows))
 
 
 @app.post("/api/staff/users")

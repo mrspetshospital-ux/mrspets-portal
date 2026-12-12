@@ -539,9 +539,9 @@ class AuthEngine {
       }
       const response = await fetch('/upload-video', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Staff-Control-Key': 'nicole'
+          'Content-Type': 'application/octet-stream'
         },
         body: file
       });

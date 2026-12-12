@@ -1316,8 +1316,15 @@ def process_and_persist_booking(
     estado_db = "confirmada" if is_auto else "pendiente"
     fecha_hora_str = f"{target_date} {target_time}:00-04:00"
 
-    # 3. Persistencia en Tabla Citas (PostgreSQL) con Control de Idempotencia
+    # 3. Persistencia en Tabla Citas (PostgreSQL) con Control de Idempotencia y duracion_min real (P-07)
     cita_id = None
+    dur_min = 60
+    try:
+        from calendarEngine import CalendarEngine
+        dur_min = CalendarEngine.get_service_duration_min(area, service_name)
+    except Exception:
+        srv_l = str(service_name or "").lower()
+        dur_min = 120 if ("7 estacion" in srv_l or "circuito" in srv_l) else (90 if "corte" in srv_l else 60)
     if pet_id:
         try:
             # Idempotencia: Verificar si ya existe una cita activa para la misma mascota, área y fecha
@@ -1332,9 +1339,9 @@ def process_and_persist_booking(
                     estado_db = existing_cita["estado"]
             else:
                 cita_id = db.execute(
-                    """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, estado, notas, activo)
-                       VALUES (%s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
-                    (appt_code, pet_id, area, fecha_hora_str, estado_db, f"{service_name} • Tutor: {tutor_name} ({phone})"),
+                    """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, notas, activo)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+                    (appt_code, pet_id, area, fecha_hora_str, dur_min, estado_db, f"{service_name} • Tutor: {tutor_name} ({phone})"),
                     returning=True
                 )
         except Exception as _e_ins:
@@ -1342,9 +1349,9 @@ def process_and_persist_booking(
             try:
                 appt_code = f"RES-{mmdd}-{random.randint(100, 999)}" if is_auto else f"PEND-RES-{mmdd}-{random.randint(100, 999)}"
                 cita_id = db.execute(
-                    """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, estado, notas, activo)
-                       VALUES (%s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
-                    (appt_code, pet_id, area, fecha_hora_str, estado_db, f"{service_name} • Tutor: {tutor_name} ({phone})"),
+                    """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, notas, activo)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+                    (appt_code, pet_id, area, fecha_hora_str, dur_min, estado_db, f"{service_name} • Tutor: {tutor_name} ({phone})"),
                     returning=True
                 )
             except Exception as _e_ins2:

@@ -246,6 +246,37 @@ class CalendarEngine:
         return f"{hour:02d}:{minute:02d}"
 
     @staticmethod
+    def get_service_duration_min(area: Optional[str], service_name: Optional[str] = None, explicit_dur: Any = None) -> int:
+        """
+        P-07: Determina la duración real en minutos del servicio (catálogo oficial).
+        Circuito Grooming Spa (7 Estaciones): 120 min; Corte de Raza: 90 min; resto: 60 min.
+        """
+        try:
+            if explicit_dur is not None and int(explicit_dur) > 0:
+                return int(explicit_dur)
+        except Exception:
+            pass
+        srv = str(service_name or "").lower()
+        ar = str(area or "").lower().strip()
+        if any(k in srv for k in ("7 estacion", "circuito grooming", "circuito spa", "completo")):
+            return 120
+        if "corte" in srv:
+            return 90
+        try:
+            import db
+            rows = db.q(
+                "SELECT nombre, duracion_min FROM servicios WHERE area=%s AND activo=TRUE AND duracion_min IS NOT NULL",
+                (ar,),
+            ) or []
+            for r in rows:
+                r_nom = str(r.get("nombre") or "").lower()
+                if srv and r_nom and (r_nom in srv or srv[:12] in r_nom):
+                    return int(r["duracion_min"])
+        except Exception:
+            pass
+        return 60
+
+    @staticmethod
     def local_venezuela_date_iso() -> str:
         """Fecha actual en hora local Venezuela (UTC-4), evitando desfase UTC tras las 8:00 p.m."""
         return datetime.now(timezone(timedelta(hours=-4))).strftime("%Y-%m-%d")
@@ -258,7 +289,7 @@ class CalendarEngine:
         appt_data["activo"] = True
 
         # Normalizar fecha (hora Venezuela UTC-4 si falta) y hora 24h HH:MM
-        raw_date = str(appt_data.get("date") or appt_data.get("fecha_dia") or "").split("T")[0].split(" ")[0].strip()
+        raw_date = str(appt_data.get("date") or appt_data.get("fecha") or appt_data.get("fecha_dia") or "").split("T")[0].split(" ")[0].strip()
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", raw_date):
             raw_date = self.local_venezuela_date_iso()
         norm_time = self.normalize_time_24h(appt_data.get("time") or appt_data.get("hora"), default="09:00")
@@ -267,60 +298,103 @@ class CalendarEngine:
         appt_data["time"] = norm_time
         appt_data["fecha_hora"] = f"{raw_date}T{norm_time}:00-04:00"
 
-        # Evitar duplicados por id/codigo
-        self._memory_appointments = [a for a in self._memory_appointments if a.get("id") != appt_data["id"] and a.get("codigo") != appt_data["codigo"]]
-        self._memory_appointments.append(appt_data)
+        # Persistir en DB (P-06: NUNCA sustituir silenciosamente por otro tutor/mascota)
+        dur_min = self.get_service_duration_min(
+            appt_data.get("area"),
+            appt_data.get("service") or appt_data.get("notas"),
+            appt_data.get("duracion_min"),
+        )
+        appt_data["duracion_min"] = dur_min
 
-        # Persistir en DB (resolviendo mascota_id entero para PostgreSQL)
         if not appt_data.get("cita_id"):
             try:
                 import db
                 raw_pet_ref = appt_data.get("mascota_id") or appt_data.get("pet_id")
+                raw_tid = appt_data.get("tutor_id")
+                tutor_nm = str(appt_data.get("tutor") or "").strip()
+                pet_nm = str(appt_data.get("pet") or "").strip()
                 pet_id_int = None
+                tutor_id_int = int(str(raw_tid).strip()) if (raw_tid is not None and str(raw_tid).strip().isdigit()) else None
+
+                if tutor_id_int and not tutor_nm:
+                    t_by_id = db.q("SELECT id, nombre FROM tutores WHERE id=%s LIMIT 1", (tutor_id_int,), one=True)
+                    if t_by_id and t_by_id.get("nombre"):
+                        tutor_nm = str(t_by_id["nombre"])
+                        appt_data["tutor"] = tutor_nm
+
+                # Resolver o crear tutor si se proporcionó nombre explícito
+                if not tutor_id_int and tutor_nm:
+                    t_row = db.q(
+                        "SELECT id, nombre FROM tutores WHERE LOWER(nombre)=LOWER(%s) AND activo=TRUE LIMIT 1",
+                        (tutor_nm,),
+                        one=True,
+                    )
+                    if t_row:
+                        tutor_id_int = int(t_row["id"])
+                    else:
+                        tutor_id_int = db.execute(
+                            "INSERT INTO tutores (nombre, telefono, sector, activo) VALUES (%s, %s, %s, TRUE) RETURNING id",
+                            (tutor_nm, str(appt_data.get("phone") or ""), "Maracaibo"),
+                            returning=True,
+                        )
+                        if tutor_id_int:
+                            tutor_id_int = int(tutor_id_int)
+
+                if tutor_id_int:
+                    appt_data["tutor_id"] = tutor_id_int
+
                 if raw_pet_ref is not None and str(raw_pet_ref).strip().isdigit():
                     pet_id_int = int(str(raw_pet_ref).strip())
                 elif raw_pet_ref:
                     p_row = db.q(
-                        "SELECT id FROM mascotas WHERE UPPER(codigo)=UPPER(%s) AND activo=TRUE LIMIT 1",
+                        "SELECT id, tutor_id, nombre FROM mascotas WHERE UPPER(codigo)=UPPER(%s) AND activo=TRUE LIMIT 1",
                         (str(raw_pet_ref).strip(),),
                         one=True,
                     )
                     if p_row:
+                        if tutor_id_int and int(p_row["tutor_id"]) != tutor_id_int:
+                            raise ValueError("La mascota indicada no pertenece al tutor especificado.")
                         pet_id_int = int(p_row["id"])
-                if not pet_id_int and appt_data.get("pet"):
-                    pet_nm = str(appt_data.get("pet")).strip()
-                    raw_tid = appt_data.get("tutor_id")
-                    tutor_nm = str(appt_data.get("tutor") or "").strip()
+                        if not pet_nm and p_row.get("nombre"):
+                            pet_nm = str(p_row["nombre"])
+                            appt_data["pet"] = pet_nm
+
+                if not pet_id_int and pet_nm:
                     p_row = None
-                    if raw_tid is not None and str(raw_tid).strip().isdigit():
+                    if tutor_id_int:
                         p_row = db.q(
                             "SELECT id FROM mascotas WHERE LOWER(nombre)=LOWER(%s) AND tutor_id=%s AND activo=TRUE LIMIT 1",
-                            (pet_nm, int(str(raw_tid).strip())),
+                            (pet_nm, tutor_id_int),
                             one=True,
                         )
-                    if not p_row and tutor_nm:
-                        p_row = db.q(
-                            """SELECT m.id FROM mascotas m
-                               JOIN tutores t ON t.id = m.tutor_id
-                               WHERE LOWER(m.nombre)=LOWER(%s) AND LOWER(t.nombre) LIKE LOWER(%s) AND m.activo=TRUE
-                               LIMIT 1""",
-                            (pet_nm, f"%{tutor_nm.split()[0]}%"),
-                            one=True,
-                        )
-                    if not p_row:
+                        if not p_row:
+                            new_pcode = f"PET-{uuid.uuid4().hex[:6].upper()}"
+                            pet_id_int = db.execute(
+                                """INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo)
+                                   VALUES (%s, %s, %s, %s, TRUE) RETURNING id""",
+                                (new_pcode, tutor_id_int, pet_nm, "Perro"),
+                                returning=True,
+                            )
+                            if pet_id_int:
+                                pet_id_int = int(pet_id_int)
+                    else:
                         p_row = db.q(
                             "SELECT id FROM mascotas WHERE LOWER(nombre)=LOWER(%s) AND activo=TRUE LIMIT 1",
                             (pet_nm,),
                             one=True,
                         )
-                    if p_row:
-                        pet_id_int = int(p_row["id"])
-                if not pet_id_int:
-                    p_row = db.q("SELECT id FROM mascotas WHERE activo=TRUE ORDER BY id ASC LIMIT 1", one=True)
-                    if p_row:
+                    if p_row and not pet_id_int:
                         pet_id_int = int(p_row["id"])
 
+                if pet_id_int and tutor_id_int:
+                    chk_m = db.q("SELECT tutor_id, nombre FROM mascotas WHERE id=%s", (pet_id_int,), one=True)
+                    if chk_m and int(chk_m["tutor_id"]) != tutor_id_int:
+                        raise ValueError("La mascota indicada no pertenece al tutor especificado.")
+                    if chk_m and not pet_nm and chk_m.get("nombre"):
+                        appt_data["pet"] = str(chk_m["nombre"])
+
                 if pet_id_int:
+                    appt_data["mascota_id"] = pet_id_int
                     fecha_hora = f"{raw_date} {norm_time}:00-04:00"
                     raw_status = str(appt_data.get("estado") or appt_data.get("status") or "").lower()
                     estado_val = "confirmada" if ("confirm" in raw_status or "aprobad" in raw_status) else "pendiente"
@@ -329,20 +403,26 @@ class CalendarEngine:
                     existing = db.q("SELECT id FROM citas WHERE codigo=%s LIMIT 1", (appt_data["codigo"],), one=True)
                     if existing:
                         db.execute(
-                            "UPDATE citas SET mascota_id=%s, area=%s, fecha_hora=%s, estado=%s, notas=%s, activo=TRUE WHERE id=%s",
-                            (pet_id_int, area_val, fecha_hora, estado_val, notas_val, existing["id"]),
+                            "UPDATE citas SET mascota_id=%s, area=%s, fecha_hora=%s, duracion_min=%s, estado=%s, notas=%s, activo=TRUE WHERE id=%s",
+                            (pet_id_int, area_val, fecha_hora, dur_min, estado_val, notas_val, existing["id"]),
                         )
                         appt_data["cita_id"] = existing["id"]
                     else:
                         new_cid = db.execute(
-                            """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, estado, notas, activo)
-                               VALUES (%s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
-                            (appt_data["codigo"], pet_id_int, area_val, fecha_hora, estado_val, notas_val),
+                            """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, notas, activo)
+                               VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+                            (appt_data["codigo"], pet_id_int, area_val, fecha_hora, dur_min, estado_val, notas_val),
                             returning=True,
                         )
                         appt_data["cita_id"] = new_cid
+            except ValueError:
+                raise
             except Exception as _e_add:
                 log.warning("No se pudo persistir cita en DB desde calendarEngine: %s", _e_add)
+
+        # Evitar duplicados por id/codigo en memoria (solo después de pasar validaciones)
+        self._memory_appointments = [a for a in self._memory_appointments if a.get("id") != appt_data["id"] and a.get("codigo") != appt_data["codigo"]]
+        self._memory_appointments.append(appt_data)
 
         # Sincronización DIRECTA con Google Calendar API v3 (sin pasar por Make.com)
         try:
@@ -362,30 +442,50 @@ class CalendarEngine:
         return appt_data
 
     def get_appointments_for_date(self, target_date: date, area: Optional[str] = None) -> List[dict]:
-        """Obtiene citas de la base de datos si está disponible o de memoria/fallback."""
+        """Obtiene citas activas (confirmadas/pendientes/en_proceso) de la BD (Postgres o SQLite) + memoria."""
         d_str = target_date.isoformat()
+        vzla_tz = timezone(timedelta(hours=-4))
+        db_rows: List[dict] = []
         try:
-            # Intento de consulta en base de datos real
             import db
-            sql = "SELECT * FROM citas WHERE activo=TRUE AND fecha_dia = %s"
-            params = [d_str]
-            if area:
-                sql += " AND area = %s"
-                params.append(area)
-            rows = db.q(sql, tuple(params))
-            if rows:
-                return rows
+            if getattr(db, "IS_POSTGRES", False):
+                sql = "SELECT * FROM citas WHERE activo=TRUE AND estado IN ('pendiente','confirmada','en_proceso') AND fecha_dia = %s"
+                params: List[Any] = [d_str]
+                if area:
+                    sql += " AND area = %s"
+                    params.append(area)
+                db_rows = db.q(sql, tuple(params)) or []
+            else:
+                sql = "SELECT * FROM citas WHERE activo=TRUE AND estado IN ('pendiente','confirmada','en_proceso')"
+                params = []
+                if area:
+                    sql += " AND area = %s"
+                    params.append(area)
+                raw_rows = db.q(sql, tuple(params)) or []
+                for r in raw_rows:
+                    fh = r.get("fecha_hora")
+                    if isinstance(fh, datetime):
+                        r_d = (fh.astimezone(vzla_tz) if fh.tzinfo is not None else fh).strftime("%Y-%m-%d")
+                    else:
+                        r_d = str(fh or "").split("T")[0].split(" ")[0][:10]
+                    if r_d == d_str:
+                        db_rows.append(r)
         except Exception:
-            pass
+            db_rows = []
 
-        # Fallback a citas en memoria
-        res = []
+        # Combinar citas en memoria que no estén ya en BD (evitando duplicados por código)
+        combined = list(db_rows)
+        seen_codes = {str(r.get("codigo") or r.get("id") or "") for r in combined}
         for a in self._memory_appointments:
+            if a.get("activo") is False or str(a.get("estado") or "").lower() in ("cancelada", "no_asistio"):
+                continue
             a_date = str(a.get("fecha_dia") or a.get("date") or "").split("T")[0]
             if a_date == d_str:
                 if not area or a.get("area") == area:
-                    res.append(a)
-        return res
+                    a_code = str(a.get("codigo") or a.get("id") or "")
+                    if not a_code or a_code not in seen_codes:
+                        combined.append(a)
+        return combined
 
     def check_availability(self, date_str: str, time_str: Optional[str] = None, area: str = "grooming") -> dict:
         """
@@ -418,7 +518,8 @@ class CalendarEngine:
                 "reason": "Nuestras instalaciones permanecen cerradas los días domingos para descanso de nuestro equipo médico y spa. Atendemos de Lunes a Sábado de 8:00 a.m. a 6:00 p.m. estrictamente.",
                 "suggested_date": next_day.isoformat(),
                 "suggested_message": f"Los domingos descansamos, pero con todo gusto podemos recibir a su consentido el próximo {self._format_day_name(next_day)} {next_day.strftime('%d/%m')} a partir de las 8:00 a.m.",
-                "slots_available": []
+                "slots_available": [],
+                "slots": [],
             }
 
         # 2. Verificar bloqueos de fecha completa
@@ -434,16 +535,18 @@ class CalendarEngine:
                 "room_name": room.get("name"),
                 "reason": f"Fecha no disponible por restricción médica/operativa: {all_day_block.get('reason')}",
                 "suggested_date": next_day.isoformat(),
-                "slots_available": []
+                "slots_available": [],
+                "slots": [],
             }
 
         # 3. Generar franjas estándar entre 08:00 y 17:00 (cierre estricto a las 18:00)
         standard_slots = ["08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00"]
         existing_appts = self.get_appointments_for_date(d, norm_area)
 
-        # Conteo de citas por hora (normalizado a hora local Venezuela UTC-4 para TIMESTAMPTZ de Postgres)
+        # P-05 & P-07: Calcular solapes reales usando duracion_min de cada cita (ej. 120 min ocupa 2 franjas)
         vzla_tz = timezone(timedelta(hours=-4))
-        slot_counts = {}
+        occupied_intervals: List[Tuple[int, int]] = []
+        slot_counts: Dict[str, int] = {}
         for a in existing_appts:
             fh_val = a.get("fecha_hora")
             if isinstance(fh_val, datetime):
@@ -467,7 +570,22 @@ class CalendarEngine:
                     raw_time = raw_s.split(" ")[1][:5]
                 else:
                     raw_time = raw_s[:5]
-            slot_counts[raw_time] = slot_counts.get(raw_time, 0) + 1
+            norm_t = self.normalize_time_24h(raw_time, default="08:00")
+            try:
+                s_h, s_m = map(int, norm_t.split(":"))
+            except Exception:
+                s_h, s_m = 8, 0
+            start_min = s_h * 60 + s_m
+            dur_min = self.get_service_duration_min(norm_area, a.get("notas") or a.get("service"), a.get("duracion_min"))
+            end_min = start_min + dur_min
+            occupied_intervals.append((start_min, end_min))
+            # Contar todas las franjas estándar solapadas
+            for s in standard_slots:
+                sh, sm = map(int, s.split(":"))
+                slot_start = sh * 60 + sm
+                slot_end = slot_start + 60
+                if start_min < slot_end and slot_start < end_min:
+                    slot_counts[s] = slot_counts.get(s, 0) + 1
 
         # Franjas bloqueadas parcialmente por horas
         blocked_hours = set()
@@ -477,24 +595,38 @@ class CalendarEngine:
                 blocked_hours.add(b_time)
 
         available_slots = []
+        slots_detail = []
         for s in standard_slots:
             if s in blocked_hours:
                 continue
-            if slot_counts.get(s, 0) >= max_cap:
+            # P-05: Excluir todo slot que solape con una cita existente en la misma área y fecha
+            if slot_counts.get(s, 0) > 0:
                 continue
             available_slots.append(s)
+            slots_detail.append({
+                "hora": s,
+                "disponible": True,
+                "cupos_libres": max(0, max_cap - slot_counts.get(s, 0)),
+            })
 
         # 4. Si se solicitó una hora específica
         if time_str:
-            target_time = str(time_str).strip()[:5]
-            if not self.is_within_operating_hours(target_time) or target_time > "17:30":
+            target_time = self.normalize_time_24h(time_str, default="00:00")
+            try:
+                th, tm = map(int, target_time.split(":"))
+            except Exception:
+                th, tm = 0, 0
+            req_start = th * 60 + tm
+            req_end = req_start + 60
+            if req_start < 8 * 60 or req_end > 18 * 60:
                 return {
                     "available": False,
                     "date": d.isoformat(),
                     "time": target_time,
                     "area": norm_area,
                     "reason": "La hora solicitada está fuera de nuestro horario de atención (Lunes a Sábado de 8:00 a.m. a 6:00 p.m. estrictamente).",
-                    "slots_available": available_slots
+                    "slots_available": available_slots,
+                    "slots": slots_detail,
                 }
             if target_time in blocked_hours:
                 return {
@@ -503,16 +635,19 @@ class CalendarEngine:
                     "time": target_time,
                     "area": norm_area,
                     "reason": f"La hora {target_time} se encuentra bloqueada por personal médico/administrativo.",
-                    "slots_available": available_slots
+                    "slots_available": available_slots,
+                    "slots": slots_detail,
                 }
-            if slot_counts.get(target_time, 0) >= max_cap:
+            concurrent_overlap = sum(1 for st, en in occupied_intervals if st < req_end and req_start < en)
+            if concurrent_overlap >= max_cap or slot_counts.get(target_time, 0) >= max_cap:
                 return {
                     "available": False,
                     "date": d.isoformat(),
                     "time": target_time,
                     "area": norm_area,
-                    "reason": f"Capacidad completa para la sala {room.get('name')} en el turno de las {target_time}.",
-                    "slots_available": available_slots
+                    "reason": f"Horario {target_time} ya ocupado en {room.get('name')} para la fecha {d.isoformat()}.",
+                    "slots_available": available_slots,
+                    "slots": slots_detail,
                 }
             return {
                 "available": True,
@@ -521,7 +656,8 @@ class CalendarEngine:
                 "area": norm_area,
                 "room_name": room.get("name"),
                 "responsable": room.get("responsable"),
-                "slots_available": available_slots
+                "slots_available": available_slots,
+                "slots": slots_detail,
             }
 
         return {
@@ -531,6 +667,7 @@ class CalendarEngine:
             "room_name": room.get("name"),
             "responsable": room.get("responsable"),
             "slots_available": available_slots,
+            "slots": slots_detail,
             "reason": "Turnos disponibles encontrados." if available_slots else "No quedan cupos disponibles para este día."
         }
 

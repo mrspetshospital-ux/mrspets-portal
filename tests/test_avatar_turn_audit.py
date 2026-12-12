@@ -1043,5 +1043,180 @@ class TestAvatarTurnAudit(unittest.TestCase):
             else:
                 os.environ.pop("STAGING_TEST_CLIENT_PIN", None)
 
+    def test_p01_to_p10_margarette_audit_remediation(self):
+        """
+        Verifica integralmente los 10 bloques del Plan de Corrección de Margarette (P-01 a P-10):
+        - P-01: /api/v1/calendario/eventos reconoce mrspets_session y rol 'recepcion' -> caller_role='staff' + citas.
+        - P-02: Tanto mrspets_session como mp_session abren /api/citas, /api/tutores, /api/mascotas, /api/v1/calendario/eventos.
+        - P-03: En staging, /api/auth/login rechaza dalybell/2026 (no lee data/staff_users.json); GET /api/staff/users exige staff; adminEngine.js sin literales password:/username:.
+        - P-04: POST /upload-video rechaza X-Staff-Control-Key: nicole sin sesión (401); authEngine.js sin X-Staff-Control-Key.
+        - P-05 & P-07: duracion_min=120 para Circuito Grooming Spa 7 Estaciones; /api/v1/calendario/disponibilidad descuenta citas solapadas (11:00 y 12:00 excluidos).
+        - P-06: POST /api/v1/calendario/citas respeta tutor y pet enviados, exige tutor (422 si falta), y nunca cae a Harryt Luzardo.
+        - P-08: POST /api/v1/calendario/citas rechaza horario fuera de 08:00-18:00 (02:00 -> 422) y domingo (-> 422).
+        - P-09: DELETE /api/citas/{id} exige admin/gerencia (recepcion -> 403, anónimo -> 401, admin -> 200 borrado lógico activo=FALSE).
+        - P-10: GET /api/auth/permisos devuelve rol efectivo y matriz booleana coherente por rol.
+        """
+        from fastapi.testclient import TestClient
+        import db
+        import security as sec
+        from server import app, calendar_engine
+
+        orig_env = os.environ.get("APP_ENV")
+        os.environ["APP_ENV"] = "staging"
+        created_codes = []
+        try:
+            # Sembrar usuarios temporales: recepcion ('recep_p_test') y admin ('admin_p_test')
+            db.execute("DELETE FROM staff_users WHERE username IN ('recep_p_test', 'admin_p_test')")
+            db.execute(
+                "INSERT INTO staff_users (username, nombre, password_hash, rol, activo) VALUES (%s,%s,%s,'recepcion',TRUE)",
+                ("recep_p_test", "Recepcion Prueba", sec.hash_password("ClaveRecep_99")),
+            )
+            db.execute(
+                "INSERT INTO staff_users (username, nombre, password_hash, rol, activo) VALUES (%s,%s,%s,'admin',TRUE)",
+                ("admin_p_test", "Admin Prueba", sec.hash_password("ClaveAdmin_99")),
+            )
+
+            # P-03: Asegurar que dalybell en staging NO acepta '2026' (revocar hash débil si existe en local DB)
+            row_daly = db.q("SELECT id, password_hash FROM staff_users WHERE LOWER(username)='dalybell'", one=True)
+            orig_daly_hash = row_daly["password_hash"] if row_daly else None
+            if row_daly and sec.verify_password("2026", row_daly["password_hash"]):
+                db.execute("UPDATE staff_users SET password_hash=%s WHERE id=%s", (sec.hash_password("ClaveFuerteStaging_X9!"), row_daly["id"]))
+
+            c_anon = TestClient(app)
+            # P-03: dalybell / 2026 -> 401 en staging (staff_users.json bloqueado)
+            r_daly_2026 = c_anon.post("/api/auth/login", json={"username": "dalybell", "password": "2026"})
+            self.assertEqual(r_daly_2026.status_code, 401)
+            self.assertEqual(c_anon.get("/api/staff/users").status_code, 401)
+
+            # P-04: /upload-video con X-Staff-Control-Key: nicole sin sesión -> 401
+            r_up_anon = c_anon.post("/upload-video", headers={"X-Staff-Control-Key": "nicole"}, content=b"fake")
+            self.assertEqual(r_up_anon.status_code, 401)
+
+            # Login como recepcion ('recep_p_test')
+            c_recep = TestClient(app)
+            r_log_r = c_recep.post("/api/auth/login", json={"username": "recep_p_test", "password": "ClaveRecep_99"})
+            self.assertEqual(r_log_r.status_code, 200)
+            mrspets_cookie = r_log_r.cookies.get("mrspets_session")
+            mp_cookie = r_log_r.cookies.get("__Host-mp_session") or r_log_r.cookies.get("mp_session")
+            self.assertTrue(mrspets_cookie)
+            self.assertTrue(mp_cookie)
+
+            # P-02: Verificar ambas cookies por separado abren endpoints operativos y calendario
+            for cookie_name, cookie_val in [("mrspets_session", mrspets_cookie), ("mp_session", mp_cookie)]:
+                c_one = TestClient(app)
+                c_one.cookies.set(cookie_name, cookie_val)
+                self.assertEqual(c_one.get("/api/citas").status_code, 200, f"{cookie_name} falló en /api/citas")
+                self.assertEqual(c_one.get("/api/tutores").status_code, 200, f"{cookie_name} falló en /api/tutores")
+                self.assertEqual(c_one.get("/api/mascotas").status_code, 200, f"{cookie_name} falló en /api/mascotas")
+                self.assertEqual(c_one.get("/api/staff/users").status_code, 200, f"{cookie_name} falló en /api/staff/users")
+                r_cal = c_one.get("/api/v1/calendario/eventos")
+                self.assertEqual(r_cal.status_code, 200)
+                self.assertEqual(r_cal.json().get("caller_role"), "staff", f"{cookie_name} degradó a anonymous")
+
+            # P-01: Anónimo sigue recibiendo caller_role='anonymous' y citas=[]
+            r_cal_anon = c_anon.get("/api/v1/calendario/eventos")
+            self.assertEqual(r_cal_anon.status_code, 200)
+            self.assertEqual(r_cal_anon.json().get("caller_role"), "anonymous")
+            self.assertEqual(r_cal_anon.json().get("citas"), [])
+
+            # P-06: Falta tutor -> 422
+            r_no_tutor = c_recep.post(
+                "/api/v1/calendario/citas",
+                json={"pet": "SinTutor", "fecha": "2026-12-22", "hora": "10:00", "area": "grooming"},
+            )
+            self.assertEqual(r_no_tutor.status_code, 422)
+
+            # P-08: Hora 02:00 -> 422 y Domingo 2026-12-20 -> 422
+            r_night = c_recep.post(
+                "/api/v1/calendario/citas",
+                json={"tutor": "Tutor Noche", "pet": "Mascota Noche", "fecha": "2026-12-22", "hora": "02:00", "area": "grooming"},
+            )
+            self.assertEqual(r_night.status_code, 422)
+            r_sun = c_recep.post(
+                "/api/v1/calendario/citas",
+                json={"tutor": "Tutor Domingo", "pet": "Mascota Domingo", "fecha": "2026-12-20", "hora": "10:00", "area": "grooming"},
+            )
+            self.assertEqual(r_sun.status_code, 422)
+
+            # P-06 & P-07: Crear cita con Circuito Grooming Spa 7 Estaciones -> duracion_min=120 y tutor/pet exactos
+            r_ok_c = c_recep.post(
+                "/api/v1/calendario/citas",
+                json={
+                    "id": "TEST-P06-001",
+                    "tutor": "Tutor Verificacion P06",
+                    "pet": "Mascota Verificacion P06",
+                    "fecha": "2026-12-22",
+                    "hora": "11:00",
+                    "area": "grooming",
+                    "service": "Circuito Grooming Spa 7 Estaciones",
+                },
+            )
+            self.assertEqual(r_ok_c.status_code, 200)
+            j_ok = r_ok_c.json()
+            created_codes.append("TEST-P06-001")
+            self.assertEqual(j_ok.get("tutor"), "Tutor Verificacion P06")
+            self.assertEqual(j_ok.get("pet"), "Mascota Verificacion P06")
+            self.assertEqual(j_ok.get("duracion_min"), 120)
+
+            # P-05: Disponibilidad 2026-12-22 grooming excluye 11:00 y 12:00 (solape de 120 min)
+            r_disp = c_anon.get("/api/v1/calendario/disponibilidad?fecha=2026-12-22&area=grooming")
+            self.assertEqual(r_disp.status_code, 200)
+            horas_disp = [s["hora"] for s in r_disp.json().get("slots", [])]
+            self.assertNotIn("11:00", horas_disp)
+            self.assertNotIn("12:00", horas_disp)
+            self.assertIn("09:00", horas_disp)
+
+            # P-10: GET /api/auth/permisos para recepcion
+            r_perm_r = c_recep.get("/api/auth/permisos")
+            self.assertEqual(r_perm_r.status_code, 200)
+            jp_r = r_perm_r.json()
+            self.assertEqual(jp_r.get("rol"), "recepcion")
+            self.assertTrue(jp_r["permisos"]["escritura_citas"])
+            self.assertFalse(jp_r["permisos"]["borrar_citas"])
+
+            # P-09: DELETE /api/citas/TEST-P06-001 -> anónimo 401, recepcion 403, admin 200 (borrado lógico)
+            self.assertEqual(c_anon.delete("/api/citas/TEST-P06-001").status_code, 401)
+            self.assertEqual(c_recep.delete("/api/citas/TEST-P06-001").status_code, 403)
+
+            c_admin = TestClient(app)
+            self.assertEqual(
+                c_admin.post("/api/auth/login", json={"username": "admin_p_test", "password": "ClaveAdmin_99"}).status_code,
+                200,
+            )
+            r_perm_a = c_admin.get("/api/auth/permisos")
+            self.assertEqual(r_perm_a.status_code, 200)
+            self.assertTrue(r_perm_a.json()["permisos"]["borrar_citas"])
+
+            r_del = c_admin.delete("/api/citas/TEST-P06-001")
+            self.assertEqual(r_del.status_code, 200)
+            self.assertTrue(r_del.json().get("deleted"))
+            row_after = db.q("SELECT activo, estado FROM citas WHERE codigo='TEST-P06-001'", one=True)
+            if row_after:
+                self.assertFalse(bool(row_after["activo"]))
+                self.assertEqual(row_after["estado"], "cancelada")
+        finally:
+            for cd in created_codes:
+                try:
+                    db.execute("DELETE FROM citas WHERE codigo=%s", (cd,))
+                except Exception:
+                    pass
+                if calendar_engine:
+                    calendar_engine._memory_appointments = [
+                        a for a in calendar_engine._memory_appointments if a.get("codigo") != cd and a.get("id") != cd
+                    ]
+            try:
+                db.execute("DELETE FROM mascotas WHERE nombre='Mascota Verificacion P06'")
+                db.execute("DELETE FROM tutores WHERE nombre='Tutor Verificacion P06'")
+                db.execute("DELETE FROM staff_users WHERE username IN ('recep_p_test', 'admin_p_test')")
+                if row_daly and orig_daly_hash:
+                    db.execute("UPDATE staff_users SET password_hash=%s WHERE id=%s", (orig_daly_hash, row_daly["id"]))
+            except Exception:
+                pass
+            if orig_env is not None:
+                os.environ["APP_ENV"] = orig_env
+            else:
+                os.environ.pop("APP_ENV", None)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -948,24 +948,27 @@ def get_verified_session(request: Request) -> Dict[str, Any]:
             raw_token = auth_header[7:].strip()
 
     if not raw_token:
-        # Respaldo: verificar si existe sesión legítima en cookie estándar mrs_pets_session
+        # Respaldo unificado (P-01 / P-02): validar cookie operativa autoritativa mrspets_session
         try:
-            import sec
-            legacy_token = request.cookies.get(sec.COOKIE_NAME)
-            if legacy_token:
-                u = sec.get_session(legacy_token)
+            import security as _sec_mod
+            legacy_raw = request.cookies.get(_sec_mod.COOKIE_NAME)
+            if legacy_raw:
+                parsed_tok = _sec_mod.parse_cookie_value(legacy_raw) or legacy_raw
+                u = _sec_mod.get_session(parsed_tok)
                 if u and u.get("tipo") == "staff":
-                    st_user = db.q("SELECT * FROM staff_users WHERE id=%s AND activo=TRUE", (u.get("user_id"),), one=True)
+                    st_id_num = u.get("staff_id") or u.get("user_id")
+                    st_user = db.q("SELECT * FROM staff_users WHERE id=%s AND activo=TRUE", (st_id_num,), one=True) if st_id_num else None
                     if st_user:
                         uname = st_user.get("username", "")
                         s_id = f"staff_{uname}"
-                        s_role = st_user.get("rol") or "staff"
+                        s_role = st_user.get("rol") or "recepcion"
                         s_name = st_user.get("nombre") or uname.title()
                         return {
                             "verified": True,
-                            "session_id": f"sess_leg_{u['token'][:8]}",
+                            "session_id": f"sess_leg_{str(parsed_tok)[:8]}",
                             "staff_id": s_id,
                             "subject_id": s_id,
+                            "staff_db_id": st_user.get("id"),
                             "staff_display_name": s_name,
                             "role": s_role,
                             "auth_level": "staff_authenticated",
@@ -980,7 +983,7 @@ def get_verified_session(request: Request) -> Dict[str, Any]:
                     if tut:
                         return {
                             "verified": True,
-                            "session_id": f"sess_leg_{u['token'][:8]}",
+                            "session_id": f"sess_leg_{str(parsed_tok)[:8]}",
                             "staff_id": None,
                             "subject_id": str(tut["id"]),
                             "staff_display_name": tut.get("nombre"),
@@ -1119,8 +1122,12 @@ def get_verified_session(request: Request) -> Dict[str, Any]:
             try:
                 staff_rec = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s AND revoked_at IS NULL", (target_s,), one=True)
                 if not staff_rec:
-                    uname = str(target_s).replace("staff_", "")
-                    staff_rec = db.q("SELECT id, username FROM staff_users WHERE (username=%s OR CONCAT('staff_', username)=%s) AND activo=TRUE", (uname, str(target_s)), one=True)
+                    uname = str(target_s)[6:] if str(target_s).lower().startswith("staff_") else str(target_s)
+                    staff_rec = db.q(
+                        "SELECT id, username FROM staff_users WHERE LOWER(username)=LOWER(%s) AND activo=TRUE LIMIT 1",
+                        (uname,),
+                        one=True,
+                    )
             except Exception as _e_staff_res:
                 log.warning("Error resolviendo ficha staff: %s", _e_staff_res)
         if not staff_rec:
