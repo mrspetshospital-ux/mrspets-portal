@@ -1537,7 +1537,12 @@ def api_session_avatar_token(request: Request):
 
     sub = session.get("subject_id") or session.get("staff_id")
     raw_role = str(session.get("role") or "tutor").strip().lower()
-    role = "staff_admin" if raw_role == "staff_admin" else ("staff" if raw_role in ("staff", "empleado") else "tutor")
+    if raw_role == "staff_admin":
+        role = "staff_admin"
+    elif raw_role in _STAFF_ROLES_SET or raw_role == "empleado":
+        role = "staff"
+    else:
+        role = "tutor"
 
     token = sessionSecurity.create_avatar_jwt(subject_id=str(sub), role=role, ttl_seconds=300)
     return {
@@ -1566,7 +1571,7 @@ def api_session_link_code(request: Request):
 
     sub = session.get("subject_id") or session.get("staff_id")
     raw_role = str(session.get("role") or "tutor").strip().lower()
-    role = "staff" if raw_role in ("staff", "staff_admin") else "tutor"
+    role = "staff" if (raw_role in _STAFF_ROLES_SET or raw_role == "empleado") else "tutor"
     th_id = sessionSecurity.get_or_create_thread(str(sub))
 
     code = sessionSecurity.generate_avatar_link_code(subject_id=str(sub), thread_id=th_id, role=role, ttl_seconds=300)
@@ -2668,7 +2673,12 @@ def _respuesta_leia(msg: str) -> str:
 
 
 @app.post("/api/leia/chat")
-def leia_chat(data: LeiaIn, request: Request, user=Depends(require_user)):
+async def leia_chat(data: LeiaIn, request: Request, user=Depends(require_user)):
+    """
+    P-15 (fachada aditiva y reversible):
+    Por defecto delega en el canal unificado de avatar (/api/v1/avatar/chat) manteniendo
+    _respuesta_leia() intacto como respaldo o seleccionable vía LEIA_CHAT_ENGINE=rules.
+    """
     conv_id = data.conversacion_id
     if not conv_id:
         conv_id = db.execute(
@@ -2676,11 +2686,39 @@ def leia_chat(data: LeiaIn, request: Request, user=Depends(require_user)):
             (user["id"] if user["tipo"] == "cliente" else None,), returning=True)
     db.execute("INSERT INTO leia_mensajes (conversacion_id, rol, contenido) VALUES (%s,'user',%s)",
                (conv_id, data.mensaje))
-    respuesta = _respuesta_leia(data.mensaje)
+
+    engine_mode = os.environ.get("LEIA_CHAT_ENGINE", "avatar").strip().lower()
+    respuesta = ""
+    motor = "reglas"
+    av_meta: Dict[str, Any] = {}
+    if engine_mode != "rules":
+        try:
+            av_res = await teamily_chat(request, _default_agent="margaret", _override_body={"message": data.mensaje, "agent_id": "margaret"})
+            if isinstance(av_res, dict) and av_res.get("reply") and av_res.get("active_channel") != "fallback":
+                respuesta = str(av_res["reply"])
+                motor = f"avatar_unificado:{av_res.get('active_channel') or 'teamily'}"
+                av_meta = {
+                    "session_id": av_res.get("session_id"),
+                    "thread_id": av_res.get("thread_id"),
+                    "user_type": av_res.get("user_type"),
+                    "auth_level": av_res.get("auth_level"),
+                }
+        except Exception as _e_facade:
+            log.warning("Fachada /api/leia/chat -> avatar falló; usando respaldo de reglas: %s", _e_facade)
+
+    if not respuesta:
+        respuesta = _respuesta_leia(data.mensaje)
+        motor = "reglas"
+
     db.execute("INSERT INTO leia_mensajes (conversacion_id, rol, contenido) VALUES (%s,'assistant',%s)",
                (conv_id, respuesta))
-    return ok(conversacion_id=conv_id, respuesta=respuesta,
-              motor="reglas", nota="Respuesta por reglas, no por modelo de lenguaje.")
+    return ok(
+        conversacion_id=conv_id,
+        respuesta=respuesta,
+        reply=respuesta,
+        motor=motor,
+        **av_meta,
+    )
 
 
 @app.get("/api/leia/conversaciones/{cid}")
@@ -4283,6 +4321,19 @@ async def orchestrate_dual_ai_chat(
 
 @app.post("/api/v1/leia/chat")
 async def leia_chat_v1(request: Request):
+    """
+    P-11 / P-13 / P-14 / P-15 (fachada aditiva y reversible):
+    Delega por defecto en la tubería verificada de /api/v1/avatar/chat (con sesión real,
+    aislamiento estricto de anónimos sin fuga del canal propietario de Teamily, reutilización
+    persistente de thread_id/session_id y auditoría P-17 en modo log-only).
+    Reversible instantáneamente fijando USE_LEGACY_LEIA_V1=1.
+    """
+    if os.environ.get("USE_LEGACY_LEIA_V1", "0").strip() != "1":
+        res = await teamily_chat(request, _default_agent="margaret")
+        if isinstance(res, dict):
+            res.setdefault("success", bool(res.get("reply")))
+        return res
+
     body = {}
     try:
         body = await request.json()
@@ -9536,11 +9587,18 @@ async def teamily_run_status(run_token: str):
 @app.post("/api/v1/teamily/agent-chat")
 @app.post("/api/v1/teamily/chat")
 @app.post("/api/v1/teamily/geo-a/responses")
-async def teamily_chat(request: Request):
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
+async def teamily_chat(
+    request: Request,
+    _default_agent: Optional[str] = None,
+    _override_body: Optional[Dict[str, Any]] = None,
+):
+    if _override_body is not None:
+        body = dict(_override_body)
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
     msg = (
         body.get("message")
         or body.get("input")
@@ -9550,7 +9608,7 @@ async def teamily_chat(request: Request):
         or request.query_params.get("prompt")
         or ""
     )
-    body_agent = body.get("agent_id") or body.get("agent_slug") or body.get("agent") or body.get("slug")
+    body_agent = body.get("agent_id") or body.get("agent_slug") or body.get("agent") or body.get("slug") or _default_agent
     qp_agent = request.query_params.get("agent_id") or request.query_params.get("agent_slug")
 
     # Exigir agent_id obligatorio en /api/v1/avatar/chat (rechaza llamadas malformadas sin agente con 400)
@@ -9569,7 +9627,8 @@ async def teamily_chat(request: Request):
     channel_type_raw = str(body.get("channel_type") or "").strip()
     is_direct_1a1 = bool(recipient_user_id_raw or channel_type_raw == "direct_1a1")
 
-    session_id = str(body.get("sessionId") or body.get("session_id") or request.query_params.get("session_id") or f"sess_{uuid.uuid4().hex[:8]}")
+    client_sent_session_id = str(body.get("sessionId") or body.get("session_id") or request.query_params.get("session_id") or "").strip()
+    session_id = client_sent_session_id or f"sess_{uuid.uuid4().hex[:8]}"
 
     # -----------------------------------------------------------------
     # IDENTIFICADOR DE HILO: Formato HILO-AAAAMMDD-NNN (hora Caracas UTC-4)
@@ -9781,7 +9840,7 @@ async def teamily_chat(request: Request):
             subject_id = trusted_session["subject_id"]
             role = str(trusted_session["role"]).strip().lower()
             u_name = trusted_session["display_name"]
-            is_staff_auth = role in ("staff", "staff_admin")
+            is_staff_auth = role in _STAFF_ROLES_SET or role == "empleado"
             is_staff_portal = is_staff_auth
             is_customer = not is_staff_auth
             auth_level = trusted_session.get("auth_level") or ("staff_authenticated" if is_staff_auth else "client_verified")
@@ -9871,10 +9930,14 @@ async def teamily_chat(request: Request):
             subj_key = verified_sub
             th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=None)
             conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
+            if not client_sent_session_id and th_id:
+                session_id = th_id
         elif is_jwt_valid and subject_id:
             subj_key = str(subject_id)
             th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=None)
             conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
+            if not client_sent_session_id and th_id:
+                session_id = th_id
         else:
             subj_key = f"ephem_{uuid.uuid4().hex[:12]}"
             th_id = f"ephem_{uuid.uuid4().hex[:12]}"
@@ -10085,6 +10148,23 @@ async def teamily_chat(request: Request):
             session_id, th_id, orch.get("teamily_thread_id"), orch.get("sent_thread_ref"), responder_agent, call_latency_ms, orch.get("active_channel")
         )
 
+        # P-17 (modo registro / log-only, sin bloqueo ni alteración de respuesta):
+        try:
+            sessionSecurity.audit_reply_identity_consistency(
+                reply_text=res_text,
+                trusted_session=trusted_session,
+                user_message=msg,
+                correlation_id=correlation_id,
+                session_id=session_id,
+            )
+        except Exception:
+            pass
+
+        resolved_user_type = (
+            "staff_admin" if (trusted_session and role == "staff_admin")
+            else ("staff" if is_staff_auth else ("client" if trusted_session else "visitor"))
+        )
+
         out_response = {
             "status": "success",
             "agent": responder_agent,
@@ -10093,8 +10173,10 @@ async def teamily_chat(request: Request):
             "response_text": res_text,
             "bcv_rate": eff_rate,
             "verified": bool(trusted_session is not None),
+            "user_type": resolved_user_type,
             "auth_level": auth_level,
             "role": role if trusted_session else None,
+            "staff_rol": (trusted_session.get("staff_rol") if isinstance(trusted_session, dict) else None),
             "display_name": u_name if trusted_session else None,
             "degradation_reason": jwt_reason if not trusted_session else None,
             "identity_directive": identity_directive_obj.get("identity_directive"),

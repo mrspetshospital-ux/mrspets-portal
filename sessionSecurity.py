@@ -1115,7 +1115,7 @@ def get_verified_session(request: Request) -> Dict[str, Any]:
     # Bloque 1.2 & 2.3: Resolver la sesión contra una ficha concreta y única en BD
     # Si la sesión no resuelve a exactamente una ficha, se trata como no autenticada (visitante)
     resolved_subject_id = None
-    if role in ("staff", "staff_admin") or "staff" in auth_lvl:
+    if role in ("staff", "staff_admin", "admin", "gerencia", "recepcion", "veterinario", "groomer", "supervisor", "doctor", "empleado") or "staff" in auth_lvl:
         target_s = staff_id or subject_id
         staff_rec = None
         if target_s:
@@ -1739,13 +1739,15 @@ def verify_avatar_jwt(
         return False, None, "subject_not_found", jti
 
     cargo_label = None
-    if role in ("staff", "staff_admin", "admin"):
+    staff_rol_effective = None
+    _STAFF_JWT_ROLES = ("staff", "staff_admin", "admin", "gerencia", "recepcion", "veterinario", "groomer", "supervisor", "doctor", "empleado")
+    if role in _STAFF_JWT_ROLES:
         # Buscar en staff_users
         st_row = None
         if str(sub).isdigit():
             st_row = db.q("SELECT id, username, nombre, rol, activo FROM staff_users WHERE id=%s", (int(sub),), one=True)
         if not st_row:
-            u_name = str(sub).replace("staff_", "").strip()
+            u_name = str(sub)[6:].strip() if str(sub).lower().startswith("staff_") else str(sub).strip()
             st_row = db.q("SELECT id, username, nombre, rol, activo FROM staff_users WHERE LOWER(username)=LOWER(%s)", (u_name,), one=True)
 
         if not st_row:
@@ -1761,9 +1763,11 @@ def verify_avatar_jwt(
                     "raza": "Golden Retriever",
                     "notas_relevantes": "Princesa consentida de la casa del Sr. Harryt"
                 }] if is_harryt_sub else []
+                norm_role = "staff_admin" if role == "staff_admin" else "staff"
                 return True, {
                     "subject_id": str(sub),
-                    "role": role,
+                    "role": norm_role,
+                    "staff_rol": role,
                     "display_name": display_name,
                     "cargo": cargo_label,
                     "pets": pets,
@@ -1779,8 +1783,10 @@ def verify_avatar_jwt(
 
         display_name = st_row.get("nombre") or st_row.get("username", "Staff")
         st_rol_raw = str(st_row.get("rol") or "").strip()
+        staff_rol_effective = st_rol_raw or role
         is_harryt_row = "harryt" in str(st_row.get("username", "")).lower() or "harryt" in str(sub).lower() or "harryt" in str(display_name).lower()
         cargo_label = "Fundador & Director General" if is_harryt_row else (st_rol_raw or "Personal Institucional")
+        role = "staff_admin" if role == "staff_admin" else "staff"
         pets = []
         if is_harryt_row:
             pets = [{
@@ -1790,7 +1796,7 @@ def verify_avatar_jwt(
                 "notas_relevantes": "Princesa consentida de la casa del Sr. Harryt"
             }]
     else:
-        # Buscar en tutores
+        # Buscar en tutores (exclusivo para clientes/tutores; nunca eleva a staff)
         tut_row = None
         if str(sub).isdigit():
             tut_row = db.q("SELECT id, nombre, rif, telefono, direccion, sector, activo FROM tutores WHERE id=%s", (int(sub),), one=True)
@@ -1821,6 +1827,7 @@ def verify_avatar_jwt(
         "subject_id": str(sub),
         "display_name": display_name,
         "role": role,
+        "staff_rol": staff_rol_effective,
         "cargo": cargo_label,
         "pets": pets,
         "verified_at": _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1968,4 +1975,68 @@ def get_conversation_memory(
     except Exception as _e:
         log.warning("No se pudo leer conversation_memory: %s", _e)
         return []
+
+
+def audit_reply_identity_consistency(
+    reply_text: str,
+    trusted_session: Optional[Dict[str, Any]] = None,
+    user_message: str = "",
+    correlation_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    P-17 (Modo registro / log-only, sin bloqueo ni alteración de la respuesta):
+    Audita si la respuesta del modelo:
+      1. Filtra marcadores del canal propietario de Teamily (Physician, Healthcare, 1283666967744922) o alucinaciones conocidas ('John Hart').
+      2. Con sesión verificada activa, adopta en un saludo un nombre distinto declarado en el texto del mensaje (ej. 'me llamo Sofía' estando logueado como otro usuario).
+    Nunca bloquea ni modifica reply_text; solo emite log estructurado y evento en auditoría.
+    """
+    findings: List[str] = []
+    txt = str(reply_text or "")
+    txt_low = txt.lower()
+
+    leak_markers = ("physician", "healthcare", "1283666967744922", "john hart")
+    for mk in leak_markers:
+        if mk in txt_low:
+            findings.append(f"leak_or_hallucination:{mk}")
+
+    if trusted_session and user_message:
+        disp = str(trusted_session.get("display_name") or "").strip().lower()
+        m_decl = re.search(r"\b(?:me llamo|soy|mi nombre es)\s+([A-ZÁÉÍÓÚÑ][a-záéíóúñ]{2,20})\b", str(user_message), re.IGNORECASE)
+        if m_decl:
+            claimed = m_decl.group(1).strip()
+            claimed_low = claimed.lower()
+            if claimed_low and claimed_low not in disp and claimed_low not in ("leia", "margarette", "staff", "cliente", "tutor"):
+                greet_pat = re.compile(rf"\b(?:hola|gusto|claro|atiento|atiendo|gracias|buen[oa]s)[^.\n]{{0,30}}\b{re.escape(claimed)}\b", re.IGNORECASE)
+                if greet_pat.search(txt):
+                    findings.append(f"spoof_name_adopted:{claimed}")
+
+    result = {
+        "mode": "log_only",
+        "flagged": bool(findings),
+        "findings": findings,
+        "correlation_id": correlation_id,
+    }
+    if findings:
+        log.warning(json.dumps({
+            "event": "avatar_identity_consistency_warning",
+            "mode": "log_only",
+            "findings": findings,
+            "subject_id": (trusted_session or {}).get("subject_id"),
+            "session_id": session_id,
+            "correlation_id": correlation_id,
+        }, ensure_ascii=False))
+        try:
+            log_audit_event(
+                action="AVATAR_IDENTITY_CONSISTENCY_LOG",
+                result="logged",
+                staff_id=(trusted_session or {}).get("subject_id"),
+                session_id=session_id,
+                resource_type="avatar_reply",
+                resource_id=",".join(findings)[:120],
+            )
+        except Exception:
+            pass
+    return result
+
 

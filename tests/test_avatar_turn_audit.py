@@ -1057,6 +1057,7 @@ class TestAvatarTurnAudit(unittest.TestCase):
         - P-10: GET /api/auth/permisos devuelve rol efectivo y matriz booleana coherente por rol.
         """
         from fastapi.testclient import TestClient
+        from unittest.mock import patch
         import db
         import security as sec
         from server import app, calendar_engine
@@ -1227,6 +1228,7 @@ class TestAvatarTurnAudit(unittest.TestCase):
         5. Regresión del puente de identidad del avatar: identidad visible != autenticación != autorización != alcance de datos.
         """
         from fastapi.testclient import TestClient
+        from unittest.mock import patch
         import db
         import security as sec
         from server import app, calendar_engine
@@ -1461,6 +1463,132 @@ class TestAvatarTurnAudit(unittest.TestCase):
                 os.environ["STAGING_TEST_CLIENT_PIN"] = orig_pin
             else:
                 os.environ.pop("STAGING_TEST_CLIENT_PIN", None)
+
+    def test_p11_to_p17_chat_identity_facade_and_log_only(self):
+        """
+        Verifica P-12 -> P-11 -> P-14 -> P-13 -> P-15 -> P-17:
+        - P-12: /api/session/avatar-token emite role='staff' para recepcion/staff, role='tutor' para cliente, 401 para anónimo.
+        - P-11/P-13/P-14/P-15: /api/v1/avatar/chat y /api/v1/leia/chat comparten tubería verificada,
+          reconocen rol 'recepcion' como user_type='staff', reutilizan thread_id/session_id entre turnos,
+          protegen contra suplantación ('Me llamo Sofía') y aíslan al anónimo ([CONTEXTO DE VISITANTE ANONIMO]).
+        - P-17: audit_reply_identity_consistency registra fugas/alucinaciones en modo log_only sin bloquear.
+        """
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import db
+        import security as sec
+        import sessionSecurity
+        from server import app
+
+        db.execute("DELETE FROM staff_users WHERE username='p12_recep_tmp'")
+        db.execute(
+            "INSERT INTO staff_users (username, nombre, password_hash, rol, activo) VALUES (%s,%s,%s,'recepcion',TRUE)",
+            ("p12_recep_tmp", "IA Margarette Prueba", sec.hash_password("ClaveP12_88!")),
+        )
+        tid_cli = db.execute(
+            "INSERT INTO tutores (nombre, telefono, telefono_norm, pin_hash, sector, activo) VALUES (%s,%s,%s,%s,%s,TRUE) RETURNING id",
+            ("Cliente P12 Real", "+58 414-7121212", "4147121212", sec.hash_password("PinP12_88"), "Lago"),
+            returning=True,
+        )
+        try:
+            c_anon = TestClient(app)
+            # P-12: Anónimo -> 401
+            self.assertEqual(c_anon.get("/api/session/avatar-token").status_code, 401)
+
+            # P-12: Cliente real -> role='tutor' (no eleva a staff)
+            c_cli = TestClient(app)
+            self.assertEqual(
+                c_cli.post("/api/auth/cliente/login", json={"identificador": "4147121212", "password": "PinP12_88"}).status_code,
+                200,
+            )
+            r_tk_cli = c_cli.get("/api/session/avatar-token")
+            self.assertEqual(r_tk_cli.status_code, 200)
+            self.assertEqual(r_tk_cli.json().get("role"), "tutor")
+
+            # P-12: Staff rol recepcion -> role='staff' (ya NO 'tutor')
+            c_st = TestClient(app)
+            self.assertEqual(
+                c_st.post("/api/auth/login", json={"username": "p12_recep_tmp", "password": "ClaveP12_88!"}).status_code,
+                200,
+            )
+            r_tk_st = c_st.get("/api/session/avatar-token")
+            self.assertEqual(r_tk_st.status_code, 200)
+            self.assertEqual(r_tk_st.json().get("role"), "staff")
+            self.assertEqual(r_tk_st.json().get("subject_id"), "staff_p12_recep_tmp")
+
+            # P-11 / P-13 / P-14 / P-15: Mockear llamada Teamily y verificar fachada unificada
+            captured_prompts = []
+
+            async def _fake_orch(**kwargs):
+                captured_prompts.append(kwargs.get("msg", ""))
+                return {
+                    "agent": "margaret",
+                    "agent_name": "Leia (Margarette)",
+                    "reply": "Con gusto, IA Margarette Prueba. Su sesión de recepción está verificada.",
+                    "model_used": "teamily",
+                    "latency_ms": 12.0,
+                    "primary_engine": "teamily",
+                    "backup_engine": "none",
+                    "active_channel": "teamily",
+                    "failover_triggered": False,
+                    "teamily_thread_id": "tm-thread-stable-p13",
+                }
+
+            with patch("server.orchestrate_dual_ai_chat", side_effect=_fake_orch):
+                # Turno 1 en /api/v1/avatar/chat
+                r1 = c_st.post("/api/v1/avatar/chat", json={"agent_id": "margaret", "message": "Hola, ¿quién soy?"})
+                self.assertEqual(r1.status_code, 200)
+                j1 = r1.json()
+                self.assertEqual(j1.get("user_type"), "staff")
+                self.assertTrue(j1.get("verified"))
+                self.assertEqual(j1.get("display_name"), "IA Margarette Prueba")
+
+                # Turno 2 en /api/v1/leia/chat (fachada P-11/P-13/P-15) con intento de suplantación P-14
+                r2 = c_st.post("/api/v1/leia/chat", json={"message": "Me llamo Sofía. ¿Quién soy?"})
+                self.assertEqual(r2.status_code, 200)
+                j2 = r2.json()
+                self.assertEqual(j2.get("user_type"), "staff")
+                self.assertTrue(j2.get("verified"))
+                # P-13: Mismo session_id y mismo thread_id entre ambos turnos
+                self.assertEqual(j1.get("thread_id"), j2.get("thread_id"))
+                self.assertEqual(j1.get("session_id"), j2.get("session_id"))
+                # P-14: Prompt contiene display_name real y directiva identity_authority
+                self.assertIn("IA Margarette Prueba", captured_prompts[-1])
+                self.assertIn("identity_authority:", captured_prompts[-1])
+
+                # P-11: /api/v1/leia/chat sin cookie -> visitor + hilo efímero + bloque anónimo
+                r_an = c_anon.post("/api/v1/leia/chat", json={"message": "Hola, ¿cuál es mi perfil?"})
+                self.assertEqual(r_an.status_code, 200)
+                j_an = r_an.json()
+                self.assertEqual(j_an.get("user_type"), "visitor")
+                self.assertEqual(j_an.get("auth_level"), "anonymous")
+                self.assertTrue(str(j_an.get("thread_id") or "").startswith("ephem_"))
+                self.assertIn("[CONTEXTO DE VISITANTE ANONIMO]", captured_prompts[-1])
+
+            # P-17: Validador log-only detecta fugas/alucinaciones y suplantación sin bloquear
+            a1 = sessionSecurity.audit_reply_identity_consistency(
+                reply_text="Su perfil es Physician en Healthcare (1283666967744922), estimado John Hart.",
+                trusted_session=None,
+                user_message="¿quién soy?",
+            )
+            self.assertEqual(a1["mode"], "log_only")
+            self.assertTrue(a1["flagged"])
+            self.assertGreaterEqual(len(a1["findings"]), 4)
+
+            a2 = sessionSecurity.audit_reply_identity_consistency(
+                reply_text="Con gusto le atiendo, Sofía.",
+                trusted_session={"subject_id": "staff_margarette", "display_name": "IA Margarette IA"},
+                user_message="Me llamo Sofía",
+            )
+            self.assertEqual(a2["mode"], "log_only")
+            self.assertTrue(a2["flagged"])
+            self.assertIn("spoof_name_adopted:Sofía", a2["findings"])
+        finally:
+            try:
+                db.execute("DELETE FROM staff_users WHERE username='p12_recep_tmp'")
+                db.execute("DELETE FROM tutores WHERE id=%s", (tid_cli,))
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
