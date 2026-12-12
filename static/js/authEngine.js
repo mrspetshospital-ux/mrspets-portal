@@ -2152,9 +2152,15 @@ class AuthEngine {
     }
 
     if (window.adminEngine) {
-      window.adminEngine.setEnvironment(role === 'staff' ? 'enterprise' : 'customer');
+      try {
+        window.adminEngine.setEnvironment(role === 'staff' ? 'enterprise' : 'customer');
+      } catch (_eEnv) {
+        console.warn('[AuthEngine] setEnvironment warning (no bloquea cierre del portal):', _eEnv);
+      }
       if (typeof window.adminEngine.updateHeaderAccountDisplay === 'function') {
-        window.adminEngine.updateHeaderAccountDisplay();
+        try {
+          window.adminEngine.updateHeaderAccountDisplay();
+        } catch (_eHdr) {}
       }
     }
 
