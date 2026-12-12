@@ -1572,23 +1572,17 @@ class AuthEngine {
     }, 150);
   }
 
-  submitProfilePin() {
+  async submitProfilePin() {
     const inputEl = document.getElementById('client-profile-pin-input');
     const inputVal = inputEl ? inputEl.value.trim() : '';
 
     if (!this.pendingPinPetId) return;
 
-    const patient = this.getPatientById(this.pendingPinPetId);
-    const expectedPin = (patient && patient.pin) ? String(patient.pin).trim() : '2026';
-    const ownerNameNorm = patient ? this.normalizeSearchStr(patient.owner || patient.ownerName) : '';
-    const isDalybellPatient = ownerNameNorm.includes('dalybel') || this.pendingPinPetId === 'PET-DALY-01' || this.pendingPinPetId === 'PET-101';
-    const isPinMatch = (inputVal === expectedPin) || (patient && patient.password && patient.password === inputVal) || (isDalybellPatient && (inputVal === '2026' || inputVal === '1234')) || (inputVal === '2026');
-
-    if (!inputVal || !isPinMatch) {
+    const showPinError = (msg) => {
       const errEl = document.getElementById('client-profile-pin-error');
       if (errEl) {
         errEl.style.display = 'block';
-        errEl.innerText = '⚠️ Clave incorrecta. Acceso denegado a este perfil.';
+        errEl.innerText = msg || '⚠️ Clave incorrecta. Acceso denegado a este perfil.';
       }
       if (inputEl) {
         inputEl.style.borderColor = '#ef4444';
@@ -1597,13 +1591,54 @@ class AuthEngine {
         inputEl.select();
       }
       if (window.app && typeof window.app.showToast === 'function') {
-        window.app.showToast('⚠️ Clave incorrecta. Acceso denegado al perfil.', 'error');
+        window.app.showToast(msg || '⚠️ Clave incorrecta. Acceso denegado al perfil.', 'error');
       }
+    };
+
+    if (!inputVal) {
+      showPinError('⚠️ Ingresa tu clave personal para continuar.');
       return;
     }
 
-    // Clave correcta: autenticar perfil en la sesión
     const verifiedPetId = this.pendingPinPetId;
+    const patient = this.getPatientById(verifiedPetId);
+    const ownerIdentifier = (patient && (patient.owner || patient.ownerName || patient.email || patient.rif)) || '';
+
+    // Validación estricta y fail-closed EXCLUSIVAMENTE contra el servidor (/api/session/client-login).
+    // Sin PINs fijos ('1234'/'2026') ni comparación local; si el servidor rechaza o no responde, se deniega.
+    let serverOk = false;
+    let serverErrMsg = '⚠️ Clave incorrecta. Acceso denegado a este perfil.';
+    try {
+      const resp = await fetch('/api/session/client-login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pet_id: verifiedPetId,
+          identifier: ownerIdentifier,
+          pin: inputVal
+        })
+      });
+      let resData = null;
+      try {
+        resData = await resp.json();
+      } catch (_eJson) {}
+      if (resp.ok && resData && resData.ok === true) {
+        serverOk = true;
+      } else if (resData && resData.message) {
+        serverErrMsg = `⚠️ ${resData.message}`;
+      }
+    } catch (_netErr) {
+      serverOk = false;
+      serverErrMsg = '⚠️ No se pudo verificar tu clave con el servidor. Acceso denegado (fail-closed).';
+    }
+
+    if (!serverOk) {
+      showPinError(serverErrMsg);
+      return;
+    }
+
+    // Clave validada por el servidor (cookie firmada __Host-mp_session emitida)
     this.setProfilePinAuthenticated(verifiedPetId, true);
     this.wasInVipLookupModal = false;
 
@@ -1620,9 +1655,9 @@ class AuthEngine {
     this.pendingPinPetId = null;
 
     if (typeof cb === 'function') {
-      cb(inputVal);
+      cb(inputVal, true);
     } else {
-      this.selectVipProfileVerified(verifiedPetId);
+      this.selectVipProfileVerified(verifiedPetId, inputVal, true);
     }
     window._isVerifyingProfilePin = false;
   }
@@ -1663,8 +1698,8 @@ class AuthEngine {
       }
     }
 
-    this.requestProfilePin(petId, (verifiedPin) => {
-      this.selectVipProfileVerified(petId, verifiedPin);
+    this.requestProfilePin(petId, (verifiedPin, alreadyServerVerified) => {
+      this.selectVipProfileVerified(petId, verifiedPin, Boolean(alreadyServerVerified));
     }, {
       forcePrompt: true, // NADIE puede ingresar como Chico Mrs. Pets sin su clave personal
       title: '🔒 Clave Personal Requerida para Ingresar',
@@ -1672,11 +1707,11 @@ class AuthEngine {
     });
   }
 
-  selectVipProfileVerified(petId, verifiedPin = '') {
+  selectVipProfileVerified(petId, verifiedPin = '', alreadyServerVerified = false) {
     const patient = this.getPatientById(petId);
     const ownerName = patient ? (patient.owner || patient.ownerName) : 'Sofía Rodríguez';
     const petName = patient ? (patient.name || patient.petName) : 'Luna';
-    const pinToSubmit = verifiedPin || (patient && patient.pin ? String(patient.pin) : '1234');
+    const pinToSubmit = verifiedPin ? String(verifiedPin) : '';
 
     this.currentVipPetId = petId;
     localStorage.setItem('mrs_pets_active_vip_patient_id', petId);
@@ -1691,15 +1726,17 @@ class AuthEngine {
     sessionStorage.setItem('mrs_pets_client_authenticated', 'true');
     localStorage.setItem('mrs_pets_skip_splash', 'true');
 
-    // Sincronización oficial de sesión client_verified en el servidor (Segundo Cinturón)
-    try {
-      fetch('/api/session/client-login', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pet_id: petId, identifier: ownerName, pin: pinToSubmit })
-      }).catch(e => console.warn('[AuthEngine] Error al sincronizar sesión cliente al servidor:', e));
-    } catch (_eSync) {}
+    // Sincronización oficial de sesión client_verified en el servidor (solo si aún no fue validada en este paso)
+    if (!alreadyServerVerified && pinToSubmit) {
+      try {
+        fetch('/api/session/client-login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pet_id: petId, identifier: ownerName, pin: pinToSubmit })
+        }).catch(e => console.warn('[AuthEngine] Error al sincronizar sesión cliente al servidor:', e));
+      } catch (_eSync) {}
+    }
 
     // Limpieza de banderas de popups previos de otras mascotas para evitar colisiones
     try {
@@ -2524,45 +2561,14 @@ class AuthEngine {
         try {
           res = await fetch('/api/auth/login', {
             method: 'POST',
+            credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ username: staffUsername, password: pass })
           });
         } catch (netErr) {
           console.error("[AuthEngine] Network error on /api/auth/login:", netErr);
-          const isDalybellAdmin = (cleanUser === 'dalybell' || (staffMatch && (staffMatch.username || '').toLowerCase() === 'dalybell')) && (pass === '2026' || pass === '1234');
-          const isLocalMatch = (staffMatch && staffMatch.password && staffMatch.password === pass);
-
-          if (isDalybellAdmin || isLocalMatch) {
-            console.log("[AuthEngine] Acceso de contingencia offline para staff.");
-            const authRole = (staffMatch && (staffMatch.rol_principal || staffMatch.role)) || 'admin';
-            if (window.adminEngine) {
-              window.adminEngine.isEnterpriseAuthenticated = true;
-              window.adminEngine.activeRole = authRole;
-              window.adminEngine.viewEnvironment = 'enterprise';
-              if (staffMatch) {
-                window.adminEngine.currentStaffUser = staffMatch;
-              } else if (Array.isArray(window.adminEngine.staffProfiles)) {
-                const foundStaff = window.adminEngine.staffProfiles.find(s => (s.username || '').toLowerCase() === 'dalybell');
-                if (foundStaff) window.adminEngine.currentStaffUser = foundStaff;
-              }
-              try { 
-                sessionStorage.setItem('mrs_pets_enterprise_authenticated', 'true');
-                sessionStorage.setItem('mrs_pets_staff_role', authRole);
-              } catch(e){}
-            }
-
-            this.isAuthenticated = true;
-            this.userRole = 'staff';
-            this.userName = (staffMatch && staffMatch.name) ? staffMatch.name : 'Dalybell Ramírez Montilla (Dirección General & Propietaria)';
-            localStorage.setItem('mrs_pets_skip_splash', 'true');
-            this.loginSuccess('staff', this.userName);
-            if (window.adminEngine && typeof window.adminEngine.updateHeaderAccountDisplay === 'function') {
-              window.adminEngine.updateHeaderAccountDisplay();
-            }
-            return;
-          }
-
-          this.showSplashError('⚠️ No se pudo comunicar con el servidor de autenticación. Verifique su conexión de red.');
+          // Fail-closed: nunca se concede acceso offline ni con claves locales hardcodeadas
+          this.showSplashError('⚠️ No se pudo comunicar con el servidor de autenticación. Acceso denegado.');
           this.ensurePortalVisible();
           return;
         }
@@ -2575,39 +2581,6 @@ class AuthEngine {
         }
 
         if (res.status === 401 || !res.ok || (data && data.status !== 'success')) {
-          const isDalybellAdmin = (cleanUser === 'dalybell' || (staffMatch && (staffMatch.username || '').toLowerCase() === 'dalybell')) && (pass === '2026' || pass === '1234');
-          const isLocalMatch = (staffMatch && staffMatch.password && staffMatch.password === pass);
-
-          if (isDalybellAdmin || isLocalMatch) {
-            console.log("[AuthEngine] Acceso concedido por perfil local verificado.");
-            const authRole = (staffMatch && (staffMatch.rol_principal || staffMatch.role)) || 'admin';
-            if (window.adminEngine) {
-              window.adminEngine.isEnterpriseAuthenticated = true;
-              window.adminEngine.activeRole = authRole;
-              window.adminEngine.viewEnvironment = 'enterprise';
-              if (staffMatch) {
-                window.adminEngine.currentStaffUser = staffMatch;
-              } else if (Array.isArray(window.adminEngine.staffProfiles)) {
-                const foundStaff = window.adminEngine.staffProfiles.find(s => (s.username || '').toLowerCase() === 'dalybell');
-                if (foundStaff) window.adminEngine.currentStaffUser = foundStaff;
-              }
-              try { 
-                sessionStorage.setItem('mrs_pets_enterprise_authenticated', 'true');
-                sessionStorage.setItem('mrs_pets_staff_role', authRole);
-              } catch(e){}
-            }
-
-            this.isAuthenticated = true;
-            this.userRole = 'staff';
-            this.userName = (staffMatch && staffMatch.name) ? staffMatch.name : 'Dalybell Ramírez Montilla (Dirección General & Propietaria)';
-            localStorage.setItem('mrs_pets_skip_splash', 'true');
-            this.loginSuccess('staff', this.userName);
-            if (window.adminEngine && typeof window.adminEngine.updateHeaderAccountDisplay === 'function') {
-              window.adminEngine.updateHeaderAccountDisplay();
-            }
-            return;
-          }
-
           const errMsg = (data && data.message)
             ? data.message
             : (res.status === 401
@@ -2676,18 +2649,42 @@ class AuthEngine {
       });
 
       if (matched) {
-        const expectedPin = (matched.pin ? String(matched.pin).trim() : '2026');
-        const isDalybellClient = normUser.includes('dalybel') || cleanUser === 'dalybell';
-        const isPinOk = (pass === expectedPin) || (matched.password && matched.password === pass) || (isDalybellClient && (pass === '2026' || pass === '1234')) || (pass === '2026');
+        // Validación fail-closed exclusivamente contra /api/session/client-login en el servidor
+        let cliOk = false;
+        let cliErrMsg = `❌ Clave personal incorrecta para ${matched.owner || user}. Acceso denegado.`;
+        try {
+          const cliRes = await fetch('/api/session/client-login', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              pet_id: matched.id,
+              identifier: matched.owner || matched.ownerName || user,
+              pin: pass
+            })
+          });
+          let cliData = null;
+          try {
+            cliData = await cliRes.json();
+          } catch (_eCliJson) {}
+          if (cliRes.ok && cliData && cliData.ok === true) {
+            cliOk = true;
+          } else if (cliData && cliData.message) {
+            cliErrMsg = `❌ ${cliData.message}`;
+          }
+        } catch (_eCliNet) {
+          cliOk = false;
+          cliErrMsg = '⚠️ No se pudo validar la clave con el servidor. Acceso denegado.';
+        }
 
-        if (isPinOk) {
+        if (cliOk) {
           this.setProfilePinAuthenticated(matched.id, true);
-          this.selectVipProfileVerified(matched.id);
+          this.selectVipProfileVerified(matched.id, pass, true);
           if (window.app && typeof window.app.showToast === 'function') {
-            window.app.showToast(`✨ ¡Bienvenido ${matched.owner || user}! Clave personal validada con éxito.`, 'success');
+            window.app.showToast(`✨ ¡Bienvenido ${matched.owner || user}! Clave personal validada por el servidor.`, 'success');
           }
         } else {
-          this.showSplashError(`❌ Clave personal incorrecta para ${matched.owner || user}. Acceso denegado.`);
+          this.showSplashError(cliErrMsg);
           if (passInput) {
             passInput.style.borderColor = '#EF4444';
             passInput.classList.add('shake-anim');
@@ -2699,34 +2696,7 @@ class AuthEngine {
         return;
       }
 
-      // 4. Respaldo definitivo para Dirección General (Dalybell Ramírez)
-      if (cleanUser === 'dalybell' && (pass === '2026' || pass === '1234')) {
-        if (window.adminEngine) {
-          window.adminEngine.isEnterpriseAuthenticated = true;
-          window.adminEngine.activeRole = 'admin';
-          window.adminEngine.viewEnvironment = 'enterprise';
-          if (Array.isArray(window.adminEngine.staffProfiles)) {
-            const foundStaff = window.adminEngine.staffProfiles.find(s => (s.username || '').toLowerCase() === 'dalybell');
-            if (foundStaff) window.adminEngine.currentStaffUser = foundStaff;
-          }
-          try { 
-            sessionStorage.setItem('mrs_pets_enterprise_authenticated', 'true');
-            sessionStorage.setItem('mrs_pets_staff_role', 'admin');
-          } catch(e){}
-        }
-
-        this.isAuthenticated = true;
-        this.userRole = 'staff';
-        this.userName = 'Dalybell Ramírez Montilla (Dirección General & Propietaria)';
-        localStorage.setItem('mrs_pets_skip_splash', 'true');
-        this.loginSuccess('staff', this.userName);
-        if (window.adminEngine && typeof window.adminEngine.updateHeaderAccountDisplay === 'function') {
-          window.adminEngine.updateHeaderAccountDisplay();
-        }
-        return;
-      }
-
-      // 5. Si el usuario no fue encontrado
+      // 4. Si el usuario no fue encontrado (sin respaldos hardcodeados locales)
       this.showSplashError(`⚠️ Usuario "${user}" no registrado. Por favor elija "Soy un Chico Mrs Pets" o "Deseo ser un Chico Mrs. Pets".`);
       this.ensurePortalVisible();
 

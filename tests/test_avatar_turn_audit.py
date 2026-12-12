@@ -452,6 +452,13 @@ class TestAvatarTurnAudit(unittest.TestCase):
         from server import _seed_staging_test_client_pin_if_configured
         from teamilyClient import TeamilyGeoAResponse
 
+        # 0. Verificar que authEngine.js no contiene PINs hardcodeados ni backdoors locales (fail-closed)
+        r_auth_js = self.client.get("/js/authEngine.js")
+        self.assertEqual(r_auth_js.status_code, 200)
+        for forbidden_js in ["expectedPin", "isPinMatch", "isDalybellAdmin", "pass === '2026'", "pass === '1234'"]:
+            self.assertNotIn(forbidden_js, r_auth_js.text)
+        self.assertIn("/api/session/client-login", r_auth_js.text)
+
         # 1. Observación 2: sin variable o fuera de staging -> falla en silencio (False)
         orig_env = os.environ.get("APP_ENV")
         orig_pin = os.environ.get("STAGING_TEST_CLIENT_PIN")
