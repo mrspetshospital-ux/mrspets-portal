@@ -575,13 +575,35 @@ class CalendarEngine:
         if (cleaned_sa.startswith("'") and cleaned_sa.endswith("'")) or (cleaned_sa.startswith('"') and cleaned_sa.endswith('"') and not cleaned_sa.startswith('{"')):
             cleaned_sa = cleaned_sa[1:-1].strip()
 
+        creds = None
         try:
-            creds = json.loads(cleaned_sa, strict=False)
-        except Exception as e:
-            return None, f"JSON de Service Account inválido en Render (revisa que empiece en {{ y termine en }}): {e}"
+            parsed_json = json.loads(cleaned_sa, strict=False)
+            if isinstance(parsed_json, dict):
+                creds = parsed_json
+        except Exception as e_json:
+            # Respaldo: aceptar formato tabla copiado desde el visor del navegador (key<TAB>"value"),
+            # tanto multilínea como colapsado en una sola línea por el campo de Render.
+            kv_parsed: Dict[str, Any] = {}
+            for m in re.finditer(r'\b([a-zA-Z0-9_]+)[ \t]+(?::[ \t]*)?"((?:[^"\\]|\\.)*)"', cleaned_sa):
+                k = m.group(1).strip()
+                raw_v = m.group(2)
+                try:
+                    kv_parsed[k] = json.loads(f'"{raw_v}"', strict=False)
+                except Exception:
+                    kv_parsed[k] = raw_v.replace("\\n", "\n")
+            if kv_parsed.get("client_email") and kv_parsed.get("private_key"):
+                creds = kv_parsed
+            else:
+                return None, f"JSON de Service Account inválido en Render (revisa que empiece en {{ y termine en }}): {e_json}"
 
         client_email = str(creds.get("client_email") or "").strip()
         private_key = str(creds.get("private_key") or "").replace("\\n", "\n").strip()
+        # Si Render convirtió saltos de línea del PEM en espacios, reconstruir cabecera/cuerpo/pie PEM válidos
+        if "-----BEGIN PRIVATE KEY-----" in private_key and "-----END PRIVATE KEY-----" in private_key:
+            pem_body = private_key.split("-----BEGIN PRIVATE KEY-----", 1)[1].split("-----END PRIVATE KEY-----", 1)[0]
+            pem_clean = re.sub(r"\s+", "", pem_body)
+            pem_lines = [pem_clean[i:i + 64] for i in range(0, len(pem_clean), 64)]
+            private_key = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(pem_lines) + "\n-----END PRIVATE KEY-----\n"
         token_uri = creds.get("token_uri", "https://oauth2.googleapis.com/token")
         if not client_email or not private_key:
             return None, "Credenciales de Service Account incompletas (falta client_email o private_key)."
