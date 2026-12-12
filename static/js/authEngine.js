@@ -2143,6 +2143,13 @@ class AuthEngine {
       if (window.adminEngine) {
         window.adminEngine.isEnterpriseAuthenticated = true;
         window.adminEngine.activeRole = sessionStorage.getItem('mrs_pets_staff_role') || 'admin';
+        window.adminEngine._hasLoadedLiveAgenda = false;
+        if (typeof window.adminEngine.loadLiveAgenda === 'function') {
+          window.adminEngine.loadLiveAgenda().then(() => {
+            if (typeof window.adminEngine.renderPendingAppointmentsManager === 'function') window.adminEngine.renderPendingAppointmentsManager();
+            if (typeof window.adminEngine.renderAgendaManager === 'function') window.adminEngine.renderAgendaManager();
+          });
+        }
       }
     } else {
       sessionStorage.setItem('mrs_pets_client_authenticated', 'true');

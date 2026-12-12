@@ -1414,6 +1414,11 @@ class AdminEngine {
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('mrs_pets_auth_role', 'staff');
           localStorage.setItem('mrs_pets_skip_splash', 'true');
+      this._hasLoadedLiveAgenda = false;
+      this.loadLiveAgenda().then(() => {
+        this.renderPendingAppointmentsManager();
+        this.renderAgendaManager();
+      });
         }
       } catch (e) {}
       body.classList.add('enterprise-view-mode');
@@ -1694,10 +1699,11 @@ class AdminEngine {
     let srvRole = 'staff';
     let authOk = false;
 
-    // Validación real en el servidor (/api/auth/login con verificación PBKDF2 de hash)
+    // Validación real en el servidor (/api/auth/login con verificación PBKDF2 de hash — fail-closed)
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: userVal, password: passVal })
       });
@@ -1707,23 +1713,13 @@ class AdminEngine {
       } catch (jsonErr) {}
 
       if (res.status === 401 || !res.ok || (data && data.status !== 'success')) {
-        const localMatch = this.staffProfiles.find(u => (u.username || '').toLowerCase() === userVal);
-        const isDalybellAdmin = (userVal === 'dalybell' || (localMatch && (localMatch.username || '').toLowerCase() === 'dalybell')) && (passVal === '2026' || passVal === '1234');
-        const isMatchPass = (localMatch && localMatch.password && localMatch.password === passVal);
-
-        if (isDalybellAdmin || isMatchPass) {
-          authOk = true;
-          srvUser = localMatch ? localMatch.username : 'dalybell';
-          srvRole = (localMatch && (localMatch.rol_principal || localMatch.role)) || 'admin';
-        } else {
-          authOk = false;
-          const msg = (data && data.message)
-            ? data.message
-            : (res.status === 401
-                ? `🔒 Acceso no autorizado (HTTP 401): Credenciales incorrectas para "${userVal}".`
-                : `⚠️ Error en la autenticación (HTTP ${res.status}).`);
-          this.showEnterpriseLoginError(msg);
-        }
+        authOk = false;
+        const msg = (data && data.message)
+          ? data.message
+          : (res.status === 401
+              ? `🔒 Acceso no autorizado (HTTP 401): Credenciales incorrectas para "${userVal}".`
+              : `⚠️ Error en la autenticación (HTTP ${res.status}).`);
+        this.showEnterpriseLoginError(msg);
       } else if (data && data.status === 'success') {
         authOk = true;
         srvUser = data.username;
@@ -1731,16 +1727,8 @@ class AdminEngine {
       }
     } catch(err) {
       console.warn("Fallo de red en /api/auth/login:", err);
-      const localMatch = this.staffProfiles.find(u => (u.username || '').toLowerCase() === userVal);
-      const isDalybellAdmin = (userVal === 'dalybell' || (localMatch && (localMatch.username || '').toLowerCase() === 'dalybell')) && (passVal === '2026' || passVal === '1234');
-      const isMatchPass = (localMatch && localMatch.password && localMatch.password === passVal);
-      if (isDalybellAdmin || isMatchPass) {
-        authOk = true;
-        srvUser = localMatch ? localMatch.username : 'dalybell';
-        srvRole = (localMatch && (localMatch.rol_principal || localMatch.role)) || 'admin';
-      } else {
-        this.showEnterpriseLoginError('⚠️ No se pudo comunicar con el servidor de autenticación.');
-      }
+      authOk = false;
+      this.showEnterpriseLoginError('⚠️ No se pudo comunicar con el servidor de autenticación.');
     }
 
     if (authOk) {
@@ -1772,6 +1760,11 @@ class AdminEngine {
       localStorage.setItem('mrs_pets_auth_role', 'staff');
       localStorage.setItem('mrs_pets_auth_name', userMatch.name || srvUser);
       localStorage.setItem('mrs_pets_skip_splash', 'true');
+      this._hasLoadedLiveAgenda = false;
+      this.loadLiveAgenda().then(() => {
+        this.renderPendingAppointmentsManager();
+        this.renderAgendaManager();
+      });
 
       // Cerrar modales
       document.querySelectorAll('.modal-overlay').forEach(m => {
@@ -3201,13 +3194,16 @@ class AdminEngine {
       }
     }
 
-    // PODA DE BANDEJA DE PENDIENTES: Remover de this.pendingAppointments toda cita duplicada o coincidente en la misma área
+    // PODA DE BANDEJA DE PENDIENTES: Remover solo duplicados exactos (misma mascota, área, fecha y hora)
+    // sin borrar otras citas pendientes del mismo consentido en fechas distintas.
     this.pendingAppointments = (this.pendingAppointments || []).filter(p => {
       if (!p) return false;
-      if (p.id === appt.id) return false;
+      if (p.id === appt.id || (appt.codigo && p.codigo === appt.codigo)) return false;
       const pArea = this.normalizeService(p.area);
-      if (appt.petId && p.petId === appt.petId && pArea === targetArea) return false;
-      if (activePetId && p.petId === activePetId && pArea === targetArea) return false;
+      const pDate = String(p.date || '').split('T')[0].trim();
+      const pTime = this.normalizeTimeTo24h(p.time || '');
+      const sameSlot = (!pDate || !normDate || pDate === normDate) && (!pTime || !normTime || pTime === normTime);
+      if (!sameSlot) return true;
       const pPet = (p.pet || '').toLowerCase().trim();
       const pTutor = (p.tutor || '').toLowerCase().trim();
       if (pPet && targetCleanPet && (pPet.includes(targetCleanPet) || targetCleanPet.includes(pPet)) &&
@@ -4745,6 +4741,22 @@ class AdminEngine {
     const lastDay = weekDays[6];
     const weekLabel = `${firstDay.dayNum}/${firstDay.monthNum} al ${lastDay.dayNum}/${lastDay.monthNum}/${lastDay.dateObj.getFullYear()}`;
 
+    // Contar citas en la semana siguiente para destacarlas en el botón "Siguiente ▶"
+    const nextWeekStart = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 7);
+    const nextWeekEnd = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 13);
+    const nextStartISO = `${nextWeekStart.getFullYear()}-${String(nextWeekStart.getMonth() + 1).padStart(2, '0')}-${String(nextWeekStart.getDate()).padStart(2, '0')}`;
+    const nextEndISO = `${nextWeekEnd.getFullYear()}-${String(nextWeekEnd.getMonth() + 1).padStart(2, '0')}-${String(nextWeekEnd.getDate()).padStart(2, '0')}`;
+    const allCalCombinedCount = [
+      ...(this.bookedAppointments || []),
+      ...(this.pendingAppointments || []).filter(p => !(this.bookedAppointments || []).some(b => b.id === p.id))
+    ];
+    const nextWeekCount = allCalCombinedCount.filter(a => {
+      const ad = String(a.date || '').split('T')[0];
+      if (!ad || ad < nextStartISO || ad > nextEndISO) return false;
+      if (filterArea !== 'all' && this.normalizeAreaForComparison(a.area) !== filterArea) return false;
+      return true;
+    }).length;
+
     // Horas estándar operativas (08:00 a 17:00, cierre estricto a las 18:00)
     const operatingHours = ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00'];
 
@@ -4792,8 +4804,8 @@ class AdminEngine {
           <button type="button" class="btn btn-sm" onclick="adminEngine.changeLargeCalendarWeek(0)" style="background:${offset === 0 ? '#D4AF37' : '#FFFFFF'}; border:1px solid #CBD5E1; color:${offset === 0 ? '#121214' : '#334155'}; font-weight:800; border-radius:8px; padding:6px 14px; cursor:pointer;">
             📍 Esta Semana (Hoy)
           </button>
-          <button type="button" class="btn btn-sm" onclick="adminEngine.changeLargeCalendarWeek(1)" style="background:#FFFFFF; border:1px solid #CBD5E1; color:#334155; font-weight:800; border-radius:8px; padding:6px 12px; cursor:pointer;">
-            Siguiente ▶
+          <button type="button" class="btn btn-sm" onclick="adminEngine.changeLargeCalendarWeek(1)" style="background:${nextWeekCount > 0 ? '#ECFDF5' : '#FFFFFF'}; border:1px solid ${nextWeekCount > 0 ? '#10B981' : '#CBD5E1'}; color:${nextWeekCount > 0 ? '#065F46' : '#334155'}; font-weight:800; border-radius:8px; padding:6px 12px; cursor:pointer;">
+            Siguiente ▶${nextWeekCount > 0 ? ` (${nextWeekCount} citas)` : ''}
           </button>
           <span style="font-weight:800; color:#0F172A; font-size:0.85rem; margin-left:6px;">
             Semana: ${weekLabel}
@@ -7031,6 +7043,11 @@ class AdminEngine {
       this.permissionMode = 'edit'; // Enable edit mode for staff publishing
       this.isEnterpriseAuthenticated = true;
       localStorage.setItem('mrs_pets_skip_splash', 'true');
+      this._hasLoadedLiveAgenda = false;
+      this.loadLiveAgenda().then(() => {
+        this.renderPendingAppointmentsManager();
+        this.renderAgendaManager();
+      });
 
       const nameInput = document.getElementById('admin-prod-name');
       let name = nameInput ? nameInput.value.trim() : '';

@@ -162,32 +162,66 @@ def _extract_requested_date_time(msg: str) -> Tuple[Optional[str], Optional[str]
     vzla_now = datetime.now(timezone(timedelta(hours=-4)))
     target_date = vzla_now.strftime("%Y-%m-%d")
     explicit_date = False
-    if "pasado mañana" in lower or "pasado manana" in lower:
-        target_date = (vzla_now + timedelta(days=2)).strftime("%Y-%m-%d")
+
+    # Separar expresiones horarias ("de la mañana", "por la mañana", "en la mañana")
+    # para que NUNCA se confundan con el día relativo "mañana" (tomorrow).
+    is_morning_phrase = bool(re.search(r"\b(?:de|por|en)\s+la\s+ma[nñ]ana\b", lower))
+    is_afternoon_phrase = bool(re.search(r"\b(?:de|por|en)\s+la\s+(?:tarde|noche)\b", lower))
+    date_text = re.sub(r"\b(?:de|por|en)\s+la\s+ma[nñ]ana\b", " ", lower)
+
+    # 1. Fecha ISO explícita (YYYY-MM-DD)
+    dm = re.search(r"(\d{4}-\d{2}-\d{2})", msg or "")
+    if dm:
+        target_date = dm.group(1)
         explicit_date = True
-    elif "mañana" in lower or "manana" in lower:
-        target_date = (vzla_now + timedelta(days=1)).strftime("%Y-%m-%d")
-        explicit_date = True
-    elif "hoy" in lower:
-        target_date = vzla_now.strftime("%Y-%m-%d")
-        explicit_date = True
-    else:
+
+    # 2. Fecha española explícita ("14 de diciembre", "el 14/12")
+    if not explicit_date:
+        months_es = {
+            "enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6,
+            "julio": 7, "agosto": 8, "septiembre": 9, "setiembre": 9,
+            "octubre": 10, "noviembre": 11, "diciembre": 12,
+        }
+        m_es = re.search(r"\b(\d{1,2})\s+de\s+([a-záéíóúñ]+)\b", date_text)
+        if m_es and m_es.group(2) in months_es:
+            day_n = int(m_es.group(1))
+            mon_n = months_es[m_es.group(2)]
+            try:
+                cand_d = vzla_now.replace(month=mon_n, day=day_n)
+                target_date = cand_d.strftime("%Y-%m-%d")
+                explicit_date = True
+            except ValueError:
+                pass
+
+    # 3. Día de la semana explícito ("el lunes", "día lunes", "sábado", etc.)
+    if not explicit_date:
         weekdays = {
             "lunes": 0, "martes": 1, "miércoles": 2, "miercoles": 2,
             "jueves": 3, "viernes": 4, "sábado": 5, "sabado": 5, "domingo": 6,
         }
         for w_name, w_idx in weekdays.items():
-            if re.search(rf"\b{w_name}\b", lower):
-                delta = (w_idx - vzla_now.weekday()) % 7
-                if delta == 0:
-                    delta = 7
+            if re.search(rf"\b{w_name}\b", date_text):
+                if "hoy" in date_text and w_idx == vzla_now.weekday():
+                    delta = 0
+                else:
+                    delta = (w_idx - vzla_now.weekday()) % 7
+                    if delta == 0:
+                        delta = 7
                 target_date = (vzla_now + timedelta(days=delta)).strftime("%Y-%m-%d")
                 explicit_date = True
                 break
-    dm = re.search(r"(\d{4}-\d{2}-\d{2})", msg or "")
-    if dm:
-        target_date = dm.group(1)
-        explicit_date = True
+
+    # 4. Relativos ("pasado mañana", "mañana", "hoy") — usando date_text SIN "de la mañana"
+    if not explicit_date:
+        if "pasado mañana" in date_text or "pasado manana" in date_text:
+            target_date = (vzla_now + timedelta(days=2)).strftime("%Y-%m-%d")
+            explicit_date = True
+        elif re.search(r"\bma[nñ]ana\b", date_text):
+            target_date = (vzla_now + timedelta(days=1)).strftime("%Y-%m-%d")
+            explicit_date = True
+        elif re.search(r"\bhoy\b", date_text):
+            target_date = vzla_now.strftime("%Y-%m-%d")
+            explicit_date = True
 
     target_time = None
     tm = re.search(r"\b(?:a\s+las?\s+)?(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", lower)
@@ -203,9 +237,14 @@ def _extract_requested_date_time(msg: str) -> Tuple[Optional[str], Optional[str]
             h += 12
         elif ampm == "am" and h == 12:
             h = 0
-        elif not ampm and 1 <= h <= 6:
-            # Horario operativo 08:00–18:00: "a las 4" sin AM/PM corresponde a las 16:00 (4:00 p.m.)
-            h += 12
+        elif not ampm:
+            if is_afternoon_phrase and 1 <= h < 12:
+                h += 12
+            elif is_morning_phrase and h == 12:
+                h = 0
+            elif not is_morning_phrase and 1 <= h <= 6:
+                # Horario operativo 08:00–18:00: "a las 4" sin AM/PM corresponde a las 16:00 (4:00 p.m.)
+                h += 12
         if 0 <= h <= 23:
             target_time = f"{h:02d}:{m_str}"
     return (target_date if (explicit_date or target_time) else None), target_time

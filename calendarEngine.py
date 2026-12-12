@@ -285,11 +285,31 @@ class CalendarEngine:
                     if p_row:
                         pet_id_int = int(p_row["id"])
                 if not pet_id_int and appt_data.get("pet"):
-                    p_row = db.q(
-                        "SELECT id FROM mascotas WHERE LOWER(nombre)=LOWER(%s) AND activo=TRUE LIMIT 1",
-                        (str(appt_data.get("pet")).strip(),),
-                        one=True,
-                    )
+                    pet_nm = str(appt_data.get("pet")).strip()
+                    raw_tid = appt_data.get("tutor_id")
+                    tutor_nm = str(appt_data.get("tutor") or "").strip()
+                    p_row = None
+                    if raw_tid is not None and str(raw_tid).strip().isdigit():
+                        p_row = db.q(
+                            "SELECT id FROM mascotas WHERE LOWER(nombre)=LOWER(%s) AND tutor_id=%s AND activo=TRUE LIMIT 1",
+                            (pet_nm, int(str(raw_tid).strip())),
+                            one=True,
+                        )
+                    if not p_row and tutor_nm:
+                        p_row = db.q(
+                            """SELECT m.id FROM mascotas m
+                               JOIN tutores t ON t.id = m.tutor_id
+                               WHERE LOWER(m.nombre)=LOWER(%s) AND LOWER(t.nombre) LIKE LOWER(%s) AND m.activo=TRUE
+                               LIMIT 1""",
+                            (pet_nm, f"%{tutor_nm.split()[0]}%"),
+                            one=True,
+                        )
+                    if not p_row:
+                        p_row = db.q(
+                            "SELECT id FROM mascotas WHERE LOWER(nombre)=LOWER(%s) AND activo=TRUE LIMIT 1",
+                            (pet_nm,),
+                            one=True,
+                        )
                     if p_row:
                         pet_id_int = int(p_row["id"])
                 if not pet_id_int:

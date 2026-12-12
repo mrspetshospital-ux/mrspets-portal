@@ -811,13 +811,19 @@ class TestAvatarTurnAudit(unittest.TestCase):
         from teamilyClient import TeamilyGeoAResponse
         from receptionBridge import _extract_requested_date_time, calendar_engine
 
-        # 1. Parser de fecha/hora Venezuela: 'a las 4' -> '16:00'
+        # 1. Parser de fecha/hora Venezuela: 'a las 4' -> '16:00', 'de la mañana' NO se confunde con 'mañana' (domingo)
         d_req, t_req = _extract_requested_date_time("Quiero reservar grooming para hoy a las 4")
         self.assertIsNotNone(d_req)
         self.assertEqual(t_req, "16:00")
         d_mon, t_mon = _extract_requested_date_time("Quiero baño grooming para Luna el lunes a las 4")
         self.assertIsNotNone(d_mon)
         self.assertEqual(t_mon, "16:00")
+        d_mon_am, t_mon_am = _extract_requested_date_time("Quiero reservar grooming para el día lunes a las 10:00 de la mañana")
+        self.assertEqual(d_mon_am, d_mon)
+        self.assertEqual(t_mon_am, "10:00")
+        d_es, t_es = _extract_requested_date_time("Quiero reservar grooming para el 14 de diciembre a las 10 de la mañana")
+        self.assertTrue(str(d_es).endswith("-12-14"))
+        self.assertEqual(t_es, "10:00")
 
         orig_env = os.environ.get("APP_ENV")
         orig_pin = os.environ.get("STAGING_TEST_CLIENT_PIN")
