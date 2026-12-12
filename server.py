@@ -4152,6 +4152,43 @@ def _sanitize_anonymous_calendar_event(ev: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _normalize_cita_vzla(row: dict) -> dict:
+    """
+    Normaliza fecha_hora (TIMESTAMPTZ en UTC de PostgreSQL o ISO str) a hora local
+    Venezuela (UTC-4) y adjunta campos explícitos date (YYYY-MM-DD) y time (HH:MM)
+    para evitar desplazamientos +4h en el Calendario General Operativo.
+    """
+    if not isinstance(row, dict):
+        return row
+    item = dict(row)
+    vzla_tz = timezone(timedelta(hours=-4))
+    fh = item.get("fecha_hora")
+    dt_vzla = None
+    if isinstance(fh, datetime):
+        dt_vzla = fh.astimezone(vzla_tz) if fh.tzinfo is not None else fh.replace(tzinfo=vzla_tz)
+    elif isinstance(fh, str) and fh.strip():
+        raw_s = fh.strip().replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(raw_s)
+            dt_vzla = parsed.astimezone(vzla_tz) if parsed.tzinfo is not None else parsed.replace(tzinfo=vzla_tz)
+        except Exception:
+            dt_vzla = None
+
+    if dt_vzla is not None:
+        item["fecha_hora"] = dt_vzla.strftime("%Y-%m-%dT%H:%M:%S-04:00")
+        item["fecha_dia"] = dt_vzla.strftime("%Y-%m-%d")
+        item["date"] = dt_vzla.strftime("%Y-%m-%d")
+        item["time"] = dt_vzla.strftime("%H:%M")
+    else:
+        raw_d = str(item.get("fecha_dia") or item.get("date") or "").split("T")[0].split(" ")[0].strip()
+        if raw_d:
+            item["fecha_dia"] = raw_d
+            item["date"] = raw_d
+        if item.get("time") and calendar_engine:
+            item["time"] = calendar_engine.normalize_time_24h(str(item["time"]))
+    return item
+
+
 @app.get("/api/v1/calendario/eventos")
 def get_calendar_events_endpoint(
     request: Request,
@@ -4225,7 +4262,7 @@ def get_calendar_events_endpoint(
         # Observación de Margarette: un anónimo no debe ver ni nombres/teléfonos ni el volumen de la agenda del día.
         filtered_appts = []
     else:
-        filtered_appts = all_appts
+        filtered_appts = [_normalize_cita_vzla(a) for a in all_appts]
 
     blocks = calendar_engine.get_blocked_slots(area=area)
     if caller_role != "staff":
@@ -4287,7 +4324,7 @@ def get_pending_calendar_appointments_endpoint(request: Request):
                  JOIN tutores t ON t.id = m.tutor_id
                  WHERE c.activo=TRUE AND c.estado='pendiente'
                  ORDER BY c.fecha_hora ASC"""
-        pendientes = db.q(sql) or []
+        pendientes = [_normalize_cita_vzla(p) for p in (db.q(sql) or [])]
     except Exception:
         pendientes = []
     return ok(pendientes=pendientes)

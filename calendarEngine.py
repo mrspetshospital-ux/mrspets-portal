@@ -410,16 +410,32 @@ class CalendarEngine:
         standard_slots = ["08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00"]
         existing_appts = self.get_appointments_for_date(d, norm_area)
 
-        # Conteo de citas por hora
+        # Conteo de citas por hora (normalizado a hora local Venezuela UTC-4 para TIMESTAMPTZ de Postgres)
+        vzla_tz = timezone(timedelta(hours=-4))
         slot_counts = {}
         for a in existing_appts:
-            raw_time = str(a.get("fecha_hora") or a.get("time") or "08:00")
-            if "T" in raw_time:
-                raw_time = raw_time.split("T")[1][:5]
-            elif " " in raw_time:
-                raw_time = raw_time.split(" ")[1][:5]
+            fh_val = a.get("fecha_hora")
+            if isinstance(fh_val, datetime):
+                dt_local = fh_val.astimezone(vzla_tz) if fh_val.tzinfo is not None else fh_val
+                raw_time = dt_local.strftime("%H:%M")
             else:
-                raw_time = raw_time[:5]
+                raw_s = str(fh_val or a.get("time") or "08:00").strip()
+                parsed_t = None
+                if "T" in raw_s or ("-" in raw_s[:10] and ":" in raw_s):
+                    try:
+                        p_dt = datetime.fromisoformat(raw_s.replace("Z", "+00:00"))
+                        p_dt = p_dt.astimezone(vzla_tz) if p_dt.tzinfo is not None else p_dt
+                        parsed_t = p_dt.strftime("%H:%M")
+                    except Exception:
+                        parsed_t = None
+                if parsed_t:
+                    raw_time = parsed_t
+                elif "T" in raw_s:
+                    raw_time = raw_s.split("T")[1][:5]
+                elif " " in raw_s:
+                    raw_time = raw_s.split(" ")[1][:5]
+                else:
+                    raw_time = raw_s[:5]
             slot_counts[raw_time] = slot_counts.get(raw_time, 0) + 1
 
         # Franjas bloqueadas parcialmente por horas

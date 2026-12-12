@@ -914,6 +914,18 @@ class TestAvatarTurnAudit(unittest.TestCase):
                 self.assertIn("[CONTEXTO DE SESION NO VERIFICADA]", inp_sp)
                 self.assertNotIn("[DATOS_EN_VIVO_PORTAL_MRSPETS]", inp_sp)
                 self.assertNotIn("[RESUMEN_AGENDA_PORTAL_STAFF", inp_sp)
+
+            # 6. Normalización TIMESTAMPTZ UTC de PostgreSQL -> hora local Venezuela (UTC-4) en calendario
+            from datetime import datetime as _dt, timezone as _tz
+            norm_pg = server._normalize_cita_vzla({
+                "codigo": "PEND-G-001",
+                "area": "grooming",
+                "fecha_hora": _dt(2026, 12, 12, 20, 0, 0, tzinfo=_tz.utc),
+                "estado": "confirmada",
+            })
+            self.assertEqual(norm_pg["date"], "2026-12-12")
+            self.assertEqual(norm_pg["time"], "16:00")
+            self.assertEqual(norm_pg["fecha_hora"], "2026-12-12T16:00:00-04:00")
         finally:
             for cd in created_codes:
                 try:
