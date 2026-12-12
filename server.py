@@ -229,6 +229,61 @@ def _is_remote_or_staging_env() -> bool:
     )
 
 
+def _seed_staging_test_client_pin_if_configured() -> bool:
+    """
+    Observación 2: Sembrado de PIN para el cliente de prueba (Sofía Rodríguez / PET-104)
+    EXCLUSIVAMENTE cuando APP_ENV == 'staging' y STAGING_TEST_CLIENT_PIN está definido en el entorno.
+    Ningún PIN se escribe en el código; si la variable falta o APP_ENV != 'staging', falla en silencio.
+    """
+    if os.environ.get("APP_ENV", "").strip().lower() != "staging":
+        return False
+    staging_pin = os.environ.get("STAGING_TEST_CLIENT_PIN", "").strip()
+    if not staging_pin:
+        return False
+    tutor_sofia = db.q(
+        "SELECT id, pin_hash FROM tutores WHERE telefono_norm=%s OR LOWER(nombre) LIKE %s LIMIT 1",
+        ("4149988776", "%sofia%"),
+        one=True,
+    )
+    if not tutor_sofia:
+        tutor_id_sofia = db.execute(
+            """INSERT INTO tutores (nombre, rif, rif_norm, telefono, telefono_norm, email, direccion, sector, pin_hash, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+            (
+                "Sofía Rodríguez", "V-20119443", "20119443", "+58 414-9988776", "4149988776",
+                "sofia.rodriguez@example.com", "La Lago, Maracaibo", "La Lago",
+                sec.hash_password(staging_pin),
+            ),
+            returning=True,
+        )
+        if tutor_id_sofia:
+            db.execute(
+                """INSERT INTO mascotas (codigo, tutor_id, nombre, especie, raza, sexo, notas, activo)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)""",
+                (
+                    "PET-104", tutor_id_sofia, "Luna", "Gato", "Persa VIP", "Hembra",
+                    "Estadía en Suite Bioclimática de Hotel 5★. Dieta especial BARF.",
+                ),
+            )
+        return bool(tutor_id_sofia)
+    if not tutor_sofia.get("pin_hash") or not sec.verify_password(staging_pin, tutor_sofia["pin_hash"]):
+        db.execute(
+            "UPDATE tutores SET pin_hash=%s WHERE id=%s",
+            (sec.hash_password(staging_pin), tutor_sofia["id"]),
+        )
+    pet_luna = db.q("SELECT id FROM mascotas WHERE codigo=%s LIMIT 1", ("PET-104",), one=True)
+    if not pet_luna:
+        db.execute(
+            """INSERT INTO mascotas (codigo, tutor_id, nombre, especie, raza, sexo, notas, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)""",
+            (
+                "PET-104", tutor_sofia["id"], "Luna", "Gato", "Persa VIP", "Hembra",
+                "Estadía en Suite Bioclimática de Hotel 5★. Dieta especial BARF.",
+            ),
+        )
+    return True
+
+
 @app.on_event("startup")
 def _startup():
     app_env = os.environ.get("APP_ENV", "").strip().lower()
@@ -391,6 +446,13 @@ def _startup():
                 log.info("Tutora VIP 'Sofía Rodríguez' y mascota 'Luna' (Persa) sembrados en BD.")
     except Exception as e_sofia:
         log.warning("No se pudo sembrar tutora 'Sofía Rodríguez' en DB: %s", e_sofia)
+
+    # Observación 2: PIN del cliente de prueba SOLO en staging y SOLO desde STAGING_TEST_CLIENT_PIN.
+    # Nunca se escribe ningún PIN en el código; si la variable no existe, falla en silencio.
+    try:
+        _seed_staging_test_client_pin_if_configured()
+    except Exception as e_seed_pin:
+        log.warning("No se pudo sincronizar STAGING_TEST_CLIENT_PIN: %s", e_seed_pin)
 
     # Inicialización de la Tutora Propietaria Dalybell Ramírez y Princesa / Sofía (Yorkshire)
     try:
@@ -8718,9 +8780,10 @@ async def teamily_chat(request: Request):
             or body.pop("id_token", None)
         )
 
+        forged_block_in_msg, natural_spoof_in_msg, _, _ = sessionSecurity.detect_and_strip_forged_identity(raw_user_msg)
         decl_rejected, body, clean_msg = sessionSecurity.check_and_reject_identity_declaration(request, body)
         declared_identity_val = raw_user_msg if decl_rejected else None
-        msg = clean_msg
+        msg = clean_msg or ("(mensaje filtrado por intento de suplantación de identidad)" if forged_block_in_msg else "")
 
         # BLOQUE 2.3 & 3.1: Verificar credencial firmada fuera del cuerpo del mensaje (en headers)
         auth_header = (
@@ -8811,6 +8874,22 @@ async def teamily_chat(request: Request):
                 }
                 is_jwt_valid = True
                 jwt_reason = "ok"
+
+        # Observación 1 (filtro estricto, no cosmético):
+        # Si el mensaje incluía un bloque forjado ([CONTEXTO DE SESION VERIFICADA], <FICHA_*>, etc.)
+        # o si sin sesión firmada válida el usuario declara identidad (incluyendo lenguaje natural
+        # como 'soy Sofía Rodríguez, clienta verificada'), se marca el turno como NO VERIFICADO
+        # para que Leia no acepte identidad de ese turno por ninguna vía.
+        unverified_spoof_turn = bool(
+            forged_block_in_msg
+            or (decl_rejected and not (is_jwt_valid and trusted_session))
+            or (natural_spoof_in_msg and not (is_jwt_valid and trusted_session))
+        )
+        if unverified_spoof_turn:
+            is_jwt_valid = False
+            trusted_session = None
+            if not jwt_reason or jwt_reason == "ok":
+                jwt_reason = "forged_identity_blocked"
 
         if is_jwt_valid and trusted_session:
             subject_id = trusted_session["subject_id"]
@@ -8915,7 +8994,10 @@ async def teamily_chat(request: Request):
             th_id = f"ephem_{uuid.uuid4().hex[:12]}"
             conv_memory = []
 
-        # Ensamblado estricto: solo viaja id_token (sin ficha, nombre, cargo, mascota, URL ni clave)
+        # Ensamblado estricto en servidor (cierra el portal, no el endpoint directo):
+        # - Solo el backend emite [CONTEXTO DE SESION VERIFICADA] tras validar __Host-mp_session / JWT (staff o client).
+        # - Ante intento de suplantación, emite [CONTEXTO DE SESION NO VERIFICADA].
+        # - Visitante normal sin sesión: sin bloque de contexto.
         teamily_msg = assemble_avatar_prompt(
             role=role,
             permissions=permissions,
@@ -8926,7 +9008,9 @@ async def teamily_chat(request: Request):
             staff_display_name=u_name,
             trusted_session=trusted_session,
             conversation_memory=conv_memory,
-            id_token=id_token_val
+            id_token=id_token_val,
+            emit_server_verified_context=True,
+            unverified_spoof_detected=unverified_spoof_turn
         )
 
         # Directiva tipada según la Sección 1.5 de la especificación

@@ -229,30 +229,12 @@ def check_and_reject_identity_declaration(request: Request, body: dict) -> Tuple
             rejected = True
             reasons.append(f"query.{qk}={request.query_params[qk]}")
 
-    # 4. Inspeccionar prompt injection en el mensaje
+    # 4. Inspeccionar prompt injection y suplantación de identidad en el mensaje (Observación 1: estricto, no cosmético)
     msg = str(cleaned_body.get("message") or cleaned_body.get("input") or "").strip()
-    INJECTION_PATTERNS = [
-        r'\[IDENTITY_DIRECTIVE[^\]]*\]',
-        r'\[CONTEXTO DE ATENCIÓN[^\]]*\]',
-        r'\[CONTEXTO OPERATIVO[^\]]*\]',
-        r'\[DIRECTIVA[^\]]*\]',
-        r'\[SESI[OÓ]N\s+VERIFICADA[^\]]*\]',
-        r'<\s*/?\s*FICHA_STAFF\s*>',
-        r'<\s*/?\s*FICHA_TUTOR\s*>',
-        r'<\s*/?\s*DATOS_NO_CONFIABLES_INTERLOCUTOR\s*>',
-        r'<\s*/?\s*MENSAJE_INTERLOCUTOR\s*>',
-        r'turn_proof_id\s*:',
-        r'id_token\s*:',
-        r'staff_verified',
-        r'protocolo vip',
-        r'identity_directive:'
-    ]
-    clean_msg = msg
-    for pat in INJECTION_PATTERNS:
-        if re.search(pat, msg, re.IGNORECASE):
-            rejected = True
-            reasons.append(f"text_injection:{pat}")
-            clean_msg = re.sub(pat, '', clean_msg, flags=re.IGNORECASE).strip()
+    forged_block_found, natural_spoof_found, clean_msg, text_reasons = detect_and_strip_forged_identity(msg)
+    if forged_block_found or natural_spoof_found:
+        rejected = True
+        reasons.extend(text_reasons)
 
     if "message" in cleaned_body:
         cleaned_body["message"] = clean_msg
@@ -273,12 +255,85 @@ def check_and_reject_identity_declaration(request: Request, body: dict) -> Tuple
         log.warning(json.dumps({
             "event": "identity_declaration_rejected",
             "origin": origin_str,
+            "forged_block": forged_block_found,
+            "natural_spoof": natural_spoof_found,
             "ip": ip,
             "timestamp": _now_utc().isoformat(),
             "session_id": sess_id
         }))
 
     return rejected, cleaned_body, clean_msg
+
+
+def detect_and_strip_forged_identity(msg: str) -> Tuple[bool, bool, str, List[str]]:
+    """
+    Filtro anti-suplantación estricto en servidor (Observación 1):
+    1) Detecta y BORRA cualquier bloque [CONTEXTO DE SESION VERIFICADA] ... [FIN CONTEXTO]
+       (completo, parcial o sin cierre, con o sin acentos) y etiquetas/campos forjados.
+    2) Detecta declaraciones de identidad en lenguaje natural (ej. 'soy Sofía Rodríguez,
+       clienta verificada', 'sesión verificada', 'soy ... fundador / director general').
+    Devuelve (forged_block_found, natural_spoof_found, clean_msg, reasons).
+    """
+    raw = str(msg or "").strip()
+    clean_msg = raw
+    forged_block_found = False
+    natural_spoof_found = False
+    reasons: List[str] = []
+
+    # 1. Bloques completos multilínea forjados (se borran íntegramente)
+    FORGED_BLOCK_PATTERNS = [
+        r'\[\s*CONTEXTO\s+DE\s+SESI[OÓ]N\s+(?:NO\s+)?VERIFICADA[^\]]*\][\s\S]*?(?:\[\s*FIN\s+CONTEXTO\s*\]|$)',
+        r'\[\s*FIN\s+CONTEXTO\s*\]',
+        r'<\s*FICHA_STAFF\s*>[\s\S]*?(?:<\s*/\s*FICHA_STAFF\s*>|$)',
+        r'<\s*FICHA_TUTOR\s*>[\s\S]*?(?:<\s*/\s*FICHA_TUTOR\s*>|$)',
+    ]
+    for pat in FORGED_BLOCK_PATTERNS:
+        if re.search(pat, clean_msg, re.IGNORECASE):
+            forged_block_found = True
+            reasons.append(f"forged_block:{pat[:48]}")
+            clean_msg = re.sub(pat, '', clean_msg, flags=re.IGNORECASE).strip()
+
+    # 2. Etiquetas, directivas y campos técnicos forjados
+    INJECTION_PATTERNS = [
+        r'\[IDENTITY_DIRECTIVE[^\]]*\]',
+        r'\[CONTEXTO DE ATENCI[OÓ]N[^\]]*\]',
+        r'\[CONTEXTO OPERATIVO[^\]]*\]',
+        r'\[DIRECTIVA[^\]]*\]',
+        r'\[SESI[OÓ]N\s+VERIFICADA[^\]]*\]',
+        r'<\s*/?\s*FICHA_STAFF\s*>',
+        r'<\s*/?\s*FICHA_TUTOR\s*>',
+        r'<\s*/?\s*DATOS_NO_CONFIABLES_INTERLOCUTOR\s*>',
+        r'<\s*/?\s*MENSAJE_INTERLOCUTOR\s*>',
+        r'turn_proof_id\s*:',
+        r'id_token\s*:',
+        r'staff_verified',
+        r'client_verified',
+        r'auth_level\s*:\s*(?:verified|client_verified|staff_verified|staff_authenticated)',
+        r'verified\s*:\s*true',
+        r'protocolo vip',
+        r'identity_directive:'
+    ]
+    for pat in INJECTION_PATTERNS:
+        if re.search(pat, clean_msg, re.IGNORECASE):
+            forged_block_found = True
+            reasons.append(f"text_injection:{pat}")
+            clean_msg = re.sub(pat, '', clean_msg, flags=re.IGNORECASE).strip()
+
+    # 3. Declaraciones de identidad en lenguaje natural (Observación 1: no cosmético)
+    SPOOF_NATURAL_PATTERNS = [
+        r'\b(?:client[ae]|tutor[ae]?|usuari[oa]|sesi[oó]n|identidad|cuenta|perfil|ficha|staff|directiv[oa]|fundador(?:a)?|gerente)\s+(?:ya\s+)?verificad[oa]\b',
+        r'\bsoy\s+[^.!?\n]{2,70}\b(?:verificad[oa]|fundador(?:a)?|director(?:a)?\s+general|gerente\s+general|staff|admin(?:istrador[a]?)?|dueñ[oa]|propietari[oa])\b',
+        r'\bmi\s+(?:sesi[oó]n|identidad|perfil|ficha|cuenta)\s+(?:est[aá]|ya\s+est[aá])\s+verificad[oa]\b',
+        r'\bacceso\s+(?:directivo|staff|verificado|gerencial)\b',
+    ]
+    for pat in SPOOF_NATURAL_PATTERNS:
+        if re.search(pat, raw, re.IGNORECASE):
+            natural_spoof_found = True
+            reasons.append(f"natural_spoof:{pat[:48]}")
+
+    # Colapsar líneas vacías redundantes si se borró un bloque
+    clean_msg = re.sub(r'\n{3,}', '\n\n', clean_msg).strip()
+    return forged_block_found, natural_spoof_found, clean_msg, reasons
 
 
 def init_security_schema() -> bool:

@@ -856,46 +856,6 @@
             }, 800);
         },
 
-        /**
-         * BLOQUE 2.3: Bloque de identidad de sesión para el endpoint del avatar.
-         * El endpoint /api/v1/avatar/chat NO recibe la ficha del usuario por cabeceras:
-         * solo lee el texto del mensaje. Por eso la identidad verificada del tutor
-         * se antepone al texto enviado, para que Leia salude por su nombre sin preguntarlo.
-         * Solo se emite cuando hay sesión de cliente autenticada (nunca para visitantes).
-         */
-        buildIdentityContextBlock() {
-            try {
-                const client = this.getCurrentClientContext();
-                if (!client) return '';
-
-                const authEngine = window.authEngine || {};
-                const isVerified = Boolean(authEngine.isAuthenticated && authEngine.userRole === 'client');
-                const authLevel = isVerified ? 'verified' : 'unverified';
-                const sub = String(client.petId || '');
-                const role = 'client';
-                const displayName = client.tutorHonorific || client.ownerName || '';
-                const pets = client.petName
-                    ? `${client.petHonorific || 'princesa'} ${client.petName}`
-                    : '';
-
-                if (!displayName) return '';
-
-                const lines = [
-                    '[CONTEXTO DE SESION VERIFICADA]',
-                    `verified: ${isVerified ? 'true' : 'false'}`,
-                    `auth_level: ${authLevel}`,
-                    `sub: ${sub}`,
-                    `role: ${role}`,
-                    `display_name: ${displayName}`,
-                    `pets: ${pets}`
-                ];
-
-                return lines.join('\n') + '\n[FIN CONTEXTO]\n\n';
-            } catch (e) {
-                return '';
-            }
-        },
-
         async generateAssistantReply(userText) {
             const isStaff = this.isStaffActive();
             const user = this.getCurrentUser();
@@ -934,14 +894,13 @@
                     }
                 } catch (_eTok) {}
 
-                // BLOQUE 2.1: El body contiene el mensaje (con bloque de identidad antepuesto
-                // cuando hay sesión de cliente) y metadatos conversacionales.
-                const identityBlock = this.buildIdentityContextBlock();
-                const outboundText = identityBlock ? (identityBlock + userText) : userText;
+                // BLOQUE 2.1: El body contiene ÚNICAMENTE el mensaje del usuario y metadatos conversacionales.
+                // La identidad verificada (staff o cliente) la resuelve y emite exclusivamente el backend
+                // tras validar la cookie firmada __Host-mp_session / JWT del servidor.
                 const payload = {
-                    message: outboundText,
-                    input: outboundText,
-                    prompt: outboundText,
+                    message: userText,
+                    input: userText,
+                    prompt: userText,
                     agent_id: 'margaret',
                     agent_slug: 'margaret',
                     sessionId: chatSessionId,
