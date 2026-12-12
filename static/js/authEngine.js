@@ -2142,6 +2142,7 @@ class AuthEngine {
       sessionStorage.setItem('mrs_pets_enterprise_authenticated', 'true');
       if (window.adminEngine) {
         window.adminEngine.isEnterpriseAuthenticated = true;
+        window.adminEngine.permissionMode = 'edit';
         window.adminEngine.activeRole = sessionStorage.getItem('mrs_pets_staff_role') || 'admin';
         window.adminEngine._hasLoadedLiveAgenda = false;
         if (typeof window.adminEngine.loadLiveAgenda === 'function') {
@@ -2704,8 +2705,42 @@ class AuthEngine {
         return;
       }
 
-      // 4. Si el usuario no fue encontrado (sin respaldos hardcodeados locales)
-      this.showSplashError(`⚠️ Usuario "${user}" no registrado. Por favor elija "Soy un Chico Mrs Pets" o "Deseo ser un Chico Mrs. Pets".`);
+      // 4. Intentar validación directa contra PostgreSQL /api/auth/login (para nuevos colaboradores creados en BD)
+      try {
+        const dynRes = await fetch('/api/auth/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: cleanUser, password: pass })
+        });
+        const dynData = await dynRes.json().catch(() => null);
+        if (dynRes.ok && dynData && dynData.status === 'success') {
+          const authRole = dynData.role || (dynData.user && dynData.user.role) || 'staff';
+          const dispName = (dynData.user && dynData.user.nombre) || dynData.username || user;
+          if (window.adminEngine) {
+            window.adminEngine.isEnterpriseAuthenticated = true;
+            window.adminEngine.permissionMode = 'edit';
+            window.adminEngine.activeRole = authRole;
+            window.adminEngine.viewEnvironment = 'enterprise';
+            try {
+              sessionStorage.setItem('mrs_pets_enterprise_authenticated', 'true');
+              sessionStorage.setItem('mrs_pets_staff_role', authRole);
+            } catch (e) {}
+          }
+          this.isAuthenticated = true;
+          this.userRole = 'staff';
+          this.userName = dispName;
+          localStorage.setItem('mrs_pets_skip_splash', 'true');
+          this.loginSuccess('staff', this.userName);
+          if (window.adminEngine && typeof window.adminEngine.updateHeaderAccountDisplay === 'function') {
+            window.adminEngine.updateHeaderAccountDisplay();
+          }
+          return;
+        }
+      } catch (_eDyn) {}
+
+      // 5. Si el usuario no fue encontrado (sin respaldos hardcodeados locales)
+      this.showSplashError(`⚠️ Usuario "${user}" no registrado o clave incorrecta. Por favor verifique o elija "Soy un Chico Mrs Pets".`);
       this.ensurePortalVisible();
 
     } catch (err) {

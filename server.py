@@ -4397,6 +4397,80 @@ async def approve_calendar_appointment_endpoint(code_or_id: str, request: Reques
         return ok(status="error", message=str(e))
 
 
+@app.post("/api/staff/users")
+async def staff_upsert_user_endpoint(request: Request):
+    """
+    Crea o actualiza un usuario de staff en PostgreSQL (staff_users) con hash PBKDF2.
+    Exclusivo para Staff autenticado (401 en otro caso). Rechaza contraseñas quemadas ('1234', '2026', '0000').
+    """
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] != "staff":
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    username = str(body.get("username") or "").strip().lower().lstrip("@")
+    nombre = str(body.get("nombre") or body.get("name") or username).strip()
+    raw_role = str(body.get("rol") or body.get("role") or "recepcion").strip().lower()
+    password = str(body.get("password") or "").strip()
+    activo = bool(body.get("activo", True))
+
+    if not username or len(username) < 2:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_username", "message": "Usuario inválido."})
+
+    # Mapear rol de UI a los valores permitidos por ck_staff_rol en PostgreSQL
+    if raw_role in ("admin", "administrador"):
+        db_rol = "admin"
+    elif raw_role in ("gerencia", "supervisor", "gerente", "direccion"):
+        db_rol = "gerencia"
+    elif raw_role in ("doctor", "veterinario", "medico", "médico", "clinica", "clínica"):
+        db_rol = "veterinario"
+    elif raw_role in ("groomer", "peluquero", "spa", "grooming"):
+        db_rol = "groomer"
+    else:
+        db_rol = "recepcion"
+
+    existing = db.q("SELECT id, username FROM staff_users WHERE LOWER(username)=LOWER(%s) LIMIT 1", (username,), one=True)
+    if password:
+        if len(password) < 4 or password in ("1234", "2026", "0000"):
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "error": "weak_password", "message": "La clave debe tener al menos 4 caracteres y no puede ser 1234, 2026 ni 0000."}
+            )
+        pwd_hash = sec.hash_password(password)
+        if existing:
+            db.execute(
+                "UPDATE staff_users SET nombre=%s, rol=%s, password_hash=%s, activo=%s WHERE id=%s",
+                (nombre, db_rol, pwd_hash, activo, existing["id"]),
+            )
+            uid = existing["id"]
+        else:
+            uid = db.execute(
+                """INSERT INTO staff_users (username, nombre, password_hash, rol, activo)
+                   VALUES (%s, %s, %s, %s, %s) RETURNING id""",
+                (username, nombre, pwd_hash, db_rol, activo),
+                returning=True,
+            )
+    else:
+        if not existing:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "error": "password_required", "message": "Se requiere una clave para crear un nuevo colaborador."}
+            )
+        db.execute(
+            "UPDATE staff_users SET nombre=%s, rol=%s, activo=%s WHERE id=%s",
+            (nombre, db_rol, activo, existing["id"]),
+        )
+        uid = existing["id"]
+
+    return ok(id=uid, username=username, nombre=nombre, rol=db_rol, activo=activo)
+
+
 @app.post("/api/staff/client-pin")
 async def staff_update_client_pin_endpoint(request: Request):
     """

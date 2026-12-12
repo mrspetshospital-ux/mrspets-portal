@@ -990,6 +990,35 @@ class TestAvatarTurnAudit(unittest.TestCase):
                 )
                 self.assertEqual(r_sync_st.status_code, 200)
                 self.assertTrue(r_sync_st.json().get("direct_api"))
+
+                # 8. POST /api/staff/users exige staff (401 anónimo), rechaza 1234 (400), crea colaborador y permite /api/auth/login
+                self.assertEqual(
+                    c_anon.post("/api/staff/users", json={"username": "nuevo_test", "password": "ClaveFuerte_77"}).status_code,
+                    401,
+                )
+                jwt_u1 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+                self.assertEqual(
+                    c_anon.post(
+                        "/api/staff/users",
+                        headers={"Authorization": f"Bearer {jwt_u1}"},
+                        json={"username": "nuevo_test", "nombre": "Dra. Prueba", "rol": "doctor", "password": "1234"},
+                    ).status_code,
+                    400,
+                )
+                jwt_u2 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+                r_cu = c_anon.post(
+                    "/api/staff/users",
+                    headers={"Authorization": f"Bearer {jwt_u2}"},
+                    json={"username": "dra_prueba_tmp", "nombre": "Dra. Prueba", "rol": "doctor", "password": "ClaveVet_2027!"},
+                )
+                self.assertEqual(r_cu.status_code, 200)
+                self.assertEqual(r_cu.json().get("rol"), "veterinario")
+                r_login_new = c_anon.post("/api/auth/login", json={"username": "dra_prueba_tmp", "password": "ClaveVet_2027!"})
+                self.assertEqual(r_login_new.status_code, 200)
+                try:
+                    db.execute("DELETE FROM staff_users WHERE username=%s", ("dra_prueba_tmp",))
+                except Exception:
+                    pass
             finally:
                 if orig_gcal is not None:
                     os.environ["GOOGLE_CALENDAR_SERVICE_ACCOUNT_JSON"] = orig_gcal

@@ -3764,6 +3764,27 @@ class AdminEngine {
     }
   }
 
+  openCreateStaffModal() {
+    if (this.isEnterpriseAuthenticated && this.permissionMode === 'view') {
+      this.permissionMode = 'edit';
+    }
+    if (this.permissionMode === 'view') {
+      if (window.app && typeof window.app.showToast === 'function') {
+        window.app.showToast('⚠️ Permiso denegado: Estás en Modo Solo Lectura.', 'error');
+      }
+      return;
+    }
+    if (window.app && typeof window.app.openModal === 'function') {
+      window.app.openModal('create-staff-modal');
+    } else {
+      const m = document.getElementById('create-staff-modal');
+      if (m) {
+        m.classList.add('active');
+        m.style.display = 'flex';
+      }
+    }
+  }
+
   submitCreateStaffProfile(event) {
     event.preventDefault();
     if (this.permissionMode === 'view') {
@@ -3800,6 +3821,11 @@ class AdminEngine {
       return;
     }
 
+    if (password.length < 4 || password === '1234' || password === '2026' || password === '0000') {
+      app.showToast('⚠️ La clave debe tener al menos 4 caracteres y no puede ser 1234, 2026 ni 0000.', 'warning');
+      return;
+    }
+
     const newId = `USR-0${this.staffProfiles.length + 1}`;
     const newProfile = {
       id: newId,
@@ -3807,7 +3833,6 @@ class AdminEngine {
       apellido: apellido,
       name: fullName,
       username: username,
-      password: password,
       rol_principal: rol_principal,
       role: rol_principal,
       estaciones_autorizadas: estaciones.length > 0 ? estaciones : ['recepcion', 'revision_dermica', 'bano', 'deslanado', 'corte', 'entrega'],
@@ -3819,6 +3844,24 @@ class AdminEngine {
 
     this.staffProfiles.push(newProfile);
     this.saveStaffToStorage();
+
+    // Persistir en PostgreSQL (staff_users con hash PBKDF2) para que pueda iniciar sesión desde cualquier navegador
+    fetch('/api/staff/users', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: username,
+        nombre: fullName,
+        password: password,
+        rol: rol_principal,
+        activo: true
+      })
+    }).then(r => r.json().catch(() => ({}))).then(d => {
+      if (d && d.ok === false && d.message && window.app && typeof window.app.showToast === 'function') {
+        window.app.showToast(`⚠️ Aviso BD staff: ${d.message}`, 'warning');
+      }
+    }).catch(err => console.warn('[Create Staff DB Sync Warning]', err));
     this.renderStaffProfilesManager();
     this.renderActiveStaffSelector();
 
@@ -3944,7 +3987,7 @@ class AdminEngine {
     user.apellido = lastname;
     user.name = `${firstname} ${lastname}`.trim();
     user.username = username;
-    user.password = password;
+    delete user.password;
     user.rol_principal = role;
     user.role = role;
     user.permission = permission;
@@ -3954,6 +3997,20 @@ class AdminEngine {
     user.photo = photo;
 
     this.saveStaffToStorage();
+
+    // Sincronizar cambios y clave (si se indicó) con PostgreSQL (staff_users)
+    fetch('/api/staff/users', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: username,
+        nombre: user.name,
+        password: password || '',
+        rol: role,
+        activo: user.active
+      })
+    }).catch(err => console.warn('[Edit Staff DB Sync Warning]', err));
     this.renderStaffProfilesManager();
     this.renderActiveStaffSelector();
     if (window.petStatusEngine && typeof window.petStatusEngine.render === 'function') {
