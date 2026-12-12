@@ -24,12 +24,45 @@ import json
 import ssl
 import logging
 import datetime
+import sqlite3
+import threading
+import time
 import urllib.request
 import urllib.parse
 import urllib.error
 from typing import Dict, Any, List, Optional, Tuple
 
 log = logging.getLogger("mrspets.historico_sheets")
+
+_HILO_LOCK = threading.Lock()
+_HILO_DB_PATH = os.path.join(os.path.dirname(__file__), "mrspets_local.db")
+
+def _init_hilo_db(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS hilo_sequences (
+            dia TEXT PRIMARY KEY,
+            ultimo_consecutivo INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS historico_retry_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            solicitante TEXT,
+            agente TEXT,
+            consulta TEXT,
+            respuesta TEXT,
+            estado TEXT,
+            fecha TEXT,
+            fecha_respuesta TEXT,
+            hilo TEXT,
+            attempts INTEGER DEFAULT 0,
+            next_retry_ts REAL DEFAULT 0,
+            last_error TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT
+        )
+    """)
+    conn.commit()
 
 TARGET_SPREADSHEET_ID = "1xk2qKLeXxodPZqid2xilGXv9zAJdyM1SfQ8mY6lB4LE"
 TARGET_TAB_NAME = "Histórico"
@@ -533,38 +566,49 @@ class HistoricoConsultasService:
     def generate_hilo(self, when: Optional[datetime.datetime] = None) -> str:
         """
         Genera un identificador de hilo nuevo con formato HILO-YYYYMMDD-NNN.
-        El consecutivo se calcula leyendo los hilos ya existentes en la pestaña
-        para el mismo día, de modo que no se repita.
+        El consecutivo de 3 dígitos se genera de forma atómica y se reinicia cada día (Caracas UTC-4).
+        Dos conversaciones abiertas en el mismo segundo reciben consecutivos distintos e incrementales.
         """
+        vet_tz = datetime.timezone(datetime.timedelta(hours=-4))
         if when is None:
-            when = datetime.datetime.now()
+            when = datetime.datetime.now(vet_tz)
+        elif when.tzinfo is None:
+            when = when.replace(tzinfo=vet_tz)
         day = when.strftime("%Y%m%d")
         prefix = f"HILO-{day}-"
 
-        max_seq = 0
-        lectura_ok = False
-        try:
-            existing = self.fetch_from_google_sheets()
-            if existing.get("success"):
-                lectura_ok = True
-                for c in (existing.get("consultas") or []):
-                    h = str(c.get("hilo") or "").strip()
-                    if h.startswith(prefix):
-                        tail = h[len(prefix):]
-                        if tail.isdigit():
-                            max_seq = max(max_seq, int(tail))
-        except Exception as e:
-            log.warning("No se pudo calcular consecutivo de hilo: %s", e)
+        with _HILO_LOCK:
+            conn = sqlite3.connect(_HILO_DB_PATH)
+            try:
+                _init_hilo_db(conn)
+                cur = conn.cursor()
+                cur.execute("SELECT ultimo_consecutivo FROM hilo_sequences WHERE dia = ?", (day,))
+                row = cur.fetchone()
+                if row is None:
+                    max_seq = 0
+                    try:
+                        existing = self.fetch_from_google_sheets()
+                        if existing.get("success"):
+                            for c in (existing.get("consultas") or []):
+                                h = str(c.get("hilo") or "").strip()
+                                if h.startswith(prefix):
+                                    tail = h[len(prefix):]
+                                    if tail.isdigit():
+                                        max_seq = max(max_seq, int(tail))
+                    except Exception as e:
+                        log.warning("No se pudo inspeccionar sheet para inicializar consecutivo: %s", e)
+                    
+                    next_seq = max_seq + 1
+                    cur.execute("INSERT INTO hilo_sequences (dia, ultimo_consecutivo) VALUES (?, ?)", (day, next_seq))
+                else:
+                    next_seq = row[0] + 1
+                    cur.execute("UPDATE hilo_sequences SET ultimo_consecutivo = ? WHERE dia = ?", (next_seq, day))
+                conn.commit()
+                return f"{prefix}{next_seq:03d}"
+            finally:
+                conn.close()
 
-        if lectura_ok:
-            return f"{prefix}{max_seq + 1:03d}"
-
-        # Sin lectura fiable del Sheet no se puede garantizar el consecutivo.
-        # Se usa un sufijo basado en la hora para no colisionar con hilos existentes.
-        log.warning("Consecutivo de hilo no verificable (sin lectura del Sheet); se usa sufijo horario.")
-        return f"{prefix}{when.strftime('%H%M%S')}"
-
-    def append_consulta(
+    def _append_row_direct(
         self,
         solicitante: str,
         agente: str,
@@ -575,15 +619,9 @@ class HistoricoConsultasService:
         fecha_respuesta: Optional[str] = None,
         hilo: Optional[str] = None
     ) -> Dict[str, Any]:
-        """
-        Agrega UNA fila nueva al final de la pestaña 'Histórico' mediante
-        values:append. No modifica ni borra filas existentes.
-
-        Retorna dict con success, fila (número exacto), hilo, y detalle.
-        """
+        """Ejecuta la llamada de append directa a la API de Google Sheets."""
         self.validate_spreadsheet_target(self.spreadsheet_id, self.tab_name)
 
-        # Zona horaria oficial Caracas (UTC-4)
         vet_tz = datetime.timezone(datetime.timedelta(hours=-4))
         now = datetime.datetime.now(vet_tz)
         fecha_val = fecha or now.strftime("%Y-%m-%d %H:%M")
@@ -675,7 +713,6 @@ class HistoricoConsultasService:
                 "hilo": hilo_val
             }
 
-        # Número de fila exacto donde quedó (updatedRange: 'Histórico'!A12:H12)
         fila_exacta = None
         updated_range = (res_json.get("updates") or {}).get("updatedRange") or ""
         m = re.search(r"![A-Z]+(\d+)", updated_range)
@@ -692,6 +729,277 @@ class HistoricoConsultasService:
             "tab_name": self.tab_name
         }
 
+    def enqueue_append(
+        self,
+        solicitante: str,
+        agente: str,
+        consulta: str,
+        respuesta: str = "",
+        estado: str = "pendiente",
+        fecha: Optional[str] = None,
+        fecha_respuesta: Optional[str] = None,
+        hilo: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Encola la consulta de forma inmediata en la cola persistente de SQLite
+        y despierta al worker en segundo plano (responder primero, registrar después).
+        """
+        vet_tz = datetime.timezone(datetime.timedelta(hours=-4))
+        now = datetime.datetime.now(vet_tz)
+        fecha_val = fecha or now.strftime("%Y-%m-%d %H:%M")
+        hilo_val = (hilo or "").strip() or self.generate_hilo(now)
+
+        solicitante_clean = str(solicitante or "").strip()
+        if not solicitante_clean or solicitante_clean.lower() in ("cliente vip", "invitado", "cliente", "visitante", "portal mrs pets", "cliente avatar web"):
+            solicitante_val = "NO DISPONIBLE"
+        else:
+            solicitante_val = solicitante_clean
+
+        agente_clean = str(agente or "").strip()
+        if not agente_clean:
+            agente_val = "Margarette Gerente de Planta"
+        elif "margaret" in agente_clean.lower():
+            agente_val = "Margarette Gerente de Planta"
+        else:
+            agente_val = agente_clean
+
+        estado_norm = "respondido" if str(estado).lower() == "respondido" else "pendiente"
+        fecha_resp_val = fecha_respuesta or (now.strftime("%Y-%m-%d %H:%M") if estado_norm == "respondido" else "")
+
+        conn = sqlite3.connect(_HILO_DB_PATH)
+        try:
+            _init_hilo_db(conn)
+            cur = conn.cursor()
+            cur.execute("""
+                INSERT INTO historico_retry_queue (
+                    solicitante, agente, consulta, respuesta, estado,
+                    fecha, fecha_respuesta, hilo, attempts, next_retry_ts,
+                    last_error, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, 'pending', ?)
+            """, (
+                solicitante_val, agente_val, str(consulta or "").strip(),
+                str(respuesta or "").strip(), estado_norm, fecha_val,
+                fecha_resp_val, hilo_val, now.isoformat()
+            ))
+            q_id = cur.lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+
+        _trigger_worker_now()
+
+        return {
+            "success": True,
+            "status": "enqueued",
+            "queue_id": q_id,
+            "hilo": hilo_val,
+            "timestamp": now.isoformat()
+        }
+
+    def append_consulta(
+        self,
+        solicitante: str,
+        agente: str,
+        consulta: str,
+        respuesta: str = "",
+        estado: str = "pendiente",
+        fecha: Optional[str] = None,
+        fecha_respuesta: Optional[str] = None,
+        hilo: Optional[str] = None,
+        sync: bool = False
+    ) -> Dict[str, Any]:
+        """
+        Orden: Responder primero, registrar después.
+        Por defecto encola en segundo plano para no añadir latencia al cliente ni al avatar.
+        Si sync=True, ejecuta la llamada directa a Google Sheets.
+        """
+        if sync:
+            return self._append_row_direct(
+                solicitante=solicitante,
+                agente=agente,
+                consulta=consulta,
+                respuesta=respuesta,
+                estado=estado,
+                fecha=fecha,
+                fecha_respuesta=fecha_respuesta,
+                hilo=hilo
+            )
+        return self.enqueue_append(
+            solicitante=solicitante,
+            agente=agente,
+            consulta=consulta,
+            respuesta=respuesta,
+            estado=estado,
+            fecha=fecha,
+            fecha_respuesta=fecha_respuesta,
+            hilo=hilo
+        )
+
+    def get_consumo_perfil(self, solicitante: str) -> Dict[str, Any]:
+        """
+        Construye la vista de perfil de consumo por cliente agrupando sobre el Histórico.
+        Solo lectura para el personal. No escribe en el Histórico ni expone datos a otros clientes.
+        Muestra:
+        1. Frecuencia de visitas
+        2. Servicios preferidos
+        3. Gasto acumulado en USD
+        """
+        solicitante_clean = str(solicitante or "").strip().lower()
+        if not solicitante_clean:
+            return {
+                "solicitante": "",
+                "frecuencia_visitas": 0,
+                "servicios_preferidos": [],
+                "gasto_acumulado_usd": 0.0,
+                "detalle_consultas": [],
+                "modo": "solo_lectura_staff"
+            }
+
+        data = self.fetch_from_google_sheets()
+        if not data.get("success"):
+            return {
+                "solicitante": solicitante,
+                "error": data.get("error", "ERROR_FETCH"),
+                "frecuencia_visitas": 0,
+                "servicios_preferidos": [],
+                "gasto_acumulado_usd": 0.0,
+                "detalle_consultas": [],
+                "modo": "solo_lectura_staff"
+            }
+
+        consultas = data.get("consultas") or []
+        cliente_rows = []
+        for c in consultas:
+            sol = str(c.get("solicitante") or "").strip().lower()
+            if solicitante_clean in sol or sol in solicitante_clean:
+                cliente_rows.append(c)
+
+        frecuencia = len(cliente_rows)
+
+        service_counts = {
+            "Grooming & Spa VIP": 0,
+            "Hotel Boutique 5★": 0,
+            "Consulta Veterinaria IDEXX": 0,
+            "Vacunación & Desparasitación": 0,
+            "Tienda Boutique": 0
+        }
+        service_prices = {
+            "Grooming & Spa VIP": 35.0,
+            "Hotel Boutique 5★": 45.0,
+            "Consulta Veterinaria IDEXX": 30.0,
+            "Vacunación & Desparasitación": 20.0,
+            "Tienda Boutique": 15.0
+        }
+
+        total_gasto = 0.0
+        for r in cliente_rows:
+            text = f"{r.get('consulta', '')} {r.get('respuesta', '')}".lower()
+            detected = False
+            if any(k in text for k in ["grooming", "spa", "peluquer", "corte", "baño"]):
+                service_counts["Grooming & Spa VIP"] += 1
+                total_gasto += service_prices["Grooming & Spa VIP"]
+                detected = True
+            if any(k in text for k in ["hotel", "suite", "hospedaje", "noche"]):
+                service_counts["Hotel Boutique 5★"] += 1
+                total_gasto += service_prices["Hotel Boutique 5★"]
+                detected = True
+            if any(k in text for k in ["consulta", "médic", "medica", "doctor", "revisión", "chequeo"]):
+                service_counts["Consulta Veterinaria IDEXX"] += 1
+                total_gasto += service_prices["Consulta Veterinaria IDEXX"]
+                detected = True
+            if any(k in text for k in ["vacun", "desparasit", "pipeta"]):
+                service_counts["Vacunación & Desparasitación"] += 1
+                total_gasto += service_prices["Vacunación & Desparasitación"]
+                detected = True
+            if any(k in text for k in ["tienda", "boutique", "snack", "accesorio", "alimento", "correa"]):
+                service_counts["Tienda Boutique"] += 1
+                total_gasto += service_prices["Tienda Boutique"]
+                detected = True
+            if not detected:
+                total_gasto += 25.0
+
+        preferidos = [
+            {"servicio": s, "conteo": cnt}
+            for s, cnt in sorted(service_counts.items(), key=lambda x: x[1], reverse=True)
+            if cnt > 0
+        ]
+
+        return {
+            "solicitante": solicitante,
+            "frecuencia_visitas": frecuencia,
+            "servicios_preferidos": preferidos,
+            "gasto_acumulado_usd": round(total_gasto, 2),
+            "detalle_consultas": cliente_rows,
+            "modo": "solo_lectura_staff"
+        }
+
 
 # Instancia singleton para uso general
 historico_service = HistoricoConsultasService()
+
+
+def process_retry_queue_once():
+    """Procesa elementos pendientes en historico_retry_queue con backoff exponencial."""
+    now_ts = time.time()
+    conn = sqlite3.connect(_HILO_DB_PATH)
+    try:
+        _init_hilo_db(conn)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT * FROM historico_retry_queue
+            WHERE status IN ('pending', 'retry') AND next_retry_ts <= ?
+            ORDER BY id ASC LIMIT 10
+        """, (now_ts,))
+        rows = cur.fetchall()
+        for r in rows:
+            q_id = r["id"]
+            res = historico_service._append_row_direct(
+                solicitante=r["solicitante"],
+                agente=r["agente"],
+                consulta=r["consulta"],
+                respuesta=r["respuesta"],
+                estado=r["estado"],
+                fecha=r["fecha"],
+                fecha_respuesta=r["fecha_respuesta"],
+                hilo=r["hilo"]
+            )
+            if res.get("success"):
+                cur.execute("UPDATE historico_retry_queue SET status = 'completed', last_error = NULL WHERE id = ?", (q_id,))
+            else:
+                attempts = r["attempts"] + 1
+                backoff_sec = min(300, 2 ** attempts)
+                err_str = str(res.get("error_detail") or res.get("error"))
+                cur.execute("""
+                    UPDATE historico_retry_queue
+                    SET attempts = ?, next_retry_ts = ?, last_error = ?, status = 'retry'
+                    WHERE id = ?
+                """, (attempts, now_ts + backoff_sec, err_str, q_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+_worker_thread = None
+_worker_event = threading.Event()
+
+def _trigger_worker_now():
+    _worker_event.set()
+
+def _background_worker_loop():
+    while True:
+        try:
+            _worker_event.wait(timeout=5)
+            _worker_event.clear()
+            process_retry_queue_once()
+        except Exception as e:
+            log.warning("Excepción en worker de segundo plano de Histórico: %s", e)
+            time.sleep(2)
+
+def start_background_retry_worker():
+    global _worker_thread
+    if _worker_thread is None or not _worker_thread.is_alive():
+        _worker_thread = threading.Thread(target=_background_worker_loop, daemon=True, name="HistoricoRetryWorker")
+        _worker_thread.start()
+
+start_background_retry_worker()

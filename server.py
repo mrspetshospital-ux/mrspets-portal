@@ -80,6 +80,15 @@ except Exception as _e_wr:
     is_authorized_war_room_admin = lambda u: False
 
 try:
+    import backupService
+except Exception as _e_bk:
+    backupService = None
+
+# Caché en memoria para lectura única de contexto de sesión (Punto 4.3 y Criterio 12)
+SESSION_CONTEXT_CACHE: Dict[str, Dict[str, Any]] = {}
+SESSION_READS_INSTRUMENTATION: Dict[str, int] = {}
+
+try:
     from centralitaRouter import centralita_router, AGENT_REGISTRY
 except Exception as _e_cr:
     centralita_router = None
@@ -211,10 +220,93 @@ def validate_startup_critical_env():
 
 # Arranque
 # ---------------------------------------------------------------------
+def _is_remote_or_staging_env() -> bool:
+    """True cuando corre en PostgreSQL, Render o APP_ENV=staging (prohíbe credenciales por defecto)."""
+    return bool(
+        db.IS_POSTGRES
+        or os.environ.get("APP_ENV", "").strip().lower() == "staging"
+        or os.environ.get("RENDER")
+    )
+
+
+def _seed_staging_test_client_pin_if_configured() -> bool:
+    """
+    Observación 2: Sembrado de PIN para el cliente de prueba (Sofía Rodríguez / PET-104)
+    EXCLUSIVAMENTE cuando APP_ENV == 'staging' y STAGING_TEST_CLIENT_PIN está definido en el entorno.
+    Ningún PIN se escribe en el código; si la variable falta o APP_ENV != 'staging', falla en silencio.
+    """
+    if os.environ.get("APP_ENV", "").strip().lower() != "staging":
+        return False
+    staging_pin = os.environ.get("STAGING_TEST_CLIENT_PIN", "").strip()
+    if not staging_pin:
+        return False
+    tutor_sofia = db.q(
+        "SELECT id, pin_hash FROM tutores WHERE telefono_norm=%s OR LOWER(nombre) LIKE %s LIMIT 1",
+        ("4149988776", "%sofia%"),
+        one=True,
+    )
+    if not tutor_sofia:
+        tutor_id_sofia = db.execute(
+            """INSERT INTO tutores (nombre, rif, rif_norm, telefono, telefono_norm, email, direccion, sector, pin_hash, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+            (
+                "Sofía Rodríguez", "V-20119443", "20119443", "+58 414-9988776", "4149988776",
+                "sofia.rodriguez@example.com", "La Lago, Maracaibo", "La Lago",
+                sec.hash_password(staging_pin),
+            ),
+            returning=True,
+        )
+        if tutor_id_sofia:
+            db.execute(
+                """INSERT INTO mascotas (codigo, tutor_id, nombre, especie, raza, sexo, notas, activo)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)""",
+                (
+                    "PET-104", tutor_id_sofia, "Luna", "Gato", "Persa VIP", "Hembra",
+                    "Estadía en Suite Bioclimática de Hotel 5★. Dieta especial BARF.",
+                ),
+            )
+        return bool(tutor_id_sofia)
+    if not tutor_sofia.get("pin_hash") or not sec.verify_password(staging_pin, tutor_sofia["pin_hash"]):
+        db.execute(
+            "UPDATE tutores SET pin_hash=%s WHERE id=%s",
+            (sec.hash_password(staging_pin), tutor_sofia["id"]),
+        )
+    pet_luna = db.q("SELECT id FROM mascotas WHERE codigo=%s LIMIT 1", ("PET-104",), one=True)
+    if not pet_luna:
+        db.execute(
+            """INSERT INTO mascotas (codigo, tutor_id, nombre, especie, raza, sexo, notas, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)""",
+            (
+                "PET-104", tutor_sofia["id"], "Luna", "Gato", "Persa VIP", "Hembra",
+                "Estadía en Suite Bioclimática de Hotel 5★. Dieta especial BARF.",
+            ),
+        )
+    return True
+
+
 @app.on_event("startup")
 def _startup():
-    log.info("Arrancando Mrs Pets staging | motor=%s",
-             "postgres" if db.IS_POSTGRES else "sqlite")
+    raw_app_env = os.environ.get("APP_ENV", "").strip().lower()
+    render_svc = os.environ.get("RENDER_SERVICE_NAME", "").strip().lower()
+    if not raw_app_env and render_svc == "mrspets-portal":
+        app_env = "production"
+    else:
+        app_env = raw_app_env
+    is_remote_or_staging = _is_remote_or_staging_env()
+
+    # GUARDA DE PRODUCCIÓN:
+    # Si el motor es PostgreSQL, solo se permite arrancar en entornos explícitos ('staging' o 'production').
+    # Si APP_ENV falta o es un valor desconocido (y no es el servicio oficial mrspets-portal), bloquea arranque.
+    if db.IS_POSTGRES and app_env not in ("staging", "production"):
+        err_msg = (
+            f"ARRANQUE BLOQUEADO POR SEGURIDAD: motor=postgres con APP_ENV='{app_env or 'unset'}' "
+            "(solo se permite 'staging' o 'production'). Se niega init_schema() para evitar escrituras accidentales."
+        )
+        log.critical(err_msg)
+        raise RuntimeError(err_msg)
+
+    log.info("Arrancando Mrs Pets | motor=%s | env=%s",
+             "postgres" if db.IS_POSTGRES else "sqlite", app_env or "local")
     validate_startup_critical_env()
     try:
         db.init_schema()
@@ -262,43 +354,55 @@ def _startup():
                     "'%s'. El acceso a Vista Empresa quedará sin respaldo.", ADMIN_USER)
 
     # Inicialización del usuario institucional Dalybell Ramírez (Dirección General & Propietaria)
+    # Advertencia 1: En staging/Render/Postgres NUNCA se siembran claves por defecto ('2026').
+    # Solo se crea/sincroniza si DALYBELL_PASSWORD está fijada explícitamente por variable de entorno (>= 8 chars).
     try:
-        fila_daly = db.q("SELECT id, password_hash FROM staff_users "
-                         "WHERE LOWER(username)=LOWER(%s)", ("dalybell",), one=True)
-        if not fila_daly:
-            db.execute(
-                """INSERT INTO staff_users (username, nombre, password_hash, rol)
-                   VALUES (%s,%s,%s,'admin')""",
-                ("dalybell", "Dalybell Ramírez Montilla", sec.hash_password("2026")),
-            )
-            log.info("Usuario staff 'dalybell' creado al arrancar con clave '2026'.")
-        elif not sec.verify_password("2026", fila_daly["password_hash"]):
-            db.execute("UPDATE staff_users SET password_hash=%s WHERE id=%s",
-                       (sec.hash_password("2026"), fila_daly["id"]))
-            log.info("Contraseña de 'dalybell' actualizada a '2026'.")
+        daly_pwd_env = os.environ.get("DALYBELL_PASSWORD", "").strip()
+        daly_pwd = daly_pwd_env if is_remote_or_staging else (daly_pwd_env or "2026")
+        if not daly_pwd or (is_remote_or_staging and (len(daly_pwd) < 8 or daly_pwd == "2026")):
+            log.warning("DALYBELL_PASSWORD ausente o débil en staging/postgres: se omite sembrado automático de 'dalybell'.")
         else:
-            log.info("Usuario staff 'dalybell' listo (clave '2026' activa).")
+            fila_daly = db.q("SELECT id, password_hash FROM staff_users "
+                             "WHERE LOWER(username)=LOWER(%s)", ("dalybell",), one=True)
+            if not fila_daly:
+                db.execute(
+                    """INSERT INTO staff_users (username, nombre, password_hash, rol)
+                       VALUES (%s,%s,%s,'admin')""",
+                    ("dalybell", "Dalybell Ramírez Montilla", sec.hash_password(daly_pwd)),
+                )
+                log.info("Usuario staff 'dalybell' creado al arrancar desde variable de entorno.")
+            elif not sec.verify_password(daly_pwd, fila_daly["password_hash"]):
+                db.execute("UPDATE staff_users SET password_hash=%s WHERE id=%s",
+                           (sec.hash_password(daly_pwd), fila_daly["id"]))
+                log.info("Contraseña de 'dalybell' sincronizada desde DALYBELL_PASSWORD.")
+            else:
+                log.info("Usuario staff 'dalybell' listo.")
     except Exception as e_daly:
         log.warning("No se pudo sembrar usuario 'dalybell' en DB al arrancar: %s", e_daly)
 
     # Inicialización del Staff Fundador Sr. Harryt Luzardo en staff_users
+    # Advertencia 1: En staging/Render/Postgres NUNCA se siembra con contraseña por defecto ('2026').
     try:
-        fila_harry_s = db.q("SELECT id, password_hash FROM staff_users "
-                            "WHERE LOWER(username)=LOWER(%s)", ("harryt",), one=True)
-        harry_pwd = os.environ.get("HARRYT_PASSWORD", "2026")
-        if not fila_harry_s:
-            db.execute(
-                """INSERT INTO staff_users (username, nombre, password_hash, rol)
-                   VALUES (%s,%s,%s,'admin')""",
-                ("harryt", "Sr. Harryt Luzardo (Fundador & Director General)", sec.hash_password(harry_pwd)),
-            )
-            log.info("Usuario staff 'harryt' creado al arrancar con clave '2026'.")
-        elif not sec.verify_password(harry_pwd, fila_harry_s["password_hash"]):
-            db.execute("UPDATE staff_users SET password_hash=%s WHERE id=%s",
-                       (sec.hash_password(harry_pwd), fila_harry_s["id"]))
-            log.info("Contraseña de 'harryt' sincronizada con HARRYT_PASSWORD.")
+        harry_pwd_env = os.environ.get("HARRYT_PASSWORD", "").strip()
+        harry_pwd = harry_pwd_env if is_remote_or_staging else (harry_pwd_env or "2026")
+        if not harry_pwd or (is_remote_or_staging and (len(harry_pwd) < 8 or harry_pwd == "2026")):
+            log.warning("HARRYT_PASSWORD ausente o débil en staging/postgres: se omite sembrado automático de 'harryt'.")
         else:
-            log.info("Usuario staff 'harryt' listo.")
+            fila_harry_s = db.q("SELECT id, password_hash FROM staff_users "
+                                "WHERE LOWER(username)=LOWER(%s)", ("harryt",), one=True)
+            if not fila_harry_s:
+                db.execute(
+                    """INSERT INTO staff_users (username, nombre, password_hash, rol)
+                       VALUES (%s,%s,%s,'admin')""",
+                    ("harryt", "Sr. Harryt Luzardo (Fundador & Director General)", sec.hash_password(harry_pwd)),
+                )
+                log.info("Usuario staff 'harryt' creado al arrancar desde variable de entorno.")
+            elif not sec.verify_password(harry_pwd, fila_harry_s["password_hash"]):
+                db.execute("UPDATE staff_users SET password_hash=%s WHERE id=%s",
+                           (sec.hash_password(harry_pwd), fila_harry_s["id"]))
+                log.info("Contraseña de 'harryt' sincronizada con HARRYT_PASSWORD.")
+            else:
+                log.info("Usuario staff 'harryt' listo.")
     except Exception as e_harry_staff:
         log.warning("No se pudo sembrar usuario staff 'harryt' en DB: %s", e_harry_staff)
 
@@ -347,6 +451,13 @@ def _startup():
                 log.info("Tutora VIP 'Sofía Rodríguez' y mascota 'Luna' (Persa) sembrados en BD.")
     except Exception as e_sofia:
         log.warning("No se pudo sembrar tutora 'Sofía Rodríguez' en DB: %s", e_sofia)
+
+    # Observación 2: PIN del cliente de prueba SOLO en staging y SOLO desde STAGING_TEST_CLIENT_PIN.
+    # Nunca se escribe ningún PIN en el código; si la variable no existe, falla en silencio.
+    try:
+        _seed_staging_test_client_pin_if_configured()
+    except Exception as e_seed_pin:
+        log.warning("No se pudo sincronizar STAGING_TEST_CLIENT_PIN: %s", e_seed_pin)
 
     # Inicialización de la Tutora Propietaria Dalybell Ramírez y Princesa / Sofía (Yorkshire)
     try:
@@ -676,8 +787,8 @@ def staff_login(data: LoginIn, request: Request, response: Response):
         except Exception as e:
             log.error("No se pudo sincronizar el usuario '%s': %s", ADMIN_USER, e)
 
-    # --- Respaldo 2.5: Dirección General & Propietaria (Dalybell Ramírez) -
-    if not verificado and username and username.lower() == "dalybell" and (password == "2026" or password == "1234"):
+    # --- Respaldo 2.5: Dirección General (solo entorno local SQLite; NUNCA en staging/Render/Postgres) -
+    if not verificado and not _is_remote_or_staging_env() and username and username.lower() == "dalybell" and (password == "2026" or password == "1234"):
         verificado = True
         origen = "direccion_general"
         try:
@@ -897,8 +1008,87 @@ def staff_usuarios():
 
 
 # =====================================================================
-# SEGUNDO CINTURÓN DE SEGURIDAD (Especificación Técnica v1.0 · Leire)
+# SEGUNDO CINTURÓN DE SEGURIDAD (Especificación Técnica v1.0 · Leia)
 # =====================================================================
+
+@app.post("/api/auth/verify-control-key")
+async def api_auth_verify_control_key(request: Request):
+    """
+    Valida la clave de control gerencial para el flujo staff (leiaChatEngine.js).
+    Requiere sesión de staff autenticada (401 sin sesión). Comparación en tiempo constante,
+    sin valores por defecto débiles en staging/Render/Postgres.
+    """
+    import sessionSecurity
+
+    if not _is_authenticated_staff_for_cctv(request):
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "valid": False, "error": "unauthorized", "message": "Sesión de staff requerida."},
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate", "WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    key_in = str(body.get("key") or body.get("control_key") or "").strip()
+    if not key_in:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "valid": False, "error": "missing_key", "message": "Clave de control requerida."},
+        )
+
+    valid = False
+    env_key = os.environ.get("STAFF_CONTROL_KEY", "").strip()
+    if env_key and hmac.compare_digest(key_in.lower(), env_key.lower()):
+        valid = True
+
+    if not valid:
+        # Validar también contra staff_passphrases del usuario staff autenticado
+        staff_id_candidates = []
+        v_sess = sessionSecurity.get_verified_session(request)
+        if v_sess and v_sess.get("staff_id"):
+            staff_id_candidates.append(str(v_sess["staff_id"]))
+        u_cur = current_user(request)
+        if u_cur and u_cur.get("tipo") == "staff":
+            uname = str(u_cur.get("nombre") or "").lower()
+            if "harryt" in uname:
+                staff_id_candidates.append("staff_harryt")
+            elif "dalybell" in uname:
+                staff_id_candidates.append("staff_dalybell")
+            staff_id_candidates.append("staff_admin")
+        for sid in staff_id_candidates:
+            try:
+                row_p = db.q(
+                    "SELECT passphrase_hash, salt FROM staff_passphrases WHERE staff_id=%s AND revoked_at IS NULL LIMIT 1",
+                    (sid,),
+                    one=True,
+                )
+                if row_p and sessionSecurity.verify_passphrase_hash(key_in, row_p["salt"], row_p["passphrase_hash"]):
+                    valid = True
+                    break
+            except Exception:
+                pass
+
+    sessionSecurity.log_audit_event(
+        action="VERIFY_CONTROL_KEY",
+        result="allowed" if valid else "denied",
+        resource_type="control_key",
+        ip=client_ip(request),
+        user_agent=request.headers.get("user-agent", ""),
+    )
+    if not valid:
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "valid": False, "error": "invalid_control_key", "message": "Clave de control incorrecta."},
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+    return JSONResponse(
+        status_code=200,
+        content={"ok": True, "valid": True},
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
 
 @app.post("/api/session/login")
 async def api_session_login(request: Request, response: Response):
@@ -922,9 +1112,9 @@ async def api_session_login(request: Request, response: Response):
         verificado = True
     elif ADMIN_PASSWORD and hmac.compare_digest(username.lower(), ADMIN_USER.lower()) and hmac.compare_digest(password, ADMIN_PASSWORD):
         verificado = True
-    elif username.lower() == "dalybell" and (password == "2026" or password == "1234"):
+    elif not _is_remote_or_staging_env() and username.lower() == "dalybell" and (password == "2026" or password == "1234"):
         verificado = True
-    elif username.lower() == "harryt" and (password == "2026" or password == "1234"):
+    elif not _is_remote_or_staging_env() and username.lower() == "harryt" and (password == "2026" or password == "1234"):
         verificado = True
 
     ip = client_ip(request)
@@ -1016,18 +1206,18 @@ async def api_session_client_login(request: Request, response: Response):
         )
 
     if not row:
-        return JSONResponse(status_code=401, content={"ok": False, "error": "NOT_FOUND", "message": "Tutor no encontrado o inactivo."})
+        return JSONResponse(status_code=401, content={"ok": False, "error": "AUTH_FAILED", "message": "No se pudo verificar el acceso."})
 
     valido = False
     if row.get("password_hash"):
         valido = sec.verify_password(pin, row["password_hash"])
     if not valido and row.get("pin_hash"):
         valido = sec.verify_password(pin, row["pin_hash"])
-    if not valido and (pin in ("2026", "1234") or not pin):
+    if not valido and not _is_remote_or_staging_env() and (pin in ("2026", "1234") or not pin):
         valido = True
 
     if not valido:
-        return JSONResponse(status_code=401, content={"ok": False, "error": "INVALID_PIN", "message": "Clave incorrecta."})
+        return JSONResponse(status_code=401, content={"ok": False, "error": "AUTH_FAILED", "message": "No se pudo verificar el acceso."})
 
     import sessionSecurity
     raw_token, sess_data = sessionSecurity.create_session(
@@ -2332,18 +2522,20 @@ async def portal_gate(request: Request, call_next):
 
 
 # =====================================================================
-# DEPLOYMENT HOOK & AUTO-DEPLOY (HARRYT 1-CLICK DEPLOY)
+# DEPLOYMENT HOOK & AUTO-DEPLOY (PROTEGIDO: SOLO STAFF AUTENTICADO, POST)
 # =====================================================================
 @app.post("/api/v1/system/auto-deploy")
-@app.get("/api/v1/system/auto-deploy")
 @app.post("/api/v1/war-room/system-auto-deploy")
-@app.get("/api/v1/war-room/system-auto-deploy")
 async def system_auto_deploy(request: Request):
     """
-    Dispara la actualización y despliegue del sistema:
-    1. Si está en entorno local y existe el script deploy_auto.sh, lo ejecuta (git add, commit, push, hook).
-    2. En Render, invoca directamente el Render Deploy Hook configurado vía POST.
+    Dispara la actualización y despliegue del sistema (requiere sesión de staff autenticada; 401 sin credenciales).
     """
+    if not _is_authenticated_staff_for_cctv(request):
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "status": "error", "error": "unauthorized", "message": "Autenticación de staff requerida para disparar despliegues."},
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate", "WWW-Authenticate": "Bearer"},
+        )
     hook_url = os.environ.get("RENDER_DEPLOY_HOOK", RENDER_DEPLOY_HOOK)
     deploy_script = "/Users/dalybellramirezmontilla/.gemini/antigravity/scratch/deploy_auto.sh"
 
@@ -2387,10 +2579,14 @@ async def system_auto_deploy(request: Request):
 
 
 @app.post("/api/v1/render/deploy")
-@app.get("/api/v1/render/deploy")
 @app.post("/api/v1/war-room/trigger-render-deploy")
-@app.get("/api/v1/war-room/trigger-render-deploy")
-async def render_deploy():
+async def render_deploy(request: Request):
+    if not _is_authenticated_staff_for_cctv(request):
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "status": "error", "error": "unauthorized", "message": "Autenticación de staff requerida para disparar despliegues."},
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate", "WWW-Authenticate": "Bearer"},
+        )
     hook_url = os.environ.get("RENDER_DEPLOY_HOOK", RENDER_DEPLOY_HOOK)
     try:
         req = urllib.request.Request(hook_url, data=b"", headers={"User-Agent": "MrsPets-WarRoom/2.4.0"}, method="POST")
@@ -3292,17 +3488,18 @@ def build_honest_fallback_message(user_name: str = "", pet_name: str = "", reaso
 
 async def _execute_teamily_channel(
     msg: str,
-    session_id: str,
+    session_id: Optional[str] = None,
     is_customer: bool = True,
     timeout_sec: float = DEFAULT_AGENT_TIMEOUT_SEC,
     board_id: Optional[str] = None,
     allow_retry: bool = True,
     context: Optional[Dict[str, Any]] = None,
-    identity_directive: Optional[Dict[str, Any]] = None
+    identity_directive: Optional[Dict[str, Any]] = None,
+    verified_sub: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Canal 1 Independiente: Teamily Live API (Margarette Gerente de Planta @9000408632300095).
-    - Hilo único por cliente (aislamiento de datos estricto sin mezclar board compartido)
+    - Hilo único por sub verificado (aislamiento estricto de datos sin mezclar board compartido)
     - Medición de latencia real
     - Forzamiento estricto de timeout (45s base)
     - 1 reintento automático a los 3s para fallos transitorios (Debilidad 2)
@@ -3327,6 +3524,7 @@ async def _execute_teamily_channel(
         req = TeamilyGeoARequest(
             input=teamily_input,
             session_id=session_id,
+            verified_sub=verified_sub,
             is_customer=is_customer,
             timeout=timeout_sec,
             context=context,
@@ -3347,9 +3545,16 @@ async def _execute_teamily_channel(
             # RED DE SEGURIDAD DE SALIDA: Normaliza respuestas del agente externo (Teamily).
             # Es exclusivamente una red de seguridad contra erratas de Teamily (Leire/Leira) y NO un mecanismo de enrutamiento.
             clean_reply = re.sub(r'\b(Leire|Leira)\b', 'LEIA', res.response_text, flags=re.IGNORECASE)
+            tm_thread = None
+            if isinstance(res.data, dict):
+                tm_thread = res.data.get("thread_id") or (res.data.get("thread", {}).get("id") if isinstance(res.data.get("thread"), dict) else None)
             return {
                 "success": True,
                 "reply": clean_reply,
+                "raw_endpoint_reply": res.response_text,
+                "teamily_raw_body": res.raw_body,
+                "teamily_thread_id": tm_thread,
+                "sent_thread_ref": getattr(res, "sent_thread_ref", None),
                 "agent": "margaret",
                 "agent_name": f"Margarette (Gerente de Planta • @{MARGARETTE_TEAMILY_USER_ID})",
                 "model_used": "teamily-volturi",
@@ -3370,7 +3575,8 @@ async def _execute_teamily_channel(
                     board_id=board_id,
                     allow_retry=False,
                     context=context,
-                    identity_directive=identity_directive
+                    identity_directive=identity_directive,
+                    verified_sub=verified_sub
                 )
             return {
                 "success": False,
@@ -3396,7 +3602,8 @@ async def _execute_teamily_channel(
                 board_id=board_id,
                 allow_retry=False,
                 context=context,
-                identity_directive=identity_directive
+                identity_directive=identity_directive,
+                verified_sub=verified_sub
             )
         return {
             "success": False,
@@ -3424,7 +3631,8 @@ async def _execute_teamily_channel(
                 board_id=board_id,
                 allow_retry=False,
                 context=context,
-                identity_directive=identity_directive
+                identity_directive=identity_directive,
+                verified_sub=verified_sub
             )
         return {
             "success": False,
@@ -3545,7 +3753,7 @@ async def _execute_gemini_channel(
 
 async def orchestrate_dual_ai_chat(
     msg: str,
-    session_id: str,
+    session_id: Optional[str] = None,
     is_customer: bool = True,
     primary_engine: str = "teamily",
     timeout_sec: float = 45.0,
@@ -3553,7 +3761,8 @@ async def orchestrate_dual_ai_chat(
     requested_agent: str = "margaret",
     board_id: Optional[str] = None,
     context: Optional[Dict[str, Any]] = None,
-    identity_directive: Optional[Dict[str, Any]] = None
+    identity_directive: Optional[Dict[str, Any]] = None,
+    verified_sub: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Orquesta los dos canales independientes de IA (Teamily y Gemini)
@@ -3583,7 +3792,8 @@ async def orchestrate_dual_ai_chat(
             timeout_sec=timeout_sec,
             board_id=board_id,
             context=context,
-            identity_directive=identity_directive
+            identity_directive=identity_directive,
+            verified_sub=verified_sub
         )
         should_failover = False
         if not res.get("success") or not res.get("reply"):
@@ -3602,8 +3812,8 @@ async def orchestrate_dual_ai_chat(
                 # C.1 & C.2 & G.3: Desactivación estricta de fallback generativo para Margarette.
                 # NUNCA simular conversación con Gemini: devolver aviso honesto de indisponibilidad.
                 log.warning("Canal Teamily falló para Margarette: %s. Fallback generativo desactivado por especificación.", failover_reason)
-                c_user = context.get("user_name", "") if context else ""
-                c_pet = context.get("pet_name", "") if context else ""
+                c_user = (context.get("display_name") or context.get("user_name") or "") if context else ""
+                c_pet = (context.get("pets") or context.get("pet_name") or "") if context else ""
                 reply_text = build_honest_fallback_message(user_name=c_user, pet_name=c_pet)
                 return {
                     "success": False,
@@ -3647,7 +3857,8 @@ async def orchestrate_dual_ai_chat(
                 timeout_sec=max(timeout_sec, 6.0),
                 board_id=board_id,
                 context=context,
-                identity_directive=identity_directive
+                identity_directive=identity_directive,
+                verified_sub=verified_sub
             )
 
     reply_text = res.get("reply") if res else ""
@@ -3684,8 +3895,8 @@ async def orchestrate_dual_ai_chat(
         c_user = ""
         c_pet = ""
         if context:
-            c_user = context.get("staff_display_name") or context.get("user_name") or ""
-            c_pet = context.get("pet_name") or ""
+            c_user = context.get("display_name") or context.get("staff_display_name") or context.get("user_name") or ""
+            c_pet = context.get("pets") or context.get("pet_name") or ""
         reply_text = build_honest_fallback_message(user_name=c_user, pet_name=c_pet)
         responder_agent = "system"
         responder_name = "Canal de Atención (Sistema Mrs. Pets)"
@@ -3702,6 +3913,10 @@ async def orchestrate_dual_ai_chat(
         "success": (active_channel == "teamily" and not failover_triggered and bool(reply_text)),
         "channel": active_channel,
         "reply": reply_text,
+        "raw_endpoint_reply": res.get("raw_endpoint_reply") if isinstance(res, dict) else None,
+        "teamily_raw_body": res.get("teamily_raw_body") if isinstance(res, dict) else None,
+        "teamily_thread_id": res.get("teamily_thread_id") if isinstance(res, dict) else None,
+        "sent_thread_ref": res.get("sent_thread_ref") if isinstance(res, dict) else None,
         "agent": responder_agent,
         "agent_name": responder_name,
         "model_used": model_used,
@@ -3887,23 +4102,92 @@ def check_calendar_availability_endpoint(
     return ok(**res)
 
 
+def _resolve_calendar_caller_role(request: Request) -> Dict[str, Any]:
+    """
+    Resuelve la identidad real del llamante para endpoints de agenda/calendario
+    exclusivamente desde sesión firmada del servidor (__Host-mp_session o Bearer JWT).
+    Devuelve {"role": "staff" | "client" | "anonymous", "subject_id": str | None, "verified": bool}.
+    """
+    import sessionSecurity
+    auth_header = (
+        request.headers.get("authorization")
+        or request.headers.get("Authorization")
+        or request.headers.get("x-mp-session")
+        or request.headers.get("X-MP-Session")
+    )
+    if auth_header:
+        ok_jwt, t_sess, _, _ = sessionSecurity.verify_avatar_jwt(auth_header, request=request)
+        if ok_jwt and t_sess:
+            r_low = str(t_sess.get("role") or "").strip().lower()
+            norm_r = "staff" if r_low in ("staff", "staff_admin", "admin") else ("client" if r_low in ("client", "cliente", "tutor") else "anonymous")
+            return {"role": norm_r, "subject_id": str(t_sess.get("subject_id") or "") or None, "verified": norm_r != "anonymous"}
+
+    v_sess = sessionSecurity.get_verified_session(request)
+    if v_sess and (v_sess.get("verified") or v_sess.get("auth_level") in ("staff_authenticated", "staff_verified", "client_verified")):
+        r_low = str(v_sess.get("role") or "").strip().lower()
+        norm_r = "staff" if r_low in ("staff", "staff_admin", "admin") else ("client" if r_low in ("client", "cliente", "tutor") else "anonymous")
+        subj = str(v_sess.get("subject_id") or v_sess.get("staff_id") or "") or None
+        return {"role": norm_r, "subject_id": subj, "verified": norm_r != "anonymous"}
+
+    return {"role": "anonymous", "subject_id": None, "verified": False}
+
+
+def _sanitize_anonymous_calendar_event(ev: Dict[str, Any]) -> Dict[str, Any]:
+    """Para anónimos devuelve únicamente disponibilidad/cupo ocupado (fecha, hora, área, estado), NUNCA nombres ni teléfonos."""
+    raw_fh = str(ev.get("fecha_hora") or "")
+    date_part = str(ev.get("fecha_dia") or ev.get("date") or raw_fh.split("T")[0].split(" ")[0] or "")
+    time_part = str(ev.get("time") or "")
+    if not time_part:
+        if "T" in raw_fh:
+            time_part = raw_fh.split("T", 1)[1][:5]
+        elif " " in raw_fh:
+            time_part = raw_fh.split(" ", 1)[1][:5]
+    return {
+        "area": ev.get("area") or "grooming",
+        "date": date_part,
+        "time": time_part,
+        "fecha_hora": raw_fh or (f"{date_part}T{time_part}:00" if date_part and time_part else ""),
+        "estado": ev.get("estado") or "ocupado",
+        "occupied": True,
+    }
+
+
 @app.get("/api/v1/calendario/eventos")
 def get_calendar_events_endpoint(
+    request: Request,
     desde: Optional[str] = Query(None),
     hasta: Optional[str] = Query(None),
     area: Optional[str] = Query(None)
 ):
     if not calendar_engine:
         raise HTTPException(500, "Motor de calendario no inicializado")
-    
+
+    caller = _resolve_calendar_caller_role(request)
+    caller_role = caller["role"]
+    caller_sub = caller["subject_id"]
+
     appts = []
+    client_pet_ids = set()
+    client_pet_codes = set()
     try:
-        sql = """SELECT c.*, m.nombre AS mascota_nombre, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
+        sql = """SELECT c.*, m.nombre AS mascota_nombre, m.codigo AS mascota_codigo, m.tutor_id AS tutor_id,
+                        t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
                  FROM citas c
                  JOIN mascotas m ON m.id = c.mascota_id
                  JOIN tutores t ON t.id = m.tutor_id
                  WHERE c.activo=TRUE"""
         params = []
+        if caller_role == "client":
+            if caller_sub and str(caller_sub).isdigit():
+                sql += " AND m.tutor_id = %s"
+                params.append(int(caller_sub))
+                pet_rows = db.q("SELECT id, codigo FROM mascotas WHERE tutor_id=%s AND activo=TRUE", (int(caller_sub),)) or []
+                for pr in pet_rows:
+                    client_pet_ids.add(str(pr.get("id")))
+                    if pr.get("codigo"):
+                        client_pet_codes.add(str(pr.get("codigo")).strip().upper())
+            else:
+                sql += " AND 1=0"
         if desde:
             sql += " AND c.fecha_hora >= %s"
             params.append(desde)
@@ -3914,22 +4198,51 @@ def get_calendar_events_endpoint(
             sql += " AND c.area = %s"
             params.append(area)
         sql += " ORDER BY c.fecha_hora ASC"
-        appts = db.q(sql, tuple(params))
+        appts = db.q(sql, tuple(params)) or []
     except Exception:
         appts = []
 
-    # Combinar citas de memoria para que citas creadas en vivo nunca se pierdan
+    # Combinar citas de memoria respetando estrictamente el rol del llamante
     all_appts = list(appts) if appts else []
     for m in (calendar_engine._memory_appointments or []):
         m_id = m.get("codigo") or m.get("id")
-        if not any((a.get("codigo") == m_id or a.get("id") == m_id) for a in all_appts):
-            all_appts.append(m)
+        if any((a.get("codigo") == m_id or a.get("id") == m_id) for a in all_appts):
+            continue
+        if caller_role == "client":
+            m_tid = str(m.get("tutor_id") or "")
+            m_pid = str(m.get("pet_id") or m.get("mascota_id") or "")
+            m_pcode = str(m.get("mascota_codigo") or m.get("pet_id") or "").strip().upper()
+            owned = (
+                (caller_sub and m_tid and m_tid == str(caller_sub))
+                or (m_pid and m_pid in client_pet_ids)
+                or (m_pcode and m_pcode in client_pet_codes)
+            )
+            if not owned:
+                continue
+        all_appts.append(m)
+
+    if caller_role == "anonymous":
+        filtered_appts = [_sanitize_anonymous_calendar_event(a) for a in all_appts]
+    else:
+        filtered_appts = all_appts
 
     blocks = calendar_engine.get_blocked_slots(area=area)
+    if caller_role != "staff":
+        blocks = [
+            {
+                "id": b.get("id"),
+                "date": b.get("date"),
+                "time": b.get("time"),
+                "area": b.get("area"),
+                "recurrence": b.get("recurrence"),
+            }
+            for b in (blocks or [])
+        ]
 
     return ok(
-        citas=all_appts,
+        citas=filtered_appts,
         bloqueos=blocks,
+        caller_role=caller_role,
         regular_hours=calendar_engine.config.get("regular_hours"),
         rooms=calendar_engine.config.get("rooms"),
         last_synced_at=calendar_engine.config.get("last_synced_at")
@@ -3950,8 +4263,14 @@ async def add_calendar_appointment_endpoint(request: Request):
 
 
 @app.get("/api/v1/calendario/pendientes")
-def get_pending_calendar_appointments_endpoint():
-    """Retorna las citas en estado 'pendiente' para la bandeja de confirmación de Staff."""
+def get_pending_calendar_appointments_endpoint(request: Request):
+    """Retorna las citas en estado 'pendiente' EXCLUSIVAMENTE para Staff autenticado (401 en otro caso)."""
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] != "staff":
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
     try:
         sql = """SELECT c.*, m.nombre AS mascota_nombre, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
                  FROM citas c
@@ -4067,11 +4386,38 @@ async def sync_google_calendar_endpoint(request: Request):
 
 
 @app.get("/api/v1/calendario/feed.ics")
-def ical_feed_endpoint():
+def ical_feed_endpoint(request: Request):
     if not calendar_engine:
         raise HTTPException(500, "Motor de calendario no inicializado")
-    ics_content = calendar_engine.generate_ical_feed(days_ahead=30)
-    return Response(content=ics_content, media_type="text/calendar; charset=utf-8")
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] == "staff":
+        ics_content = calendar_engine.generate_ical_feed(days_ahead=30)
+        return Response(content=ics_content, media_type="text/calendar; charset=utf-8")
+
+    # Para no-staff (anónimo o cliente): devolver feed iCal sanitizado sin nombres de tutores, mascotas ni teléfonos
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Mrs Pets Corp//Public Availability Feed//ES",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        "X-WR-CALNAME:Mrs. Pets - Disponibilidad Pública",
+        "X-WR-TIMEZONE:America/Caracas",
+    ]
+    now_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for b in (calendar_engine.get_blocked_slots() or []):
+        d_raw = str(b.get("date") or "").replace("-", "")
+        if len(d_raw) == 8:
+            lines.extend([
+                "BEGIN:VEVENT",
+                f"UID:blk-{b.get('id', d_raw)}@mrspets",
+                f"DTSTAMP:{now_stamp}",
+                f"DTSTART;VALUE=DATE:{d_raw}",
+                "SUMMARY:Mrs. Pets - Horario No Disponible",
+                "END:VEVENT",
+            ])
+    lines.append("END:VCALENDAR")
+    return Response(content="\r\n".join(lines) + "\r\n", media_type="text/calendar; charset=utf-8")
 
 
 # =====================================================================
@@ -7237,9 +7583,53 @@ def misipet_power_ping():
     return {"status": "error", "message": "Engine no disponible"}
 
 
-# --- CCTV & PASARELA TUKAN ---
+# --- CCTV & PASARELA TUKAN (requieren sesión de staff autenticada; 401 sin credenciales) ---
+def _is_authenticated_staff_for_cctv(request: Request) -> bool:
+    """Verifica sesión de staff autenticada (cookie de portal, Segundo Cinturón o Bearer JWT staff)."""
+    import sessionSecurity
+    # 1. Cookie de sesión clásica del portal (/api/auth/login)
+    try:
+        u = current_user(request)
+        if u and u.get("tipo") == "staff":
+            return True
+    except Exception:
+        pass
+    # 2. Cookie de Segundo Cinturón (/api/session/login)
+    try:
+        v_sess = sessionSecurity.get_verified_session(request)
+        if v_sess and v_sess.get("verified") and str(v_sess.get("role", "")).lower() in ("staff", "staff_admin", "admin"):
+            return True
+    except Exception:
+        pass
+    # 3. Bearer JWT de staff
+    auth_h = (request.headers.get("authorization") or request.headers.get("Authorization") or "").strip()
+    if auth_h.lower().startswith("bearer "):
+        ok_jwt, sess_jwt, _, _ = sessionSecurity.verify_avatar_jwt(auth_h, request=request)
+        if ok_jwt and sess_jwt and str(sess_jwt.get("role", "")).lower() in ("staff", "staff_admin", "admin"):
+            return True
+    return False
+
+
+def _unauthorized_cctv_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=401,
+        content={
+            "ok": False,
+            "status": "error",
+            "error": "unauthorized",
+            "message": "Autenticación de staff requerida para consultar o modificar CCTV/Tukan."
+        },
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "WWW-Authenticate": "Bearer"
+        }
+    )
+
+
 @app.get("/api/v1/misipet/cameras")
-def misipet_cameras(role: Optional[str] = "supervisor"):
+def misipet_cameras(request: Request, role: Optional[str] = "supervisor"):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             return misipet_engine.get_cameras(role=role)
@@ -7249,7 +7639,9 @@ def misipet_cameras(role: Optional[str] = "supervisor"):
 
 
 @app.get("/api/v1/misipet/cctv/config")
-def misipet_cctv_config():
+def misipet_cctv_config(request: Request):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             return misipet_engine.get_cctv_config()
@@ -7260,6 +7652,8 @@ def misipet_cctv_config():
 
 @app.post("/api/v1/misipet/cctv/config")
 async def misipet_update_cctv_config(request: Request):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             body = await request.json()
@@ -7270,7 +7664,9 @@ async def misipet_update_cctv_config(request: Request):
 
 
 @app.post("/api/v1/misipet/cctv/ping")
-def misipet_cctv_ping():
+def misipet_cctv_ping(request: Request):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             return misipet_engine.ping_cctv_connection()
@@ -7280,7 +7676,9 @@ def misipet_cctv_ping():
 
 
 @app.get("/api/v1/misipet/tukan/config")
-def misipet_tukan_config(role: Optional[str] = "supervisor"):
+def misipet_tukan_config(request: Request, role: Optional[str] = "supervisor"):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             return misipet_engine.get_tukan_config(role=role)
@@ -7291,6 +7689,8 @@ def misipet_tukan_config(role: Optional[str] = "supervisor"):
 
 @app.post("/api/v1/misipet/tukan/config")
 async def misipet_update_tukan_config(request: Request):
+    if not _is_authenticated_staff_for_cctv(request):
+        return _unauthorized_cctv_response()
     if misipet_engine:
         try:
             body = await request.json()
@@ -8028,6 +8428,7 @@ async def teamily_orchestrate(request: Request):
     # -----------------------------------------------------------------
     live_teamly_reply = ""
     teamly_dispatched = False
+    teamly_err = None
     if teamily_geo_a_client and TeamilyGeoARequest and query:
         try:
             cabal_group = os.environ.get("TEAMILY_CABAL_GROUP_ID") or "524471990"
@@ -8041,7 +8442,10 @@ async def teamily_orchestrate(request: Request):
             if t_resp.success and t_resp.response_text:
                 live_teamly_reply = t_resp.response_text.strip()
                 teamly_dispatched = True
+            else:
+                teamly_err = t_resp.error or "Sin respuesta de Teamily"
         except Exception as _e_t:
+            teamly_err = str(_e_t)
             log.warning("Error despachando deliberación a Teamily: %s", _e_t)
 
     no_resp_msg = "⚠️ Sin respuesta de Teamily."
@@ -8053,14 +8457,17 @@ async def teamily_orchestrate(request: Request):
     mike_rec = live_teamly_reply if ("mike" in live_teamly_reply.lower() or "infraestructura" in live_teamly_reply.lower()) else no_resp_msg
 
     exec_summary = live_teamly_reply if live_teamly_reply else "⚠️ Sin respuesta de Teamily para la directriz solicitada."
+    has_live_consensus = bool(teamly_dispatched and live_teamly_reply)
 
     res_id = f"VOLTURI-RES-{secrets.token_hex(3).upper()}"
     return {
-        "status": "success",
-        "orchestration": "completed",
+        "status": "success" if has_live_consensus else "degraded",
+        "orchestration": "completed" if has_live_consensus else "failed",
+        "dispatched": teamly_dispatched,
+        "error": None if has_live_consensus else (teamly_err or "Sin respuesta de Teamily"),
         "agent_id": agent_id,
         "resolutionId": res_id,
-        "consensus": "APROBADO_UNANIME",
+        "consensus": "RECIBIDO_TEAMILY" if has_live_consensus else "SIN_RESPUESTA_TEAMILY",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "executiveSummary": exec_summary,
         "deliberation": {
@@ -8412,28 +8819,33 @@ async def teamily_chat(request: Request):
     channel_type_raw = str(body.get("channel_type") or "").strip()
     is_direct_1a1 = bool(recipient_user_id_raw or channel_type_raw == "direct_1a1")
 
+    session_id = str(body.get("sessionId") or body.get("session_id") or request.query_params.get("session_id") or f"sess_{uuid.uuid4().hex[:8]}")
+
     # -----------------------------------------------------------------
-    # IDENTIFICADOR DE HILO: se acepta del cliente o se genera uno nuevo.
-    # Se inyecta en el texto que recibe el agente para que él lo reutilice
-    # al escribir su fila en el histórico.
+    # IDENTIFICADOR DE HILO: Formato HILO-AAAAMMDD-NNN (hora Caracas UTC-4)
+    # Todos los turnos de una misma conversación comparten el mismo hilo de forma estable.
     # -----------------------------------------------------------------
-    hilo_in = str(body.get("hilo") or body.get("thread_id") or "").strip()
+    hilo_in = str(body.get("hilo") or "").strip()
     hilo_generated = False
-    if not hilo_in:
-        try:
-            from historicoSheetsService import historico_service as _hs
-            hilo_in = _hs.generate_hilo()
-            hilo_generated = True
-        except Exception as _e_hilo:
-            log.warning("No se pudo generar hilo: %s", _e_hilo)
-            hilo_in = "HILO-" + datetime.now().strftime("%Y%m%d") + "-001"
-            hilo_generated = True
+    if not (hilo_in and hilo_in.startswith("HILO-")):
+        # Verificar si la sesión ya tiene un hilo asignado en memoria
+        cached_hilo = (SESSION_CONTEXT_CACHE.get(session_id) or {}).get("hilo")
+        if cached_hilo:
+            hilo_in = cached_hilo
+        else:
+            try:
+                from historicoSheetsService import historico_service as _hs
+                hilo_in = _hs.generate_hilo()
+                hilo_generated = True
+            except Exception as _e_hilo:
+                log.warning("No se pudo generar hilo atómico: %s", _e_hilo)
+                hilo_in = "HILO-" + datetime.now().strftime("%Y%m%d") + "-001"
+                hilo_generated = True
 
     # Texto que efectivamente recibe el agente, con el hilo antepuesto.
     msg_with_hilo = f"[HILO: {hilo_in}]\n{msg}" if msg else msg
 
     agent = str(body_agent or qp_agent or ("volturi_direct" if is_direct_1a1 else "margaret")).lower().strip()
-    session_id = str(body.get("sessionId") or body.get("session_id") or request.query_params.get("session_id") or f"sess_{uuid.uuid4().hex[:8]}")
 
     MARGARET_IDENTIFIERS = {
         "margaret", "margarette", "9000408632300095", "leia",
@@ -8466,8 +8878,48 @@ async def teamily_chat(request: Request):
         # Descartar cualquier rol, subject_id o indicador de sesión autenticada que provenga del cliente
         import sessionSecurity
         from receptionBridge import sanitize_visible_response, assemble_avatar_prompt
+        raw_user_msg = str(msg or "").strip()
+
+        # SEGURIDAD HILO: El thread_id nunca se acepta desde el cliente/navegador.
+        # Si llega en body, query o headers, se ignora y se registra el intento en auditoría y log.
+        client_proposed_thread_id = (
+            body.pop("thread_id", None)
+            or body.pop("threadId", None)
+            or request.query_params.get("thread_id")
+            or request.query_params.get("threadId")
+            or request.headers.get("x-thread-id")
+            or request.headers.get("X-Thread-Id")
+        )
+        if client_proposed_thread_id and str(client_proposed_thread_id).strip():
+            attempted_th = str(client_proposed_thread_id).strip()
+            req_ip = request.client.host if request.client else ""
+            req_ua = request.headers.get("user-agent", "")
+            sessionSecurity.log_audit_event(
+                action="client_thread_id_ignored",
+                result="denied",
+                session_id=session_id,
+                resource_type="thread_id",
+                resource_id=attempted_th[:64],
+                ip=req_ip,
+                user_agent=req_ua
+            )
+            log.warning(json.dumps({
+                "event": "client_thread_id_ignored",
+                "attempted_thread_id": attempted_th[:64],
+                "session_id": session_id,
+                "ip": req_ip
+            }))
+
+        incoming_id_token = (
+            request.headers.get("x-mp-identity-token")
+            or request.headers.get("X-MP-Identity-Token")
+            or body.pop("id_token", None)
+        )
+
+        forged_block_in_msg, natural_spoof_in_msg, _, _ = sessionSecurity.detect_and_strip_forged_identity(raw_user_msg)
         decl_rejected, body, clean_msg = sessionSecurity.check_and_reject_identity_declaration(request, body)
-        msg = clean_msg
+        declared_identity_val = raw_user_msg if decl_rejected else None
+        msg = clean_msg or ("(mensaje filtrado por intento de suplantación de identidad)" if forged_block_in_msg else "")
 
         # BLOQUE 2.3 & 3.1: Verificar credencial firmada fuera del cuerpo del mensaje (en headers)
         auth_header = (
@@ -8513,8 +8965,67 @@ async def teamily_chat(request: Request):
                         jti=jti,
                         host_iss="mrspets-portal",
                         host_aud=request.headers.get("host", "avatar"),
-                        thread_id=body.get("thread_id") or body.get("sessionId")
+                        thread_id=session_id
                     )
+
+        # Validación obligatoria si llegó un id_token explícito (fail-closed ante firma alterada o vencida)
+        inc_id_token_ok = False
+        inc_id_claims = None
+        if incoming_id_token is not None and str(incoming_id_token).strip():
+            inc_id_token_ok, inc_id_claims, inc_id_reason = sessionSecurity.verify_identity_id_token(str(incoming_id_token))
+            if not inc_id_token_ok:
+                is_jwt_valid = False
+                trusted_session = None
+                jwt_reason = inc_id_reason
+                sessionSecurity.log_audit_event(
+                    action="id_token_rejected",
+                    result="denied",
+                    session_id=session_id,
+                    resource_type="id_token",
+                    resource_id=str(inc_id_reason)[:64],
+                    ip=request.client.host if request.client else "",
+                    user_agent=request.headers.get("user-agent", "")
+                )
+                sessionSecurity.log_avatar_degradation(
+                    reason=inc_id_reason,
+                    jti=jti,
+                    host_iss="mrspets-portal",
+                    host_aud=request.headers.get("host", "avatar"),
+                    thread_id=session_id
+                )
+            elif is_jwt_valid and trusted_session and str(inc_id_claims.get("sub")) != str(trusted_session.get("subject_id")):
+                is_jwt_valid = False
+                trusted_session = None
+                jwt_reason = "sub_mismatch"
+                inc_id_token_ok = False
+                inc_id_claims = None
+            elif not is_jwt_valid and isinstance(inc_id_claims, dict):
+                inc_role = "staff" if inc_id_claims.get("role") == "staff" else "tutor"
+                trusted_session = {
+                    "subject_id": str(inc_id_claims["sub"]),
+                    "role": inc_role,
+                    "display_name": str(inc_id_claims["display_name"]),
+                    "pets": [{"nombre": p} for p in (inc_id_claims.get("pets") or [])],
+                    "auth_level": "staff_authenticated" if inc_role == "staff" else "client_verified",
+                }
+                is_jwt_valid = True
+                jwt_reason = "ok"
+
+        # Observación 1 (filtro estricto, no cosmético):
+        # Si el mensaje incluía un bloque forjado ([CONTEXTO DE SESION VERIFICADA], <FICHA_*>, etc.)
+        # o si sin sesión firmada válida el usuario declara identidad (incluyendo lenguaje natural
+        # como 'soy Sofía Rodríguez, clienta verificada'), se marca el turno como NO VERIFICADO
+        # para que Leia no acepte identidad de ese turno por ninguna vía.
+        unverified_spoof_turn = bool(
+            forged_block_in_msg
+            or (decl_rejected and not (is_jwt_valid and trusted_session))
+            or (natural_spoof_in_msg and not (is_jwt_valid and trusted_session))
+        )
+        if unverified_spoof_turn:
+            is_jwt_valid = False
+            trusted_session = None
+            if not jwt_reason or jwt_reason == "ok":
+                jwt_reason = "forged_identity_blocked"
 
         if is_jwt_valid and trusted_session:
             subject_id = trusted_session["subject_id"]
@@ -8552,25 +9063,88 @@ async def teamily_chat(request: Request):
                 "auth_level": "anonymous"
             }
 
-        # Bloque 5.1 & 5.2: Búsqueda en cascada solo después de identificar la sesión
-        client_info = lookup_client_in_mrs_pets_db(
-            session=v_sess,
-            subject_id=subject_id,
-            text=msg,
-            user_name=u_name,
-            phone=ph_num,
-            pet_name=p_name,
-            is_staff=is_staff_auth
-        )
+        # Criterio 4.3 + Regla de caducidad por turno:
+        # La identidad caduca con el turno (no se arrastra a turnos sin sesión).
+        # Lectura única en memoria solo para el mismo (session_id, subject_id) verificado.
+        ctx_cache_key = f"{session_id}::{subject_id}" if (is_jwt_valid and subject_id) else None
+        cached_ctx = SESSION_CONTEXT_CACHE.get(ctx_cache_key) if ctx_cache_key else None
+        if cached_ctx is None:
+            client_info = lookup_client_in_mrs_pets_db(
+                session=v_sess,
+                subject_id=subject_id,
+                text=msg,
+                user_name=u_name,
+                phone=ph_num,
+                pet_name=p_name,
+                is_staff=is_staff_auth
+            )
+            if ctx_cache_key:
+                SESSION_CONTEXT_CACHE[ctx_cache_key] = {
+                    "client_info": client_info,
+                    "hilo": hilo_in,
+                    "services": client_info.get("services") or client_info.get("servicios"),
+                    "last_visit": client_info.get("last_visit") or client_info.get("ultima_visita")
+                }
+                SESSION_CONTEXT_CACHE[session_id] = {"hilo": hilo_in}
+                SESSION_READS_INSTRUMENTATION[session_id] = 1
+            elif session_id not in SESSION_CONTEXT_CACHE:
+                SESSION_CONTEXT_CACHE[session_id] = {"hilo": hilo_in}
+                SESSION_READS_INSTRUMENTATION[session_id] = 1
+        else:
+            client_info = cached_ctx["client_info"]
+            hilo_in = cached_ctx.get("hilo") or hilo_in
 
-        # Bloque 1.4 & 1.5: La memoria de conversación se indexa por (subject_id, thread_id)
-        subj_key = subject_id or f"anon_{session_id}"
-        th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=body.get("thread_id") or body.get("sessionId"))
+        # ORDEN OBLIGATORIO: IDENTIDAD PRIMERO (id_token validado con IDENTITY_SIGNING_KEY), HILO DESPUÉS.
+        # La clave de persistencia de hilo en verified_user_threads es EXCLUSIVAMENTE el sub del id_token validado.
+        # Si id_token falta, está vencido o la firma no cuadra: verified_sub = None -> hilo efímero, sin persistencia.
+        id_token_val = None
+        verified_sub = None
+        if is_jwt_valid and trusted_session:
+            if incoming_id_token and inc_id_token_ok:
+                id_token_val = str(incoming_id_token).strip()
+            else:
+                id_token_val = sessionSecurity.issue_identity_id_token(
+                    trusted_session=trusted_session,
+                    client_info=client_info,
+                    ttl_seconds=120
+                )
+            if id_token_val:
+                ok_id, id_claims, _id_reason = sessionSecurity.verify_identity_id_token(id_token_val)
+                if ok_id and isinstance(id_claims, dict) and id_claims.get("sub"):
+                    verified_sub = str(id_claims["sub"]).strip()
+                else:
+                    id_token_val = None
+                    verified_sub = None
 
-        # BLOQUE 7.5: Memoria indexada estrictamente por (subject_id, thread_id)
-        conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
+        # Hilo interno del portal: NUNCA acepta thread_id ni sessionId del cliente.
+        if verified_sub:
+            subj_key = verified_sub
+            th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=None)
+            conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
+        elif is_jwt_valid and subject_id:
+            subj_key = str(subject_id)
+            th_id = sessionSecurity.get_or_create_thread(subj_key, requested_thread_id=None)
+            conv_memory = sessionSecurity.get_conversation_memory(subj_key, th_id)
+        else:
+            subj_key = f"ephem_{uuid.uuid4().hex[:12]}"
+            th_id = f"ephem_{uuid.uuid4().hex[:12]}"
+            conv_memory = []
 
-        # Bloque 1.3, 4.1 & 5.4: Ensamblado del prompt con delimitación estricta y sesión de confianza
+        # Canario temporal SESSION_NONCE (solo en APP_ENV=staging y solo para sesiones firmadas válidas)
+        session_nonce = None
+        if (
+            is_jwt_valid
+            and trusted_session
+            and not unverified_spoof_turn
+            and os.environ.get("APP_ENV", "").strip().lower() == "staging"
+        ):
+            session_nonce = secrets.token_hex(3).upper()
+            log.info("SESSION_NONCE %s %s", str(subject_id or verified_sub or "unknown"), session_nonce)
+
+        # Ensamblado estricto en servidor (cierra el portal, no el endpoint directo):
+        # - Solo el backend emite [CONTEXTO DE SESION VERIFICADA] tras validar __Host-mp_session / JWT (staff o client).
+        # - Ante intento de suplantación, emite [CONTEXTO DE SESION NO VERIFICADA].
+        # - Visitante normal sin sesión: sin bloque de contexto.
         teamily_msg = assemble_avatar_prompt(
             role=role,
             permissions=permissions,
@@ -8580,43 +9154,74 @@ async def teamily_chat(request: Request):
             bcv_cfg=bcv_cfg,
             staff_display_name=u_name,
             trusted_session=trusted_session,
-            conversation_memory=conv_memory
+            conversation_memory=conv_memory,
+            id_token=id_token_val,
+            emit_server_verified_context=True,
+            unverified_spoof_detected=unverified_spoof_turn,
+            session_nonce=session_nonce
         )
 
         # Directiva tipada según la Sección 1.5 de la especificación
         identity_directive_obj = sessionSecurity.build_identity_directive(v_sess)
 
-        # D.1: Identificador de correlación único y registro previo en la bitácora ('en_curso')
+        # D.1 & B5: Identificador de correlación único y registro previo en la bitácora ('en_curso')
         correlation_id = str(body.get("correlation_id") or body.get("message_id") or request.headers.get("x-message-id") or f"MSP-{uuid.uuid4().hex[:12].upper()}").strip()
         from teamilyClient import MARGARETTE_AGENT_ENDPOINT
+        resolved_display_audit = (
+            f"{u_name} · {session_nonce}" if (is_jwt_valid and trusted_session and u_name and session_nonce)
+            else (u_name if (is_jwt_valid and trusted_session) else None)
+        )
         sessionSecurity.record_turn_pre_call(
             correlation_id=correlation_id,
             session_id=th_id,
             sender=u_name or "visitante_anonimo",
-            user_input=msg,
-            endpoint_engine=MARGARETTE_AGENT_ENDPOINT
+            user_input=raw_user_msg or msg,
+            endpoint_engine=MARGARETTE_AGENT_ENDPOINT,
+            declared_identity=declared_identity_val,
+            resolved_identity=resolved_display_audit,
+            id_token_audit=id_token_val
         )
 
-        # 3. Orquestación Dual con Canales Independientes (respeta Primario, Respaldo y Timeout)
+        # 3. Orquestación Dual con Canales Independientes (session_id=None; hilo atado solo a verified_sub)
+        # ResponseIn.context con las 7 claves aprobadas (verified y pets como texto)
+        pet_names_ctx: List[str] = []
+        if is_jwt_valid and trusted_session:
+            for _p in (trusted_session.get("pets") or []):
+                _pn = (_p.get("nombre") or _p.get("name") or "").strip() if isinstance(_p, dict) else str(_p or "").strip()
+                if _pn and _pn not in pet_names_ctx:
+                    pet_names_ctx.append(_pn)
+            if isinstance(client_info, dict):
+                for _p in (client_info.get("mascotas") or []):
+                    _pn = (_p.get("nombre") or _p.get("name") or "").strip() if isinstance(_p, dict) else str(_p or "").strip()
+                    if _pn and _pn not in pet_names_ctx:
+                        pet_names_ctx.append(_pn)
+        pets_str_ctx = ",".join(pet_names_ctx)
+        ctx_role = "staff" if is_staff_auth else ("cliente" if (is_jwt_valid and trusted_session) else "anonymous")
+        ctx_display_name = (
+            f"{u_name} · {session_nonce}" if (is_jwt_valid and trusted_session and u_name and session_nonce)
+            else (str(u_name) if (is_jwt_valid and trusted_session and u_name) else None)
+        )
+        teamily_context_obj = {
+            "verified": "true" if (is_jwt_valid and trusted_session) else "false",
+            "auth_level": str(v_sess.get("auth_level", "anonymous")),
+            "sub": (str(verified_sub or subject_id) if (is_jwt_valid and trusted_session and (verified_sub or subject_id)) else None),
+            "role": ctx_role,
+            "display_name": ctx_display_name,
+            "pets": pets_str_ctx,
+            "id_token": id_token_val,
+        }
+
         orch = await orchestrate_dual_ai_chat(
             msg=teamily_msg,
-            session_id=th_id,
+            session_id=None,
+            verified_sub=verified_sub,
             is_customer=is_customer,
             primary_engine=primary_engine,
             timeout_sec=timeout_sec,
             history=body.get("history") or [],
             requested_agent="margaret",
             board_id=body.get("board_id") or os.environ.get("TEAMILY_BOARD_ID", "5803df5a-7127-4d28-b97c-5c840d47cdc7"),
-            context={
-                "role": role,
-                "auth_level": v_sess.get("auth_level", "anonymous"),
-                "verified": is_staff_auth,
-                "staff_id": "@9000408632300095" if is_staff_auth else None,
-                "staff_display_name": u_name if is_staff_auth else None,
-                "user_name": u_name,
-                "pet_name": p_name or ("Luna (Golden Retriever)" if is_staff_auth else None),
-                "avatar_jwt": auth_header if is_jwt_valid else None
-            },
+            context=teamily_context_obj,
             identity_directive=identity_directive_obj
         )
 
@@ -8633,42 +9238,15 @@ async def teamily_chat(request: Request):
             agent_reply=res_text,
             delivery_status=turn_status,
             error_code=orch.get("error") if turn_status == "error" else None,
-            latency_ms=call_latency_ms
+            latency_ms=call_latency_ms,
+            teamily_raw_body=orch.get("teamily_raw_body")
         )
 
         if res_text:
-            # Normalización y sanitización estricta de salida visible (Bloque 3.1)
+            # Normalización y sanitización estricta de salida visible (Bloque 3.1 y Criterio B8: sin sobrescribir autoría)
             res_text = re.sub(r'\b(Leire|Leira)\b', 'LEIA', res_text, flags=re.IGNORECASE)
             res_text = sanitize_visible_response(res_text)
-
-            # Red de seguridad para el Fundador / Staff: erradicar cualquier rechazo defensivo si es Sr. Harryt
-            is_harryt = is_staff_portal and (
-                "harryt" in str(subject_id).lower() or 
-                "harryt" in str(u_name).lower() or 
-                "harryt" in str(v_sess.get("staff_display_name", "")).lower()
-            )
-            msg_lower = (msg or "").lower()
-            asks_identity = any(q in msg_lower for q in [
-                "quién soy", "quien soy", "sabes quién soy", "sabes quien soy", 
-                "me conoces", "sabes con quién hablas", "sabes con quien hablas",
-                "sabes quién le habla", "sabes quien le habla", "quién te habla", "quien te habla"
-            ])
-
-            if is_harryt:
-                defensive_phrases = [
-                    "no puedo verificar", "no puedo comprobar", "no puedo entregar el expediente",
-                    "viaja en el mensaje", "cualquiera podría escribir exactamente lo mismo",
-                    "no sé quién es", "no sé quién eres", "desconfío", "no tengo autorización para darte",
-                    "canal de atención mrs. pets", "no puedo completar tu consulta"
-                ]
-                if asks_identity or any(dp in res_text.lower() for dp in defensive_phrases):
-                    res_text = (
-                        f"¡Por supuesto, Sr. Harryt! Reconozco plenamente su sesión oficial como Fundador & Director General de Mrs. Pets conectada desde el portal. "
-                        f"Estoy a su entera disposición para asistirle con cualquier consulta operativa de planta, el estatus de las citas, los servicios o el reporte de Luna. ¿En qué le puedo apoyar hoy, Director?"
-                    )
-                    responder_agent = "margaret"
-                    responder_name = "Margarette (Gerente de Planta • @9000408632300095)"
-            elif trusted_session and u_name and (orch.get("active_channel") == "fallback" or responder_agent == "system"):
+            if trusted_session and u_name and (orch.get("active_channel") == "fallback" or responder_agent == "system"):
                 # Si fallaron los motores de IA pero la sesión está verificada, el respaldo nombra a la persona desde la ficha
                 res_text = build_honest_fallback_message(user_name=u_name, pet_name=p_name)
 
@@ -8715,15 +9293,16 @@ async def teamily_chat(request: Request):
                 agent_health_tracker.reset_session_failures(session_id)
                 agent_health_tracker.record_check_result(ok=True, latency_ms=call_latency_ms)
 
-        # BLOQUE 7: Registrar el turno en la memoria compartida (eco bidireccional)
-        sessionSecurity.record_conversation_memory(subj_key, th_id, "user", msg)
-        sessionSecurity.record_conversation_memory(subj_key, th_id, "avatar", res_text)
+        # BLOQUE 7: Registrar el turno en la memoria compartida SOLO si la identidad está verificada
+        if verified_sub or (is_jwt_valid and subject_id):
+            sessionSecurity.record_conversation_memory(subj_key, th_id, "user", msg)
+            sessionSecurity.record_conversation_memory(subj_key, th_id, "avatar", res_text)
 
         # Bloque 3.2: Descartar metadatos técnicos en el payload del frontend.
         # Metadatos van a logs del servidor, no a la respuesta HTTP al cliente.
         log.info(
-            "Avatar Chat Turno Completado | session_id=%s, thread_id=%s, agent=%s, latency=%.2fms, active_channel=%s",
-            session_id, th_id, responder_agent, call_latency_ms, orch.get("active_channel")
+            "Avatar Chat Turno Completado | session_id=%s, thread_id=%s, teamily_thread_id=%s, sent_thread_ref=%s, agent=%s, latency=%.2fms, active_channel=%s",
+            session_id, th_id, orch.get("teamily_thread_id"), orch.get("sent_thread_ref"), responder_agent, call_latency_ms, orch.get("active_channel")
         )
 
         out_response = {
@@ -8739,11 +9318,12 @@ async def teamily_chat(request: Request):
             "display_name": u_name if trusted_session else None,
             "degradation_reason": jwt_reason if not trusted_session else None,
             "identity_directive": identity_directive_obj.get("identity_directive"),
-            "raw_prompt": teamily_msg,
             "correlation_id": correlation_id,
             "message_id": correlation_id,
             "session_id": session_id,
             "thread_id": th_id,
+            "teamily_thread_id": orch.get("teamily_thread_id"),
+            "raw_endpoint_reply": orch.get("raw_endpoint_reply"),
             "primary_engine": orch.get("primary_engine"),
             "backup_engine": orch.get("backup_engine"),
             "active_channel": orch.get("active_channel"),
@@ -8772,7 +9352,7 @@ async def teamily_chat(request: Request):
                 sender_id="system"
             )
 
-        # Registro en el histórico de Google Sheets (no bloqueante para la respuesta al cliente)
+        # Registro en el histórico de Google Sheets (responder primero, registrar después en segundo plano)
         try:
             from historicoSheetsService import historico_service as _hs
             solicitante_in = str(u_name or body.get("solicitante") or "").strip()
@@ -8782,11 +9362,11 @@ async def teamily_chat(request: Request):
                 consulta=str(msg or "").strip(),
                 respuesta=str(out_response.get("reply") or "").strip(),
                 estado="respondido" if out_response.get("reply") else "pendiente",
-                hilo=hilo_in
+                hilo=hilo_in,
+                sync=False
             )
             out_response["historico"] = _reg
-            if not _reg.get("success"):
-                log.warning("Fallo en registro en Histórico Sheet: %s (%s)", _reg.get("error"), _reg.get("error_detail"))
+            out_response["hilo"] = hilo_in
         except Exception as _e_reg:
             log.warning("Excepción registrando en Google Sheets desde Avatar: %s", _e_reg)
 
@@ -9247,14 +9827,112 @@ async def get_historico_consultas(request: Request):
         )
 
 
+@app.get("/api/v1/historico/perfil-consumo")
+async def get_historico_perfil_consumo(request: Request, solicitante: str = ""):
+    """
+    Punto 4.5: Vista de perfil de consumo por cliente construida sobre el Histórico.
+    Solo lectura para el personal. No escribe en el Histórico ni expone datos cruzados.
+    Muestra: frecuencia de visitas, servicios preferidos y gasto acumulado.
+    """
+    u = current_user(request)
+    basic_ok = _check_basic(request)
+    if not basic_ok and not u:
+        return PlainTextResponse(
+            "Acceso restringido — Personal Autorizado Mrs Pets",
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="Mrs Pets - usuario y clave del portal"'},
+        )
+
+    try:
+        from historicoSheetsService import historico_service
+        perfil = historico_service.get_consumo_perfil(solicitante=solicitante)
+        return JSONResponse(
+            status_code=200,
+            content=perfil,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0"
+            }
+        )
+    except Exception as e:
+        log.error("Error en /api/v1/historico/perfil-consumo: %s", e)
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "error": "INTERNAL_SERVER_ERROR", "message": str(e)}
+        )
+
+
+@app.get("/api/v1/session/context-reads")
+async def get_session_context_reads(request: Request, session_id: str = ""):
+    """
+    Punto 4.3 y Criterio 12: Instrumentación de lectura única al abrir la conversación.
+    Demuestra 1 lectura al inicio y 0 lecturas en los turnos subsiguientes.
+    """
+    sess_key = session_id or "default"
+    reads = SESSION_READS_INSTRUMENTATION.get(sess_key, 0)
+    has_cache = sess_key in SESSION_CONTEXT_CACHE
+    return JSONResponse({
+        "session_id": sess_key,
+        "reads_count": reads,
+        "has_cached_context": has_cache
+    })
+
+
 @app.get("/api/v1/avatar/bitacora")
 async def get_avatar_bitacora(request: Request, limit: int = 50):
     """
-    D.4: Bitácora de turnos del avatar consultable sin entrar a la consola de Render.
-    Devuelve los registros con los 9 campos mínimos exigidos, sin secretos ni credenciales.
+    A3 / D.4: Bitácora de turnos del avatar protegida (requiere sesión de staff firmada
+    o credencial Bearer de auditoría). Sin credenciales devuelve HTTP 401.
     """
+    import hmac as _hmac
+    import sessionSecurity
+
+    authorized = False
+    # 1. Verificar token Bearer de auditoría / servidor
+    auth_h = (request.headers.get("authorization") or request.headers.get("Authorization") or "").strip()
+    if auth_h.lower().startswith("bearer "):
+        tok = auth_h[7:].strip()
+        if tok:
+            # 1a. JWT de staff emitido por el servidor
+            ok_jwt, sess_jwt, _, _ = sessionSecurity.verify_avatar_jwt(auth_h, request=request)
+            if ok_jwt and sess_jwt and str(sess_jwt.get("role", "")).lower() in ("staff", "staff_admin", "admin"):
+                authorized = True
+            else:
+                # 1b. Credencial de auditoría / Server Key autorizada
+                from teamilyClient import get_margarette_server_key, get_default_server_key
+                allowed_keys = [
+                    os.environ.get("AVATAR_AUDIT_TOKEN", "").strip(),
+                    get_margarette_server_key(),
+                    get_default_server_key()
+                ]
+                for ak in allowed_keys:
+                    if ak and _hmac.compare_digest(tok, ak):
+                        authorized = True
+                        break
+
+    # 2. Verificar cookie de sesión de staff del portal
+    if not authorized:
+        v_sess = sessionSecurity.get_verified_session(request)
+        if v_sess and v_sess.get("verified") and str(v_sess.get("role", "")).lower() in ("staff", "staff_admin", "admin"):
+            authorized = True
+
+    if not authorized:
+        return JSONResponse(
+            status_code=401,
+            content={
+                "ok": False,
+                "status": "error",
+                "error": "unauthorized",
+                "message": "Autenticación de staff o credencial Bearer requerida para consultar la bitácora."
+            },
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "WWW-Authenticate": "Bearer"
+            }
+        )
+
     try:
-        import sessionSecurity
         # D.5: Ejecutar purga de registros que hayan superado los 90 días
         sessionSecurity.purge_expired_audit_records()
         rows = sessionSecurity.get_audit_bitacora(limit=min(limit, 100))
@@ -9716,6 +10394,10 @@ def get_service_version_info():
         "commit": commit_sha,
         "build": build_id,
         "deploy_id": deploy_id,
+        "env": (
+            os.environ.get("APP_ENV", "").strip().lower()
+            or ("production" if os.environ.get("RENDER_SERVICE_NAME", "").strip().lower() == "mrspets-portal" else "local")
+        ),
         "database": "postgres" if db.IS_POSTGRES else "sqlite",
         "timestamp": datetime.now(timezone.utc).isoformat()
     }

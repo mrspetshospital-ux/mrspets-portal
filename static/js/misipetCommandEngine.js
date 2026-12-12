@@ -4042,7 +4042,7 @@
     // ==========================================
     async loadTukanConfig() {
       try {
-        const res = await fetch(`/api/v1/misipet/tukan/config?role=${this.currentRole}`);
+        const res = await fetch(`/api/v1/misipet/tukan/config?role=${this.currentRole}`, { credentials: 'same-origin' });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         this.tukanConfig = data.config || data.data || {};
@@ -4164,10 +4164,25 @@
       this.renderTukanMosaicView();
     }
 
-    // Modal Config Tukan
-    openTukanConfigModal() {
+    // Modal Config Tukan (carga credenciales exclusivamente desde endpoint autenticado)
+    async openTukanConfigModal() {
       const modal = document.getElementById('modal-misipet-tukan-config');
       if (!modal) return;
+      try {
+        const res = await fetch(`/api/v1/misipet/tukan/config?role=${this.currentRole}`, { credentials: 'same-origin' });
+        if (res.ok) {
+          const data = await res.json();
+          const cfg = data.config || data.data || {};
+          const nameEl = document.getElementById('tukan-form-name');
+          const accEl = document.getElementById('tukan-form-account');
+          const tokEl = document.getElementById('tukan-form-token');
+          if (nameEl && cfg.gateway_name) nameEl.value = cfg.gateway_name;
+          if (accEl && cfg.account_id) accEl.value = cfg.account_id;
+          if (tokEl) tokEl.value = cfg.cloud_streaming_token || cfg.auth_token || '';
+        }
+      } catch (err) {
+        console.warn('[MisiPet] Error cargando configuración Tukan autenticada:', err);
+      }
       modal.style.display = 'flex';
     }
 
@@ -4253,7 +4268,7 @@
       if (pingBox) pingBox.style.display = 'none';
 
       try {
-        const res = await fetch('/api/v1/misipet/cctv/config');
+        const res = await fetch('/api/v1/misipet/cctv/config', { credentials: 'same-origin' });
         if (res.ok) {
           const json = await res.json();
           const cfg = json.config || json.data || {};
@@ -4277,10 +4292,10 @@
           if (httpEl) httpEl.value = lan.http_port || 80;
           if (onvifEl) onvifEl.value = lan.onvif_port || 8000;
           if (userEl) userEl.value = lan.username || 'admin';
-          if (passEl) passEl.value = 'AdminGeo2026*';
+          if (passEl) passEl.value = lan.password || '';
           if (gwEl) gwEl.value = tukan.gateway_url || 'https://cloud.tukan.mrspets.com/api/v2/stream';
           if (accEl) accEl.value = tukan.account_id || 'TUKAN-ACC-MRSPETS-MARACAIBO';
-          if (tokEl) tokEl.value = tukan.geo_admin_token || 'GEO-TOKEN-HARRY-DALYBELL-2026-TUKAN-SECURE';
+          if (tokEl) tokEl.value = tukan.geo_admin_token || '';
           if (protoEl) protoEl.value = tukan.streaming_protocol || 'WebRTC Seguro / RTSP over WSS';
           if (mosEl) mosEl.value = tukan.active_mosaic_preset || '2x2';
         }
@@ -4379,7 +4394,7 @@
       const pass = document.getElementById('cctv-form-pass')?.value || '';
       const gatewayUrl = document.getElementById('cctv-form-gateway-url')?.value.trim() || 'https://cloud.tukan.mrspets.com/api/v2/stream';
       const accountId = document.getElementById('cctv-form-account-id')?.value.trim() || 'TUKAN-ACC-MRSPETS-MARACAIBO';
-      const token = document.getElementById('cctv-form-token')?.value.trim() || 'GEO-TOKEN-HARRY-DALYBELL-2026-TUKAN-SECURE';
+      const token = document.getElementById('cctv-form-token')?.value.trim() || '';
       const protocol = document.getElementById('cctv-form-protocol')?.value || 'WebRTC Seguro / RTSP over WSS';
       const mosaic = document.getElementById('cctv-form-mosaic')?.value || '2x2';
 

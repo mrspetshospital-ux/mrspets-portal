@@ -219,8 +219,76 @@ def extract_teamily_msg_id(data: Any) -> str:
     return ""
 
 
-# Registro en memoria de hilos por sesión de cliente para aislamiento estricto y prevención de fuga de datos
+# Registro en memoria de hilos legacy (solo compatibilidad de pruebas unitarias)
 _client_threads: Dict[str, str] = {}
+_VERIFIED_THREADS_TABLE_READY = False
+
+
+def _ensure_verified_user_threads_table() -> None:
+    """Asegura la tabla verified_user_threads (sub verificado -> thread_id real de Teamily)."""
+    global _VERIFIED_THREADS_TABLE_READY
+    if _VERIFIED_THREADS_TABLE_READY:
+        return
+    try:
+        import db
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS verified_user_threads (
+                sub TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )"""
+        )
+        _VERIFIED_THREADS_TABLE_READY = True
+    except Exception:
+        pass
+
+
+def get_verified_user_thread_id(verified_sub: Optional[str]) -> Optional[str]:
+    """Lee de BD el thread_id real de Teamily para un sub ya validado con IDENTITY_SIGNING_KEY."""
+    if not verified_sub or not str(verified_sub).strip():
+        return None
+    sub_clean = str(verified_sub).strip()
+    _ensure_verified_user_threads_table()
+    try:
+        import db
+        row = db.q(
+            "SELECT thread_id FROM verified_user_threads WHERE sub=%s LIMIT 1",
+            (sub_clean,),
+            one=True,
+        )
+        if row and row.get("thread_id"):
+            return str(row["thread_id"]).strip()
+    except Exception:
+        pass
+    return None
+
+
+def save_verified_user_thread_id(verified_sub: Optional[str], thread_id: Optional[str]) -> bool:
+    """Persiste en BD el thread_id real devuelto por Teamily asociado exclusivamente a un sub verificado."""
+    if not verified_sub or not str(verified_sub).strip():
+        return False
+    if not thread_id or not str(thread_id).strip():
+        return False
+    sub_clean = str(verified_sub).strip()
+    th_clean = str(thread_id).strip()
+    _ensure_verified_user_threads_table()
+    try:
+        import db
+        if db.IS_POSTGRES:
+            db.execute(
+                """INSERT INTO verified_user_threads (sub, thread_id, updated_at)
+                   VALUES (%s, %s, NOW())
+                   ON CONFLICT (sub) DO UPDATE SET thread_id=EXCLUDED.thread_id, updated_at=NOW()""",
+                (sub_clean, th_clean),
+            )
+        else:
+            db.execute(
+                "INSERT OR REPLACE INTO verified_user_threads (sub, thread_id, updated_at) VALUES (%s, %s, CURRENT_TIMESTAMP)",
+                (sub_clean, th_clean),
+            )
+        return True
+    except Exception:
+        return False
 
 @dataclass
 class TeamilyDirectMessageRequest:
@@ -248,14 +316,14 @@ class TeamilyDirectMessageRequest:
 
 @dataclass
 class TeamilyThreadConfig:
-    """Configuración tipada del hilo de conversación."""
+    """Configuración tipada del hilo de conversación (ThreadRef de Teamily usa 'id')."""
     mode: str = "new"  # 'new' | 'continue' | 'auto'
     thread_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = {"mode": self.mode}
         if self.thread_id:
-            d["thread_id"] = self.thread_id
+            d["id"] = self.thread_id
         return d
 
 @dataclass
@@ -276,6 +344,7 @@ class TeamilyGeoARequest:
     board_id: Optional[str] = None
     group_id: Optional[str] = None
     session_id: Optional[str] = None
+    verified_sub: Optional[str] = None
     is_customer: bool = False
     timeout: Optional[float] = None
     context: Optional[Dict[str, Any]] = None
@@ -287,12 +356,22 @@ class TeamilyGeoARequest:
         if isinstance(self.thread, TeamilyThreadConfig):
             thread_payload = self.thread.to_dict()
         elif isinstance(self.thread, dict):
-            thread_payload = self.thread
+            th_copy = dict(self.thread)
+            if "thread_id" in th_copy and "id" not in th_copy:
+                th_copy["id"] = th_copy.pop("thread_id")
+            thread_payload = th_copy
+        elif self.verified_sub and str(self.verified_sub).strip():
+            # Hilo continuo atado estrictamente al sub del id_token validado (leído solo de BD)
+            saved_thread = get_verified_user_thread_id(self.verified_sub)
+            if saved_thread:
+                thread_payload = {"mode": "continue", "id": saved_thread}
+            else:
+                thread_payload = {"mode": "new"}
         elif self.session_id:
             cached_thread = _client_threads.get(self.session_id)
             if not cached_thread:
                 try:
-                    from db import db
+                    import db
                     row = db.q("SELECT thread_id FROM avatar_threads WHERE session_id=%s LIMIT 1", (self.session_id,), one=True)
                     if row and row.get("thread_id"):
                         cached_thread = str(row["thread_id"]).strip()
@@ -301,7 +380,7 @@ class TeamilyGeoARequest:
                     pass
 
             if cached_thread:
-                thread_payload = {"mode": "continue", "thread_id": cached_thread}
+                thread_payload = {"mode": "continue", "id": cached_thread}
             else:
                 thread_payload = {"mode": "new"}
 
@@ -343,6 +422,7 @@ class TeamilyGeoAResponse:
     error: Optional[str] = None
     endpoint: str = DEFAULT_ENDPOINT
     board_id: str = DEFAULT_BOARD_ID
+    sent_thread_ref: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -426,17 +506,30 @@ class TeamilyGeoAClient:
         if payload.get("group_id"):
             payload.pop("board_id", None)
         # Margarette Gerente de Planta / endpoints de tipo /responses:
-        # NUNCA inyectar group_id, board_id, ni campos no soportados por el esquema estricto de Teamily.
+        # Alinear estrictamente al esquema OpenAPI ResponseIn de Teamily (ThreadRef usa "id", no "thread_id").
         if "responses" in str(target_endpoint).lower() or "margarette" in str(target_endpoint).lower():
             payload.pop("group_id", None)
             payload.pop("board_id", None)
-            payload.pop("context", None)
+            if not payload.get("context"):
+                payload.pop("context", None)
             payload.pop("identity_directive", None)
             payload.pop("role", None)
             payload.pop("auth_level", None)
             payload.pop("verified", None)
             payload.pop("staff_id", None)
             payload.pop("staff_display_name", None)
+            if isinstance(payload.get("thread"), dict):
+                th_obj = dict(payload["thread"])
+                if "thread_id" in th_obj and "id" not in th_obj:
+                    th_obj["id"] = th_obj.pop("thread_id")
+                payload["thread"] = th_obj
+            user_identity_for_teamily = request.verified_sub or request.session_id
+            if user_identity_for_teamily and "user" not in payload:
+                import re as _re_u
+                safe_user = _re_u.sub(r'[^A-Za-z0-9._@+\-]', '_', str(user_identity_for_teamily))[:128]
+                if safe_user:
+                    payload["user"] = safe_user
+        sent_thread_ref = dict(payload["thread"]) if isinstance(payload.get("thread"), dict) else None
 
         if server_key_override and str(server_key_override).strip():
             target_server_key = str(server_key_override).strip()
@@ -547,14 +640,21 @@ class TeamilyGeoAClient:
                             print(f"[TEAMILY POLLING] Error sondeando {poll_url}: {poll_err}")
                             break
 
-                # Guardar thread_id para continuidad de la sesión del cliente (aislamiento estricto)
+                # Extraer thread_id real devuelto por Teamily y persistir SOLO si hay sub verificado
                 resp_thread = None
                 if isinstance(data, dict):
-                    resp_thread = data.get("thread_id") or (data.get("thread", {}).get("thread_id") if isinstance(data.get("thread"), dict) else None) or data.get("thread")
-                if request.session_id and resp_thread and isinstance(resp_thread, str):
+                    resp_thread = (
+                        data.get("thread_id")
+                        or (data.get("thread", {}).get("id") if isinstance(data.get("thread"), dict) else None)
+                        or (data.get("thread", {}).get("thread_id") if isinstance(data.get("thread"), dict) else None)
+                        or (data.get("thread") if isinstance(data.get("thread"), str) else None)
+                    )
+                if request.verified_sub and resp_thread and isinstance(resp_thread, str):
+                    save_verified_user_thread_id(request.verified_sub, resp_thread)
+                elif request.session_id and resp_thread and isinstance(resp_thread, str):
                     _client_threads[request.session_id] = resp_thread
                     try:
-                        from db import db
+                        import db
                         if db.IS_POSTGRES:
                             db.execute(
                                 """INSERT INTO avatar_threads (session_id, thread_id, updated_at)
@@ -567,7 +667,7 @@ class TeamilyGeoAClient:
                                 "INSERT OR REPLACE INTO avatar_threads (session_id, thread_id, updated_at) VALUES (%s, %s, CURRENT_TIMESTAMP)",
                                 (request.session_id, resp_thread)
                             )
-                    except Exception as _e_th_db:
+                    except Exception:
                         pass
 
                 # Extraer texto de respuesta según estructura típica de Teamily / chat
@@ -615,7 +715,8 @@ class TeamilyGeoAClient:
                     latency_ms=elapsed_ms,
                     error=None,
                     endpoint=target_endpoint,
-                    board_id=request.board_id or (self.board_id if not request.is_customer else "")
+                    board_id=request.board_id or (self.board_id if not request.is_customer else ""),
+                    sent_thread_ref=sent_thread_ref
                 )
 
                 if res_obj.success and res_obj.response_text and request.session_id:

@@ -371,55 +371,27 @@
                 this.lastActivePetName = client.petName;
                 this.tutorName = client.tutorHonorific;
 
-                // Formular saludo personalizado exacto para el tutor y mascota identificada
-                const petAddress = client.petName.toLowerCase() === client.petHonorific 
-                    ? client.petHonorific 
-                    : `${client.petHonorific} ${client.petName}`;
+                const petHonor = (client.petHonorific && client.petHonorific.toLowerCase().includes('princesa')) ? 'su princesa' : 'su príncipe';
+                const petAddress = `${petHonor} ${client.petName}`;
 
                 this.addMessage({
                     sender: 'leia',
                     engine: 'teamily',
-                    text: `¡Hola! Soy **Leia 🎀**, ¿cómo estás, ${petAddress}? 🐾✨\n\nEl día de hoy, ¿cómo está, **${client.tutorHonorific}**? Qué gran alegría tenerlas en casa.\n\n¿En qué puedo orientarle hoy?`,
-                    buttons: [
-                        '📅 Ver Disponibilidad',
-                        '📅 Deseo hacer una reserva',
-                        '✂️ Grooming & Spa VIP',
-                        '🩺 Consulta Médica',
-                        '🏨 Hotel VIP 5★',
-                        '🛍️ Tienda Boutique',
-                        '🤝 Hablar con Administración'
-                    ],
+                    text: `¡Hola! Soy **Leia 🎀**. ¿Cómo está hoy ${petAddress}? 🐾✨\n\n¿En qué puedo orientarle hoy, ${client.tutorHonorific}?`,
                     timestamp: new Date()
                 });
             } else if (isStaff) {
                 this.addMessage({
                     sender: 'leia',
                     engine: 'teamily',
-                    text: `¡Hola **${user.name}**! Te saluda **Leia 🎀** (Atención Ejecutiva & Staff).\n\nPuedo apoyarte con consultas administrativas, coordinación de citas o enlace con el Comité Volturi (Talibel, Manolo, Valeria, Mike, Charly). ¿En qué podemos avanzar hoy?`,
-                    buttons: [
-                        '📅 Calendario Grande (Staff)',
-                        '📅 Ver Disponibilidad',
-                        '📅 Reservas & Citas',
-                        '🤝 Contactar Administración',
-                        '✂️ Grooming & Spa',
-                        '🏛️ Comité Volturi'
-                    ],
+                    text: `¡Hola **${user.name}**! Le saluda **Leia 🎀** (Atención y Planta).\n\nQuedo a su disposición para coordinaciones o instrucciones operativas. ¿En qué podemos avanzar hoy?`,
                     timestamp: new Date()
                 });
             } else {
                 this.addMessage({
                     sender: 'leia',
                     engine: 'teamily',
-                    text: `¡Hola! Soy **Leia 🎀** ✨🐾.\n\nQué gusto tenerte aquí. Estoy a tu completa disposición para orientarte sobre nuestro equipo, administración, servicios o resolver cualquier duda de **Mrs. Pets**.\n\n¿Con quién tengo el gusto de hablar y en qué puedo ayudarte hoy?`,
-                    buttons: [
-                        '📅 Ver Disponibilidad',
-                        '📅 Deseo hacer una reserva',
-                        '🐾 Soy Cliente',
-                        '✂️ Grooming Spa',
-                        '🩺 Clínica Médica',
-                        '🏨 Hotel VIP 5★',
-                        '🤝 Hablar con Administración'
-                    ],
+                    text: `¡Hola! Soy **Leia 🎀**, de **Mrs. Pets** ✨🐾.\n\nEstoy a su completa disposición para orientarle con calidez. ¿Con quién tengo el gusto de conversar y en qué puedo apoyarle hoy?`,
                     timestamp: new Date()
                 });
             }
@@ -922,7 +894,9 @@
                     }
                 } catch (_eTok) {}
 
-                // BLOQUE 2.1: El body contiene ÚNICAMENTE el mensaje y metadatos conversacionales
+                // BLOQUE 2.1: El body contiene ÚNICAMENTE el mensaje del usuario y metadatos conversacionales.
+                // La identidad verificada (staff o cliente) la resuelve y emite exclusivamente el backend
+                // tras validar la cookie firmada __Host-mp_session / JWT del servidor.
                 const payload = {
                     message: userText,
                     input: userText,

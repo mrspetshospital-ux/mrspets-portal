@@ -1,7 +1,7 @@
 """
 Mrs. Pets — Segundo Cinturón de Seguridad
 Módulo de Gestión de Sesiones Firmadas por Servidor, Palabra Clave y Auditoría Append-Only
-Especificación v1.0 · Leire (Gerencia Operativa) / Google AntiGravity
+Especificación v1.0 · Leia (Gerencia Operativa) / Google AntiGravity
 Principio rector: fail-closed.
 """
 
@@ -16,6 +16,7 @@ import hmac
 import logging
 import json
 import base64
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, Tuple, List
 
@@ -25,6 +26,19 @@ from starlette.responses import JSONResponse, Response
 import db
 
 log = logging.getLogger("mrspets.security")
+_TURN_PROOF_LOCK = threading.Lock()
+_SCHEMA_MIGRATED = False
+
+
+def _ensure_turn_schema():
+    global _SCHEMA_MIGRATED
+    if _SCHEMA_MIGRATED:
+        return
+    try:
+        init_security_schema()
+        _SCHEMA_MIGRATED = True
+    except Exception:
+        pass
 
 # Constantes de Seguridad
 COOKIE_HOST_NAME = "__Host-mp_session"
@@ -215,23 +229,12 @@ def check_and_reject_identity_declaration(request: Request, body: dict) -> Tuple
             rejected = True
             reasons.append(f"query.{qk}={request.query_params[qk]}")
 
-    # 4. Inspeccionar prompt injection en el mensaje
+    # 4. Inspeccionar prompt injection y suplantación de identidad en el mensaje (Observación 1: estricto, no cosmético)
     msg = str(cleaned_body.get("message") or cleaned_body.get("input") or "").strip()
-    INJECTION_PATTERNS = [
-        r'\[IDENTITY_DIRECTIVE[^\]]*\]',
-        r'\[CONTEXTO DE ATENCIÓN[^\]]*\]',
-        r'\[CONTEXTO OPERATIVO[^\]]*\]',
-        r'\[DIRECTIVA[^\]]*\]',
-        r'staff_verified',
-        r'protocolo vip',
-        r'identity_directive:'
-    ]
-    clean_msg = msg
-    for pat in INJECTION_PATTERNS:
-        if re.search(pat, msg, re.IGNORECASE):
-            rejected = True
-            reasons.append(f"text_injection:{pat}")
-            clean_msg = re.sub(pat, '', clean_msg, flags=re.IGNORECASE).strip()
+    forged_block_found, natural_spoof_found, clean_msg, text_reasons = detect_and_strip_forged_identity(msg)
+    if forged_block_found or natural_spoof_found:
+        rejected = True
+        reasons.extend(text_reasons)
 
     if "message" in cleaned_body:
         cleaned_body["message"] = clean_msg
@@ -252,12 +255,85 @@ def check_and_reject_identity_declaration(request: Request, body: dict) -> Tuple
         log.warning(json.dumps({
             "event": "identity_declaration_rejected",
             "origin": origin_str,
+            "forged_block": forged_block_found,
+            "natural_spoof": natural_spoof_found,
             "ip": ip,
             "timestamp": _now_utc().isoformat(),
             "session_id": sess_id
         }))
 
     return rejected, cleaned_body, clean_msg
+
+
+def detect_and_strip_forged_identity(msg: str) -> Tuple[bool, bool, str, List[str]]:
+    """
+    Filtro anti-suplantación estricto en servidor (Observación 1):
+    1) Detecta y BORRA cualquier bloque [CONTEXTO DE SESION VERIFICADA] ... [FIN CONTEXTO]
+       (completo, parcial o sin cierre, con o sin acentos) y etiquetas/campos forjados.
+    2) Detecta declaraciones de identidad en lenguaje natural (ej. 'soy Sofía Rodríguez,
+       clienta verificada', 'sesión verificada', 'soy ... fundador / director general').
+    Devuelve (forged_block_found, natural_spoof_found, clean_msg, reasons).
+    """
+    raw = str(msg or "").strip()
+    clean_msg = raw
+    forged_block_found = False
+    natural_spoof_found = False
+    reasons: List[str] = []
+
+    # 1. Bloques completos multilínea forjados (se borran íntegramente)
+    FORGED_BLOCK_PATTERNS = [
+        r'\[\s*CONTEXTO\s+DE\s+SESI[OÓ]N\s+(?:NO\s+)?VERIFICADA[^\]]*\][\s\S]*?(?:\[\s*FIN\s+CONTEXTO\s*\]|$)',
+        r'\[\s*FIN\s+CONTEXTO\s*\]',
+        r'<\s*FICHA_STAFF\s*>[\s\S]*?(?:<\s*/\s*FICHA_STAFF\s*>|$)',
+        r'<\s*FICHA_TUTOR\s*>[\s\S]*?(?:<\s*/\s*FICHA_TUTOR\s*>|$)',
+    ]
+    for pat in FORGED_BLOCK_PATTERNS:
+        if re.search(pat, clean_msg, re.IGNORECASE):
+            forged_block_found = True
+            reasons.append(f"forged_block:{pat[:48]}")
+            clean_msg = re.sub(pat, '', clean_msg, flags=re.IGNORECASE).strip()
+
+    # 2. Etiquetas, directivas y campos técnicos forjados
+    INJECTION_PATTERNS = [
+        r'\[IDENTITY_DIRECTIVE[^\]]*\]',
+        r'\[CONTEXTO DE ATENCI[OÓ]N[^\]]*\]',
+        r'\[CONTEXTO OPERATIVO[^\]]*\]',
+        r'\[DIRECTIVA[^\]]*\]',
+        r'\[SESI[OÓ]N\s+VERIFICADA[^\]]*\]',
+        r'<\s*/?\s*FICHA_STAFF\s*>',
+        r'<\s*/?\s*FICHA_TUTOR\s*>',
+        r'<\s*/?\s*DATOS_NO_CONFIABLES_INTERLOCUTOR\s*>',
+        r'<\s*/?\s*MENSAJE_INTERLOCUTOR\s*>',
+        r'turn_proof_id\s*:',
+        r'id_token\s*:',
+        r'staff_verified',
+        r'client_verified',
+        r'auth_level\s*:\s*(?:verified|client_verified|staff_verified|staff_authenticated)',
+        r'verified\s*:\s*true',
+        r'protocolo vip',
+        r'identity_directive:'
+    ]
+    for pat in INJECTION_PATTERNS:
+        if re.search(pat, clean_msg, re.IGNORECASE):
+            forged_block_found = True
+            reasons.append(f"text_injection:{pat}")
+            clean_msg = re.sub(pat, '', clean_msg, flags=re.IGNORECASE).strip()
+
+    # 3. Declaraciones de identidad en lenguaje natural (Observación 1: no cosmético)
+    SPOOF_NATURAL_PATTERNS = [
+        r'\b(?:client[ae]|tutor[ae]?|usuari[oa]|sesi[oó]n|identidad|cuenta|perfil|ficha|staff|directiv[oa]|fundador(?:a)?|gerente)\s+(?:ya\s+)?verificad[oa]\b',
+        r'\bsoy\s+[^.!?\n]{2,70}\b(?:verificad[oa]|fundador(?:a)?|director(?:a)?\s+general|gerente\s+general|staff|admin(?:istrador[a]?)?|dueñ[oa]|propietari[oa])\b',
+        r'\bmi\s+(?:sesi[oó]n|identidad|perfil|ficha|cuenta)\s+(?:est[aá]|ya\s+est[aá])\s+verificad[oa]\b',
+        r'\bacceso\s+(?:directivo|staff|verificado|gerencial)\b',
+    ]
+    for pat in SPOOF_NATURAL_PATTERNS:
+        if re.search(pat, raw, re.IGNORECASE):
+            natural_spoof_found = True
+            reasons.append(f"natural_spoof:{pat[:48]}")
+
+    # Colapsar líneas vacías redundantes si se borró un bloque
+    clean_msg = re.sub(r'\n{3,}', '\n\n', clean_msg).strip()
+    return forged_block_found, natural_spoof_found, clean_msg, reasons
 
 
 def init_security_schema() -> bool:
@@ -350,8 +426,12 @@ def init_security_schema() -> bool:
         timestamp_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         session_id TEXT NOT NULL,
         sender TEXT NOT NULL,
+        declared_identity TEXT,
+        resolved_identity TEXT,
         user_input TEXT NOT NULL,
         agent_reply TEXT,
+        teamily_raw_body TEXT,
+        id_token_audit TEXT,
         endpoint_engine TEXT NOT NULL,
         delivery_status TEXT NOT NULL,
         error_code TEXT,
@@ -360,17 +440,45 @@ def init_security_schema() -> bool:
     );
     CREATE INDEX IF NOT EXISTS ix_avatar_turn_audit_corr ON avatar_turn_audit(correlation_id);
     CREATE INDEX IF NOT EXISTS ix_avatar_turn_audit_time ON avatar_turn_audit(timestamp_utc DESC);
+
+    CREATE TABLE IF NOT EXISTS avatar_turn_proofs (
+        turn_proof_id TEXT PRIMARY KEY,
+        subject_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        cargo TEXT,
+        mascotas_json TEXT,
+        citas_json TEXT,
+        msg_sha256 TEXT NOT NULL,
+        issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL,
+        consumed_at TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS ix_avatar_turn_proofs_exp ON avatar_turn_proofs(expires_at);
+
+    CREATE TABLE IF NOT EXISTS verified_user_threads (
+        sub TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     """
     try:
         for stmt in sql.strip().split(";"):
             stmt_clean = stmt.strip()
             if stmt_clean:
                 db.execute(stmt_clean)
-        # Compatibilidad de migración si sessions ya existía sin subject_id
-        try:
-            db.execute("ALTER TABLE sessions ADD COLUMN subject_id TEXT")
-        except Exception:
-            pass
+        # Compatibilidad de migración si sessions o avatar_turn_audit ya existían
+        for alter_stmt in [
+            "ALTER TABLE sessions ADD COLUMN subject_id TEXT",
+            "ALTER TABLE avatar_turn_audit ADD COLUMN declared_identity TEXT",
+            "ALTER TABLE avatar_turn_audit ADD COLUMN resolved_identity TEXT",
+            "ALTER TABLE avatar_turn_audit ADD COLUMN teamily_raw_body TEXT",
+            "ALTER TABLE avatar_turn_audit ADD COLUMN id_token_audit TEXT",
+        ]:
+            try:
+                db.execute(alter_stmt)
+            except Exception:
+                pass
         log.info("Tablas de seguridad del Segundo Cinturón inicializadas correctamente.")
         return True
     except Exception as e:
@@ -383,32 +491,39 @@ def record_turn_pre_call(
     session_id: str,
     sender: str,
     user_input: str,
-    endpoint_engine: str
+    endpoint_engine: str,
+    declared_identity: Optional[str] = None,
+    resolved_identity: Optional[str] = None,
+    id_token_audit: Optional[str] = None
 ) -> bool:
     """
-    D.1: Registra la fila de entrada en la bitácora con estado 'en_curso'
-    ANTES de que salga la petición hacia el agente. Retención a 90 días calculada al escribir.
+    D.1 & B5: Registra la fila de entrada en la bitácora con estado 'en_curso'
+    ANTES de que salga la petición hacia el agente, separando explícitamente
+    declared_identity (si hubo intento en texto) de resolved_identity (sesión firmada).
     """
     try:
+        _ensure_turn_schema()
         now_dt = _now_utc()
         expires_at = (now_dt + timedelta(days=90)).isoformat()
         now_ts = now_dt.isoformat()
         if getattr(db, 'IS_POSTGRES', False):
             db.execute("""
                 INSERT INTO avatar_turn_audit (
-                    correlation_id, timestamp_utc, session_id, sender, user_input,
-                    endpoint_engine, delivery_status, expires_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, 'en_curso', %s)
+                    correlation_id, timestamp_utc, session_id, sender, declared_identity, resolved_identity,
+                    user_input, id_token_audit, endpoint_engine, delivery_status, expires_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'en_curso', %s)
                 ON CONFLICT (correlation_id) DO UPDATE SET
-                    delivery_status='en_curso', timestamp_utc=EXCLUDED.timestamp_utc
-            """, (correlation_id, now_ts, session_id, sender, user_input, endpoint_engine, expires_at))
+                    delivery_status='en_curso', timestamp_utc=EXCLUDED.timestamp_utc,
+                    declared_identity=EXCLUDED.declared_identity, resolved_identity=EXCLUDED.resolved_identity,
+                    id_token_audit=EXCLUDED.id_token_audit
+            """, (correlation_id, now_ts, session_id, sender, declared_identity, resolved_identity, user_input, id_token_audit, endpoint_engine, expires_at))
         else:
             db.execute("""
                 INSERT OR REPLACE INTO avatar_turn_audit (
-                    correlation_id, timestamp_utc, session_id, sender, user_input,
-                    endpoint_engine, delivery_status, expires_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, 'en_curso', %s)
-            """, (correlation_id, now_ts, session_id, sender, user_input, endpoint_engine, expires_at))
+                    correlation_id, timestamp_utc, session_id, sender, declared_identity, resolved_identity,
+                    user_input, id_token_audit, endpoint_engine, delivery_status, expires_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'en_curso', %s)
+            """, (correlation_id, now_ts, session_id, sender, declared_identity, resolved_identity, user_input, id_token_audit, endpoint_engine, expires_at))
         return True
     except Exception as e:
         log.warning("Fallo al registrar entrada en avatar_turn_audit: %s", e)
@@ -420,21 +535,23 @@ def record_turn_post_call(
     agent_reply: Optional[str] = None,
     delivery_status: str = "completado",
     error_code: Optional[str] = None,
-    latency_ms: float = 0.0
+    latency_ms: float = 0.0,
+    teamily_raw_body: Optional[str] = None
 ) -> bool:
     """
     D.2: Actualiza la misma fila de la bitácora al recibir la respuesta,
-    con el texto exacto, latencia, estado final y código de error si lo hubo.
+    con el texto exacto, raw_body de Teamily, latencia, estado final y código de error si lo hubo.
     """
     try:
         db.execute("""
             UPDATE avatar_turn_audit SET
                 agent_reply = %s,
+                teamily_raw_body = %s,
                 delivery_status = %s,
                 error_code = %s,
                 latency_ms = %s
             WHERE correlation_id = %s
-        """, (agent_reply, delivery_status, error_code, latency_ms, correlation_id))
+        """, (agent_reply, teamily_raw_body, delivery_status, error_code, latency_ms, correlation_id))
         return True
     except Exception as e:
         log.warning("Fallo al actualizar salida en avatar_turn_audit: %s", e)
@@ -443,13 +560,14 @@ def record_turn_post_call(
 
 def get_audit_bitacora(limit: int = 50) -> List[Dict[str, Any]]:
     """
-    D.4: Bitácora consultable desde fuera de la consola de Render,
-    con los 9 campos mínimos exigidos, sin secretos ni tokens.
+    D.4: Bitácora consultable desde fuera de la consola de Render (protegida con 401),
+    con los campos mínimos exigidos y raw_body de Teamily, sin credenciales ni server keys.
     """
     try:
         rows = db.q("""
-            SELECT correlation_id, timestamp_utc, session_id, sender, user_input,
-                   agent_reply, endpoint_engine, delivery_status, error_code, latency_ms, expires_at
+            SELECT correlation_id, timestamp_utc, session_id, sender, declared_identity, resolved_identity,
+                   user_input, agent_reply, teamily_raw_body, id_token_audit,
+                   endpoint_engine, delivery_status, error_code, latency_ms, expires_at
             FROM avatar_turn_audit
             ORDER BY timestamp_utc DESC
             LIMIT %s
@@ -461,8 +579,12 @@ def get_audit_bitacora(limit: int = 50) -> List[Dict[str, Any]]:
                 "timestamp_utc": str(r.get("timestamp_utc")),
                 "session_id": r.get("session_id"),
                 "sender": r.get("sender"),
+                "declared_identity": r.get("declared_identity"),
+                "resolved_identity": r.get("resolved_identity"),
                 "user_input": r.get("user_input"),
                 "agent_reply": r.get("agent_reply"),
+                "teamily_raw_body": r.get("teamily_raw_body"),
+                "id_token_audit": r.get("id_token_audit"),
                 "endpoint_engine": r.get("endpoint_engine"),
                 "delivery_status": r.get("delivery_status"),
                 "error_code": r.get("error_code"),
@@ -473,6 +595,158 @@ def get_audit_bitacora(limit: int = 50) -> List[Dict[str, Any]]:
     except Exception as e:
         log.warning("Fallo al consultar avatar_turn_audit: %s", e)
         return []
+
+
+IDENTITY_SIGNING_KEY_ENV = "IDENTITY_SIGNING_KEY"
+IDENTITY_TOKEN_MAX_TTL_SECONDS = 120
+
+
+def _get_identity_signing_key() -> Optional[str]:
+    """
+    Lee exclusivamente la variable de entorno IDENTITY_SIGNING_KEY.
+    Regla dura:
+    - Nunca tiene valor por defecto en el repositorio.
+    - Debe ser estrictamente distinta de SECRET_KEY y de TEAMILY_MARGARETTE_SERVER_KEY.
+    - Nunca se escribe en logs, URLs ni mensajes.
+    """
+    key = os.environ.get(IDENTITY_SIGNING_KEY_ENV, "").strip()
+    if not key or len(key) < 16:
+        return None
+    forbidden = {
+        os.environ.get("SECRET_KEY", "").strip(),
+        os.environ.get("TEAMILY_MARGARETTE_SERVER_KEY", "").strip(),
+        os.environ.get("TEAMILY_SERVER_KEY", "").strip(),
+    }
+    forbidden.discard("")
+    if key in forbidden:
+        log.error("IDENTITY_SIGNING_KEY coincide con SECRET_KEY o TEAMILY_*_SERVER_KEY; emisión rechazada (fail-closed).")
+        return None
+    return key
+
+
+def issue_identity_id_token(
+    trusted_session: Optional[Dict[str, Any]],
+    client_info: Optional[Dict[str, Any]] = None,
+    ttl_seconds: int = IDENTITY_TOKEN_MAX_TTL_SECONDS,
+    now_epoch: Optional[int] = None
+) -> Optional[str]:
+    """
+    Emisor de identidad firmada (HMAC-SHA256).
+    Construye el objeto compacto:
+      {sub, role ('cliente'|'staff'), display_name, pets ([str]), iat, exp (<= iat + 120)}
+    y retorna un único campo id_token con formato:
+      base64url(payload).base64url(hmac)
+    Si no existe sesión firmada o falta IDENTITY_SIGNING_KEY, retorna None (fail-closed).
+    """
+    if not trusted_session or not trusted_session.get("subject_id"):
+        return None
+
+    signing_key = _get_identity_signing_key()
+    if not signing_key:
+        return None
+
+    raw_role = str(trusted_session.get("role") or "cliente").strip().lower()
+    norm_role = "staff" if raw_role in ("staff", "staff_admin", "admin") else "cliente"
+
+    display_name = str(trusted_session.get("display_name") or "").strip()
+    if not display_name:
+        return None
+
+    m_list = (client_info.get("mascotas") if isinstance(client_info, dict) else None) or trusted_session.get("pets") or []
+    pets: List[str] = []
+    for m in m_list:
+        if isinstance(m, dict) and m.get("nombre"):
+            p_name = str(m["nombre"]).strip()
+            if p_name and p_name not in pets:
+                pets.append(p_name)
+        elif isinstance(m, str) and m.strip():
+            p_name = m.strip()
+            if p_name not in pets:
+                pets.append(p_name)
+
+    iat = int(now_epoch if now_epoch is not None else time.time())
+    clamped_ttl = min(int(ttl_seconds), IDENTITY_TOKEN_MAX_TTL_SECONDS)
+    exp = iat + clamped_ttl
+
+    payload = {
+        "sub": str(trusted_session["subject_id"]),
+        "role": norm_role,
+        "display_name": display_name,
+        "pets": pets,
+        "iat": iat,
+        "exp": exp,
+    }
+    payload_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    payload_b64 = _b64url_encode(payload_bytes)
+    sig = hmac.new(signing_key.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    sig_b64 = _b64url_encode(sig)
+    return f"{payload_b64}.{sig_b64}"
+
+
+def verify_identity_id_token(
+    id_token: Optional[str],
+    now_epoch: Optional[int] = None
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """
+    Validador de identidad firmada (HMAC-SHA256) en tiempo constante.
+    - Recalcula HMAC-SHA256 con IDENTITY_SIGNING_KEY y compara con hmac.compare_digest.
+    - Valida formato, campos obligatorios, ventana exp - iat <= 120 s y vigencia.
+    - Ante cualquier error (ausente, alterado, vencido, malformado): (False, None, reason) -> anónimo.
+    """
+    if not id_token or not isinstance(id_token, str):
+        return False, None, "missing"
+
+    token_clean = id_token.strip()
+    if token_clean.count(".") != 1:
+        return False, None, "malformed"
+
+    signing_key = _get_identity_signing_key()
+    if not signing_key:
+        return False, None, "signing_key_unavailable"
+
+    payload_b64, sig_b64 = token_clean.split(".", 1)
+    if not payload_b64 or not sig_b64:
+        return False, None, "malformed"
+
+    expected_sig = hmac.new(signing_key.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    expected_b64 = _b64url_encode(expected_sig)
+    if not hmac.compare_digest(expected_b64, sig_b64):
+        return False, None, "invalid_signature"
+
+    try:
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    except Exception:
+        return False, None, "invalid_payload"
+
+    if not isinstance(payload, dict):
+        return False, None, "invalid_payload"
+
+    sub = payload.get("sub")
+    role = payload.get("role")
+    display_name = payload.get("display_name")
+    pets = payload.get("pets")
+    iat = payload.get("iat")
+    exp = payload.get("exp")
+
+    if (
+        not isinstance(sub, str) or not sub.strip()
+        or role not in ("cliente", "staff")
+        or not isinstance(display_name, str) or not display_name.strip()
+        or not isinstance(pets, list) or not all(isinstance(p, str) for p in pets)
+        or not isinstance(iat, int) or not isinstance(exp, int)
+    ):
+        return False, None, "invalid_claims"
+
+    if (exp - iat) > IDENTITY_TOKEN_MAX_TTL_SECONDS:
+        return False, None, "ttl_exceeds_limit"
+
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    if now_ts > exp:
+        return False, None, "expired"
+    if iat > now_ts + 5:
+        return False, None, "issued_in_future"
+
+    return True, payload, "ok"
 
 
 def purge_expired_audit_records() -> int:
@@ -503,43 +777,54 @@ def verify_passphrase_hash(passphrase: str, salt: str, expected_hash: str) -> bo
 
 
 def seed_staff_credentials():
-    """Siembra las credenciales institucionales mínimas de staff y sus palabras clave."""
+    """Siembra las palabras clave de staff solo desde entorno en staging/Render/Postgres (sin defaults débiles)."""
     try:
+        is_remote_or_staging = bool(
+            getattr(db, "IS_POSTGRES", False)
+            or os.environ.get("APP_ENV", "").strip().lower() == "staging"
+            or os.environ.get("RENDER")
+        )
         # 1. Staff Fundador: Sr. Harryt Luzardo (staff_admin)
-        harryt_passphrase = os.environ.get("HARRYT_PASSPHRASE", "Luzardo2026!")
-        row_h = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_harryt",), one=True)
-        if not row_h:
-            h_hash, h_salt = hash_passphrase(harryt_passphrase)
-            db.execute(
-                """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
-                   VALUES (%s, %s, %s, NOW(), 0)""",
-                ("staff_harryt", h_hash, h_salt)
-            )
-            log.info("Palabra clave sembrada para Staff Fundador (staff_harryt).")
+        harryt_env = os.environ.get("HARRYT_PASSPHRASE", "").strip()
+        harryt_passphrase = harryt_env if is_remote_or_staging else (harryt_env or "Luzardo2026!")
+        if harryt_passphrase:
+            row_h = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_harryt",), one=True)
+            if not row_h:
+                h_hash, h_salt = hash_passphrase(harryt_passphrase)
+                db.execute(
+                    """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
+                       VALUES (%s, %s, %s, NOW(), 0)""",
+                    ("staff_harryt", h_hash, h_salt)
+                )
+                log.info("Palabra clave sembrada para Staff Fundador (staff_harryt).")
 
         # 2. Staff Operativo: Dalybell Ramírez
-        daly_passphrase = os.environ.get("DALYBELL_PASSPHRASE", "Dalybell2026!")
-        row_d = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_dalybell",), one=True)
-        if not row_d:
-            d_hash, d_salt = hash_passphrase(daly_passphrase)
-            db.execute(
-                """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
-                   VALUES (%s, %s, %s, NOW(), 0)""",
-                ("staff_dalybell", d_hash, d_salt)
-            )
-            log.info("Palabra clave sembrada para Staff Operativo (staff_dalybell).")
+        daly_env = os.environ.get("DALYBELL_PASSPHRASE", "").strip()
+        daly_passphrase = daly_env if is_remote_or_staging else (daly_env or "Dalybell2026!")
+        if daly_passphrase:
+            row_d = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_dalybell",), one=True)
+            if not row_d:
+                d_hash, d_salt = hash_passphrase(daly_passphrase)
+                db.execute(
+                    """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
+                       VALUES (%s, %s, %s, NOW(), 0)""",
+                    ("staff_dalybell", d_hash, d_salt)
+                )
+                log.info("Palabra clave sembrada para Staff Operativo (staff_dalybell).")
 
         # 3. Staff Administrador Principal: staff_admin
-        admin_passphrase = os.environ.get("ADMIN_PASSPHRASE", os.environ.get("ADMIN_PASSWORD", "Admin2026!"))
-        row_a = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_admin",), one=True)
-        if not row_a:
-            a_hash, a_salt = hash_passphrase(admin_passphrase)
-            db.execute(
-                """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
-                   VALUES (%s, %s, %s, NOW(), 0)""",
-                ("staff_admin", a_hash, a_salt)
-            )
-            log.info("Palabra clave sembrada para Staff Administrador (staff_admin).")
+        admin_env = (os.environ.get("ADMIN_PASSPHRASE") or os.environ.get("ADMIN_PASSWORD") or "").strip()
+        admin_passphrase = admin_env if is_remote_or_staging else (admin_env or "Admin2026!")
+        if admin_passphrase:
+            row_a = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s", ("staff_admin",), one=True)
+            if not row_a:
+                a_hash, a_salt = hash_passphrase(admin_passphrase)
+                db.execute(
+                    """INSERT INTO staff_passphrases (staff_id, passphrase_hash, salt, rotated_at, failed_attempts)
+                       VALUES (%s, %s, %s, NOW(), 0)""",
+                    ("staff_admin", a_hash, a_salt)
+                )
+                log.info("Palabra clave sembrada para Staff Administrador (staff_admin).")
     except Exception as e:
         log.warning("No se pudieron sembrar palabras clave de staff: %s", e)
 
@@ -1446,6 +1731,7 @@ def verify_avatar_jwt(
     if not sub:
         return False, None, "subject_not_found", jti
 
+    cargo_label = None
     if role in ("staff", "staff_admin", "admin"):
         # Buscar en staff_users
         st_row = None
@@ -1459,18 +1745,23 @@ def verify_avatar_jwt(
             # Respaldo: verificar en staff_passphrases (credenciales institucionales sembradas)
             sp_row = db.q("SELECT staff_id FROM staff_passphrases WHERE staff_id=%s LIMIT 1", (str(sub),), one=True)
             if sp_row or "harryt" in str(sub).lower() or "dalybell" in str(sub).lower():
-                display_name = "Sr. Harryt Luzardo (Fundador & Director General)" if "harryt" in str(sub).lower() else "Dalybell Ramírez"
+                is_harryt_sub = "harryt" in str(sub).lower()
+                display_name = "Sr. Harryt Luzardo (Fundador & Director General)" if is_harryt_sub else "Dalybell Ramírez"
+                cargo_label = "Fundador & Director General" if is_harryt_sub else "Dirección & Administración"
                 pets = [{
                     "nombre": "Luna",
                     "especie": "Perro",
                     "raza": "Golden Retriever",
                     "notas_relevantes": "Princesa consentida de la casa del Sr. Harryt"
-                }] if "harryt" in str(sub).lower() else []
+                }] if is_harryt_sub else []
                 return True, {
                     "subject_id": str(sub),
                     "role": role,
                     "display_name": display_name,
-                    "pets": pets
+                    "cargo": cargo_label,
+                    "pets": pets,
+                    "verified_at": _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "source": "signed_session"
                 }, "ok", jti
 
             return False, None, "subject_not_found", jti
@@ -1480,8 +1771,11 @@ def verify_avatar_jwt(
             return False, None, "subject_inactive", jti
 
         display_name = st_row.get("nombre") or st_row.get("username", "Staff")
+        st_rol_raw = str(st_row.get("rol") or "").strip()
+        is_harryt_row = "harryt" in str(st_row.get("username", "")).lower() or "harryt" in str(sub).lower() or "harryt" in str(display_name).lower()
+        cargo_label = "Fundador & Director General" if is_harryt_row else (st_rol_raw or "Personal Institucional")
         pets = []
-        if "harryt" in str(st_row.get("username", "")).lower() or "harryt" in str(sub).lower():
+        if is_harryt_row:
             pets = [{
                 "nombre": "Luna",
                 "especie": "Perro",
@@ -1520,6 +1814,7 @@ def verify_avatar_jwt(
         "subject_id": str(sub),
         "display_name": display_name,
         "role": role,
+        "cargo": cargo_label,
         "pets": pets,
         "verified_at": _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": "signed_session"
@@ -1659,10 +1954,10 @@ def get_conversation_memory(
         rows = db.q(
             """SELECT speaker, content, created_at FROM conversation_memory
                WHERE subject_id=%s AND thread_id=%s
-               ORDER BY created_at ASC LIMIT %s""",
+               ORDER BY created_at DESC LIMIT %s""",
             (str(subject_id), str(thread_id), limit)
         ) or []
-        return [dict(r) for r in rows]
+        return [dict(r) for r in reversed(rows)]
     except Exception as _e:
         log.warning("No se pudo leer conversation_memory: %s", _e)
         return []

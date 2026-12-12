@@ -1,5 +1,7 @@
 # MRSPETS — Portal (ambiente de prueba)
 
+> **Identidad Institucional:** "Margarette por dentro. Leia hacia el público. Una sola atención."
+
 Portal de gestión para Mrs Pets: clientes, mascotas, citas de grooming, servicios,
 facturación con PDF, inventario y el asistente Leia.
 
