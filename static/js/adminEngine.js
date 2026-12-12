@@ -194,6 +194,10 @@ class AdminEngine {
     this.renderStaffProfilesManager();
     this.renderPendingAppointmentsManager();
     this.renderAgendaManager();
+    const largeCalModal = document.getElementById('modal-large-calendar');
+    if (largeCalModal && largeCalModal.classList.contains('active') && typeof this.renderLargeCalendarModalContent === 'function') {
+      this.renderLargeCalendarModalContent();
+    }
     this.renderStatusManager();
     this.renderClientDatabaseManager();
     this.renderCatalogManager();
@@ -421,14 +425,19 @@ class AdminEngine {
         }
       }
 
-      // Deduplicación estricta de reservaciones en agenda: máximo 1 cita por consentido
+      // Deduplicación de reservaciones por ID o por (mascota + área + fecha + hora)
+      // (NUNCA eliminar citas reales de hoy por existir una cita demo de otra fecha para la misma mascota)
       if (Array.isArray(this.bookedAppointments) && this.bookedAppointments.length > 0) {
-        const seenPetAppts = new Set();
+        const seenApptKeys = new Set();
         this.bookedAppointments = this.bookedAppointments.filter(appt => {
           if (!appt || !appt.pet) return false;
           const petBase = (window.storeEngine ? window.storeEngine.normalizePetBaseName(appt.pet) : (appt.pet || '').toLowerCase().trim());
-          if (seenPetAppts.has(petBase)) return false;
-          seenPetAppts.add(petBase);
+          const areaKey = (appt.area || 'grooming').toLowerCase().trim();
+          const dateKey = String(appt.date || '').split('T')[0].trim();
+          const timeKey = String(appt.time || '').trim().substring(0, 5);
+          const dedupKey = `${petBase}__${areaKey}__${dateKey}__${timeKey}`;
+          if (seenApptKeys.has(dedupKey)) return false;
+          seenApptKeys.add(dedupKey);
           return true;
         });
       }
@@ -517,6 +526,14 @@ class AdminEngine {
     }
   }
 
+  saveBookedAppointmentsToStorage() {
+    this.saveReservationsToStorage();
+  }
+
+  saveAppointmentsToStorage() {
+    this.saveReservationsToStorage();
+  }
+
   loadCatalogFromStorage() {
     try {
       const saved = localStorage.getItem('mrs_pets_catalog');
@@ -555,6 +572,10 @@ class AdminEngine {
     this.saveCatalogToStorage();
     this.renderPendingAppointmentsManager();
     this.renderAgendaManager();
+    const largeCalModal = document.getElementById('modal-large-calendar');
+    if (largeCalModal && largeCalModal.classList.contains('active') && typeof this.renderLargeCalendarModalContent === 'function') {
+      this.renderLargeCalendarModalContent();
+    }
     this.renderStatusManager();
     this.renderClientDatabaseManager();
     this.renderCatalogManager();
@@ -3435,13 +3456,47 @@ class AdminEngine {
       pet.hasReservation = true;
       pet.reservationStatus = 'approved';
       const targetArea = this.normalizeService(pet.area || 'grooming');
-      const targetDate = pet.reservationDate || new Date().toISOString().split('T')[0];
+      const localNowCard = new Date();
+      const localTodayCardISO = `${localNowCard.getFullYear()}-${String(localNowCard.getMonth() + 1).padStart(2, '0')}-${String(localNowCard.getDate()).padStart(2, '0')}`;
+      const targetDate = String(pet.reservationDate || localTodayCardISO).split('T')[0].split(' ')[0];
+      const targetTime = this.normalizeTimeTo24h(pet.reservationTime || pet.time || '10:00');
       const nextTurn = this.getNextTurnNumber(targetArea, targetDate);
       pet.turnNumber = nextTurn;
       pet.turno = nextTurn;
       pet.notes = autoReceive 
         ? `Cita aprobada y recibida en recepción por Staff. Turno ${nextTurn}.`
         : `Cita aprobada por Staff en Paso 0 (Reserva previa). Asignado Turno ${nextTurn}.`;
+
+      // Registrar también en bookedAppointments y sincronizar con PostgreSQL para que aparezca en el Calendario General Operativo
+      const bookedCode = pet.codigo || pet.reservationCode || `APT-${targetArea.charAt(0).toUpperCase()}-${nextTurn}`;
+      const bookedObj = {
+        id: bookedCode,
+        codigo: bookedCode,
+        area: targetArea,
+        date: targetDate,
+        time: targetTime,
+        pet: pet.petName || pet.name || 'Mascota VIP',
+        pet_id: pet.id || null,
+        tutor: pet.ownerName || pet.owner || 'Cliente VIP',
+        service: pet.service || `Servicio ${targetArea}`,
+        estado: 'confirmada',
+        status: 'Aprobado por Staff'
+      };
+      const existingBookedIdx = (this.bookedAppointments || []).findIndex(
+        a => a.id === bookedCode || (a.pet === bookedObj.pet && a.date === targetDate && this.normalizeTimeTo24h(a.time) === targetTime)
+      );
+      if (existingBookedIdx >= 0) {
+        this.bookedAppointments[existingBookedIdx] = { ...this.bookedAppointments[existingBookedIdx], ...bookedObj };
+      } else {
+        this.bookedAppointments.push(bookedObj);
+      }
+      this.saveReservationsToStorage();
+      fetch('/api/v1/calendario/citas', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bookedObj)
+      }).catch(err => console.warn('[Calendar Sync Card Approval Warning]', err));
 
       if (autoReceive) {
         if (targetArea === 'grooming' && window.storeEngine && typeof window.storeEngine.chargeGroomingServiceToCart === 'function') {
@@ -4003,8 +4058,8 @@ class AdminEngine {
   normalizeAreaForComparison(a) {
     if (!a) return 'all';
     const s = String(a).toLowerCase().trim();
-    if (s.includes('groom')) return 'grooming';
-    if (s.includes('clinic') || s.includes('médic')) return 'clinica';
+    if (s.includes('groom') || s.includes('bañ') || s.includes('spa') || s.includes('peluq')) return 'grooming';
+    if (s.includes('clinic') || s.includes('clínic') || s.includes('médic') || s.includes('medic') || s.includes('veterin')) return 'clinica';
     if (s.includes('hotel') || s.includes('guarder') || s.includes('suite')) return 'hotel';
     if (s.includes('tiend') || s.includes('boutique')) return 'tienda';
     if (s === 'all' || s.includes('toda')) return 'all';
