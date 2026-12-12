@@ -589,5 +589,160 @@ class TestAvatarTurnAudit(unittest.TestCase):
             else:
                 os.environ.pop("STAGING_TEST_CLIENT_PIN", None)
 
+    def test_calendar_pii_role_filter_canary_nonce_and_unified_401(self):
+        """
+        1. /api/v1/calendario/eventos, /pendientes y /feed.ics con filtro por rol:
+           - Anónimo: sin nombres ni teléfonos en /eventos y /feed.ics; /pendientes -> 401.
+           - Cliente: solo sus propias citas en /eventos; /pendientes -> 401.
+           - Staff: acceso completo en /eventos, /pendientes (200) y /feed.ics.
+        2. Canario SESSION_NONCE de 6 hex chars solo en APP_ENV=staging para sesiones firmadas.
+        3. /api/session/client-login devuelve idéntico 401 ('No se pudo verificar el acceso.')
+           tanto para tutor inexistente como para PIN inválido.
+        """
+        import re as _re
+        from unittest.mock import patch
+        import db
+        from server import _seed_staging_test_client_pin_if_configured, calendar_engine
+        from teamilyClient import TeamilyGeoAResponse
+
+        orig_env = os.environ.get("APP_ENV")
+        orig_pin = os.environ.get("STAGING_TEST_CLIENT_PIN")
+        try:
+            os.environ["APP_ENV"] = "staging"
+            os.environ["STAGING_TEST_CLIENT_PIN"] = "PinCanaryStaging_7741"
+            self.assertTrue(_seed_staging_test_client_pin_if_configured())
+
+            # Sembrar una cita en memoria con datos sensibles de otro tutor para comprobar filtro
+            if calendar_engine:
+                calendar_engine._memory_appointments.append({
+                    "id": "APT-PRIV-999",
+                    "codigo": "APT-PRIV-999",
+                    "tutor_id": 99999,
+                    "pet_id": "PET-OTRO-999",
+                    "pet": "Princesa Secreta",
+                    "mascota_nombre": "Princesa Secreta",
+                    "tutor": "Tutor Confidencial",
+                    "tutor_nombre": "Tutor Confidencial",
+                    "phone": "+58 414-0001122",
+                    "tutor_telefono": "+58 414-0001122",
+                    "area": "grooming",
+                    "date": "2026-12-15",
+                    "time": "10:00",
+                    "estado": "confirmada",
+                })
+
+            # 1a. Anónimo en calendario
+            c_anon = TestClient(app)
+            r_ev_anon = c_anon.get("/api/v1/calendario/eventos")
+            self.assertEqual(r_ev_anon.status_code, 200)
+            ev_anon_text = r_ev_anon.text
+            self.assertEqual(r_ev_anon.json().get("caller_role"), "anonymous")
+            for pii in ["Tutor Confidencial", "414-0001122", "Princesa Secreta", "Sofía Rodríguez", "414-9988776"]:
+                self.assertNotIn(pii, ev_anon_text)
+            for item in (r_ev_anon.json().get("citas") or []):
+                for forbidden_k in ("tutor_nombre", "tutor_telefono", "tutor", "phone", "mascota_nombre", "pet", "notas"):
+                    self.assertNotIn(forbidden_k, item)
+
+            r_pend_anon = c_anon.get("/api/v1/calendario/pendientes")
+            self.assertEqual(r_pend_anon.status_code, 401)
+            self.assertEqual(r_pend_anon.json().get("message"), "No se pudo verificar el acceso.")
+
+            r_ics_anon = c_anon.get("/api/v1/calendario/feed.ics")
+            self.assertEqual(r_ics_anon.status_code, 200)
+            for pii in ["Tutor Confidencial", "414-0001122", "Princesa Secreta"]:
+                self.assertNotIn(pii, r_ics_anon.text)
+
+            # 1b. Cliente verificado en calendario (ve solo lo suyo; /pendientes -> 401)
+            c_cli = TestClient(app)
+            r_login_ok = c_cli.post(
+                "/api/session/client-login",
+                json={"pet_id": "PET-104", "identifier": "Sofía Rodríguez", "pin": "PinCanaryStaging_7741"},
+            )
+            self.assertEqual(r_login_ok.status_code, 200)
+
+            r_ev_cli = c_cli.get("/api/v1/calendario/eventos")
+            self.assertEqual(r_ev_cli.status_code, 200)
+            self.assertEqual(r_ev_cli.json().get("caller_role"), "client")
+            self.assertNotIn("Tutor Confidencial", r_ev_cli.text)
+            self.assertNotIn("414-0001122", r_ev_cli.text)
+            self.assertEqual(c_cli.get("/api/v1/calendario/pendientes").status_code, 401)
+
+            # 1c. Staff verificado en calendario (ve todo; /pendientes -> 200)
+            staff_jwt_1 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_ev_staff = c_anon.get("/api/v1/calendario/eventos", headers={"Authorization": f"Bearer {staff_jwt_1}"})
+            self.assertEqual(r_ev_staff.status_code, 200)
+            self.assertEqual(r_ev_staff.json().get("caller_role"), "staff")
+            self.assertIn("Tutor Confidencial", r_ev_staff.text)
+            staff_jwt_2 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            self.assertEqual(
+                c_anon.get("/api/v1/calendario/pendientes", headers={"Authorization": f"Bearer {staff_jwt_2}"}).status_code,
+                200,
+            )
+
+            # 2. Prueba 3 — Rechazo unificado 401 en /api/session/client-login
+            r_no_user = c_anon.post(
+                "/api/session/client-login",
+                json={"identifier": "UsuarioInexistente_99999", "pin": "abc"},
+            )
+            r_bad_pin = c_anon.post(
+                "/api/session/client-login",
+                json={"pet_id": "PET-104", "identifier": "Sofía Rodríguez", "pin": "PIN_EQUIVOCADO"},
+            )
+            self.assertEqual(r_no_user.status_code, 401)
+            self.assertEqual(r_bad_pin.status_code, 401)
+            self.assertEqual(r_no_user.json(), r_bad_pin.json())
+            self.assertEqual(r_bad_pin.json().get("message"), "No se pudo verificar el acceso.")
+
+            # 3. Canario SESSION_NONCE en staging para staff y cliente
+            captured_reqs = []
+
+            def _cap_send(self_c, req, **kw):
+                captured_reqs.append((req.input, dict(req.context or {})))
+                return TeamilyGeoAResponse(
+                    status_code=200,
+                    success=True,
+                    response_text="ok",
+                    data={"thread_id": "th-canary-1"},
+                    raw_body="{}",
+                    latency_ms=4.0,
+                )
+
+            with patch("teamilyClient.TeamilyGeoAClient.send_message", new=_cap_send):
+                staff_jwt_3 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+                r_s = c_anon.post(
+                    "/api/v1/avatar/chat",
+                    headers={"Authorization": f"Bearer {staff_jwt_3}"},
+                    json={"agent_id": "margaret", "message": "¿Cómo me llamo exactamente?"},
+                )
+                self.assertEqual(r_s.status_code, 200)
+                inp_s, ctx_s = captured_reqs[-1]
+                m_s = _re.search(r"display_name: .* · ([0-9A-F]{6})\b", inp_s)
+                self.assertIsNotNone(m_s, f"Faltó SESSION_NONCE en input staff: {inp_s}")
+                self.assertIn(m_s.group(1), str(ctx_s.get("display_name") or ""))
+
+                r_c = c_cli.post(
+                    "/api/v1/avatar/chat",
+                    json={"agent_id": "margaret", "message": "¿Cómo me llamo exactamente?"},
+                )
+                self.assertEqual(r_c.status_code, 200)
+                inp_c, ctx_c = captured_reqs[-1]
+                m_c = _re.search(r"display_name: Sofía Rodríguez · ([0-9A-F]{6})\b", inp_c)
+                self.assertIsNotNone(m_c, f"Faltó SESSION_NONCE en input cliente: {inp_c}")
+                self.assertIn(m_c.group(1), str(ctx_c.get("display_name") or ""))
+                self.assertNotEqual(m_s.group(1), m_c.group(1))
+        finally:
+            if calendar_engine:
+                calendar_engine._memory_appointments = [
+                    a for a in calendar_engine._memory_appointments if a.get("id") != "APT-PRIV-999"
+                ]
+            if orig_env is not None:
+                os.environ["APP_ENV"] = orig_env
+            else:
+                os.environ.pop("APP_ENV", None)
+            if orig_pin is not None:
+                os.environ["STAGING_TEST_CLIENT_PIN"] = orig_pin
+            else:
+                os.environ.pop("STAGING_TEST_CLIENT_PIN", None)
+
 if __name__ == "__main__":
     unittest.main()

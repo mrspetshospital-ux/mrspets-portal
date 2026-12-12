@@ -151,7 +151,8 @@ def assemble_avatar_prompt(
     conversation_memory: Optional[List[Dict[str, Any]]] = None,
     id_token: Optional[str] = None,
     emit_server_verified_context: bool = False,
-    unverified_spoof_detected: bool = False
+    unverified_spoof_detected: bool = False,
+    session_nonce: Optional[str] = None
 ) -> str:
     """
     Ensamblado estricto del cuerpo `input` para el avatar.
@@ -190,13 +191,14 @@ def assemble_avatar_prompt(
                 or ""
             ).strip()
             if disp_name:
+                disp_with_nonce = f"{disp_name} · {session_nonce}" if session_nonce else disp_name
                 prompt_parts.append(
                     "[CONTEXTO DE SESION VERIFICADA]\n"
                     "verified: true\n"
                     "auth_level: staff_verified\n"
                     f"sub: {sub_val}\n"
                     "role: staff\n"
-                    f"display_name: {disp_name}\n"
+                    f"display_name: {disp_with_nonce}\n"
                     "treatment: personal_interno_directivo — Saluda con trato directivo interno. "
                     "NO uses saludo comercial de cliente ni derives a atención al cliente.\n"
                     "[FIN CONTEXTO]"
@@ -231,13 +233,14 @@ def assemble_avatar_prompt(
             effective_sub = pet_code_sub or sub_val
             pets_line = ", ".join(pet_labels)
             if disp_name:
+                disp_with_nonce = f"{disp_name} · {session_nonce}" if session_nonce else disp_name
                 prompt_parts.append(
                     "[CONTEXTO DE SESION VERIFICADA]\n"
                     "verified: true\n"
                     "auth_level: client_verified\n"
                     f"sub: {effective_sub}\n"
                     "role: client\n"
-                    f"display_name: {disp_name}\n"
+                    f"display_name: {disp_with_nonce}\n"
                     f"pets: {pets_line}\n"
                     "[FIN CONTEXTO]"
                 )

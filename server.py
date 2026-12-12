@@ -1201,7 +1201,7 @@ async def api_session_client_login(request: Request, response: Response):
         )
 
     if not row:
-        return JSONResponse(status_code=401, content={"ok": False, "error": "NOT_FOUND", "message": "Tutor no encontrado o inactivo."})
+        return JSONResponse(status_code=401, content={"ok": False, "error": "AUTH_FAILED", "message": "No se pudo verificar el acceso."})
 
     valido = False
     if row.get("password_hash"):
@@ -1212,7 +1212,7 @@ async def api_session_client_login(request: Request, response: Response):
         valido = True
 
     if not valido:
-        return JSONResponse(status_code=401, content={"ok": False, "error": "INVALID_PIN", "message": "Clave incorrecta."})
+        return JSONResponse(status_code=401, content={"ok": False, "error": "AUTH_FAILED", "message": "No se pudo verificar el acceso."})
 
     import sessionSecurity
     raw_token, sess_data = sessionSecurity.create_session(
@@ -4097,23 +4097,92 @@ def check_calendar_availability_endpoint(
     return ok(**res)
 
 
+def _resolve_calendar_caller_role(request: Request) -> Dict[str, Any]:
+    """
+    Resuelve la identidad real del llamante para endpoints de agenda/calendario
+    exclusivamente desde sesión firmada del servidor (__Host-mp_session o Bearer JWT).
+    Devuelve {"role": "staff" | "client" | "anonymous", "subject_id": str | None, "verified": bool}.
+    """
+    import sessionSecurity
+    auth_header = (
+        request.headers.get("authorization")
+        or request.headers.get("Authorization")
+        or request.headers.get("x-mp-session")
+        or request.headers.get("X-MP-Session")
+    )
+    if auth_header:
+        ok_jwt, t_sess, _, _ = sessionSecurity.verify_avatar_jwt(auth_header, request=request)
+        if ok_jwt and t_sess:
+            r_low = str(t_sess.get("role") or "").strip().lower()
+            norm_r = "staff" if r_low in ("staff", "staff_admin", "admin") else ("client" if r_low in ("client", "cliente", "tutor") else "anonymous")
+            return {"role": norm_r, "subject_id": str(t_sess.get("subject_id") or "") or None, "verified": norm_r != "anonymous"}
+
+    v_sess = sessionSecurity.get_verified_session(request)
+    if v_sess and (v_sess.get("verified") or v_sess.get("auth_level") in ("staff_authenticated", "staff_verified", "client_verified")):
+        r_low = str(v_sess.get("role") or "").strip().lower()
+        norm_r = "staff" if r_low in ("staff", "staff_admin", "admin") else ("client" if r_low in ("client", "cliente", "tutor") else "anonymous")
+        subj = str(v_sess.get("subject_id") or v_sess.get("staff_id") or "") or None
+        return {"role": norm_r, "subject_id": subj, "verified": norm_r != "anonymous"}
+
+    return {"role": "anonymous", "subject_id": None, "verified": False}
+
+
+def _sanitize_anonymous_calendar_event(ev: Dict[str, Any]) -> Dict[str, Any]:
+    """Para anónimos devuelve únicamente disponibilidad/cupo ocupado (fecha, hora, área, estado), NUNCA nombres ni teléfonos."""
+    raw_fh = str(ev.get("fecha_hora") or "")
+    date_part = str(ev.get("fecha_dia") or ev.get("date") or raw_fh.split("T")[0].split(" ")[0] or "")
+    time_part = str(ev.get("time") or "")
+    if not time_part:
+        if "T" in raw_fh:
+            time_part = raw_fh.split("T", 1)[1][:5]
+        elif " " in raw_fh:
+            time_part = raw_fh.split(" ", 1)[1][:5]
+    return {
+        "area": ev.get("area") or "grooming",
+        "date": date_part,
+        "time": time_part,
+        "fecha_hora": raw_fh or (f"{date_part}T{time_part}:00" if date_part and time_part else ""),
+        "estado": ev.get("estado") or "ocupado",
+        "occupied": True,
+    }
+
+
 @app.get("/api/v1/calendario/eventos")
 def get_calendar_events_endpoint(
+    request: Request,
     desde: Optional[str] = Query(None),
     hasta: Optional[str] = Query(None),
     area: Optional[str] = Query(None)
 ):
     if not calendar_engine:
         raise HTTPException(500, "Motor de calendario no inicializado")
-    
+
+    caller = _resolve_calendar_caller_role(request)
+    caller_role = caller["role"]
+    caller_sub = caller["subject_id"]
+
     appts = []
+    client_pet_ids = set()
+    client_pet_codes = set()
     try:
-        sql = """SELECT c.*, m.nombre AS mascota_nombre, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
+        sql = """SELECT c.*, m.nombre AS mascota_nombre, m.codigo AS mascota_codigo, m.tutor_id AS tutor_id,
+                        t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
                  FROM citas c
                  JOIN mascotas m ON m.id = c.mascota_id
                  JOIN tutores t ON t.id = m.tutor_id
                  WHERE c.activo=TRUE"""
         params = []
+        if caller_role == "client":
+            if caller_sub and str(caller_sub).isdigit():
+                sql += " AND m.tutor_id = %s"
+                params.append(int(caller_sub))
+                pet_rows = db.q("SELECT id, codigo FROM mascotas WHERE tutor_id=%s AND activo=TRUE", (int(caller_sub),)) or []
+                for pr in pet_rows:
+                    client_pet_ids.add(str(pr.get("id")))
+                    if pr.get("codigo"):
+                        client_pet_codes.add(str(pr.get("codigo")).strip().upper())
+            else:
+                sql += " AND 1=0"
         if desde:
             sql += " AND c.fecha_hora >= %s"
             params.append(desde)
@@ -4124,22 +4193,51 @@ def get_calendar_events_endpoint(
             sql += " AND c.area = %s"
             params.append(area)
         sql += " ORDER BY c.fecha_hora ASC"
-        appts = db.q(sql, tuple(params))
+        appts = db.q(sql, tuple(params)) or []
     except Exception:
         appts = []
 
-    # Combinar citas de memoria para que citas creadas en vivo nunca se pierdan
+    # Combinar citas de memoria respetando estrictamente el rol del llamante
     all_appts = list(appts) if appts else []
     for m in (calendar_engine._memory_appointments or []):
         m_id = m.get("codigo") or m.get("id")
-        if not any((a.get("codigo") == m_id or a.get("id") == m_id) for a in all_appts):
-            all_appts.append(m)
+        if any((a.get("codigo") == m_id or a.get("id") == m_id) for a in all_appts):
+            continue
+        if caller_role == "client":
+            m_tid = str(m.get("tutor_id") or "")
+            m_pid = str(m.get("pet_id") or m.get("mascota_id") or "")
+            m_pcode = str(m.get("mascota_codigo") or m.get("pet_id") or "").strip().upper()
+            owned = (
+                (caller_sub and m_tid and m_tid == str(caller_sub))
+                or (m_pid and m_pid in client_pet_ids)
+                or (m_pcode and m_pcode in client_pet_codes)
+            )
+            if not owned:
+                continue
+        all_appts.append(m)
+
+    if caller_role == "anonymous":
+        filtered_appts = [_sanitize_anonymous_calendar_event(a) for a in all_appts]
+    else:
+        filtered_appts = all_appts
 
     blocks = calendar_engine.get_blocked_slots(area=area)
+    if caller_role != "staff":
+        blocks = [
+            {
+                "id": b.get("id"),
+                "date": b.get("date"),
+                "time": b.get("time"),
+                "area": b.get("area"),
+                "recurrence": b.get("recurrence"),
+            }
+            for b in (blocks or [])
+        ]
 
     return ok(
-        citas=all_appts,
+        citas=filtered_appts,
         bloqueos=blocks,
+        caller_role=caller_role,
         regular_hours=calendar_engine.config.get("regular_hours"),
         rooms=calendar_engine.config.get("rooms"),
         last_synced_at=calendar_engine.config.get("last_synced_at")
@@ -4160,8 +4258,14 @@ async def add_calendar_appointment_endpoint(request: Request):
 
 
 @app.get("/api/v1/calendario/pendientes")
-def get_pending_calendar_appointments_endpoint():
-    """Retorna las citas en estado 'pendiente' para la bandeja de confirmación de Staff."""
+def get_pending_calendar_appointments_endpoint(request: Request):
+    """Retorna las citas en estado 'pendiente' EXCLUSIVAMENTE para Staff autenticado (401 en otro caso)."""
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] != "staff":
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
     try:
         sql = """SELECT c.*, m.nombre AS mascota_nombre, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
                  FROM citas c
@@ -4277,11 +4381,38 @@ async def sync_google_calendar_endpoint(request: Request):
 
 
 @app.get("/api/v1/calendario/feed.ics")
-def ical_feed_endpoint():
+def ical_feed_endpoint(request: Request):
     if not calendar_engine:
         raise HTTPException(500, "Motor de calendario no inicializado")
-    ics_content = calendar_engine.generate_ical_feed(days_ahead=30)
-    return Response(content=ics_content, media_type="text/calendar; charset=utf-8")
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] == "staff":
+        ics_content = calendar_engine.generate_ical_feed(days_ahead=30)
+        return Response(content=ics_content, media_type="text/calendar; charset=utf-8")
+
+    # Para no-staff (anónimo o cliente): devolver feed iCal sanitizado sin nombres de tutores, mascotas ni teléfonos
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Mrs Pets Corp//Public Availability Feed//ES",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        "X-WR-CALNAME:Mrs. Pets - Disponibilidad Pública",
+        "X-WR-TIMEZONE:America/Caracas",
+    ]
+    now_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for b in (calendar_engine.get_blocked_slots() or []):
+        d_raw = str(b.get("date") or "").replace("-", "")
+        if len(d_raw) == 8:
+            lines.extend([
+                "BEGIN:VEVENT",
+                f"UID:blk-{b.get('id', d_raw)}@mrspets",
+                f"DTSTAMP:{now_stamp}",
+                f"DTSTART;VALUE=DATE:{d_raw}",
+                "SUMMARY:Mrs. Pets - Horario No Disponible",
+                "END:VEVENT",
+            ])
+    lines.append("END:VCALENDAR")
+    return Response(content="\r\n".join(lines) + "\r\n", media_type="text/calendar; charset=utf-8")
 
 
 # =====================================================================
@@ -8994,6 +9125,17 @@ async def teamily_chat(request: Request):
             th_id = f"ephem_{uuid.uuid4().hex[:12]}"
             conv_memory = []
 
+        # Canario temporal SESSION_NONCE (solo en APP_ENV=staging y solo para sesiones firmadas válidas)
+        session_nonce = None
+        if (
+            is_jwt_valid
+            and trusted_session
+            and not unverified_spoof_turn
+            and os.environ.get("APP_ENV", "").strip().lower() == "staging"
+        ):
+            session_nonce = secrets.token_hex(3).upper()
+            log.info("SESSION_NONCE %s %s", str(subject_id or verified_sub or "unknown"), session_nonce)
+
         # Ensamblado estricto en servidor (cierra el portal, no el endpoint directo):
         # - Solo el backend emite [CONTEXTO DE SESION VERIFICADA] tras validar __Host-mp_session / JWT (staff o client).
         # - Ante intento de suplantación, emite [CONTEXTO DE SESION NO VERIFICADA].
@@ -9010,7 +9152,8 @@ async def teamily_chat(request: Request):
             conversation_memory=conv_memory,
             id_token=id_token_val,
             emit_server_verified_context=True,
-            unverified_spoof_detected=unverified_spoof_turn
+            unverified_spoof_detected=unverified_spoof_turn,
+            session_nonce=session_nonce
         )
 
         # Directiva tipada según la Sección 1.5 de la especificación
@@ -9019,6 +9162,10 @@ async def teamily_chat(request: Request):
         # D.1 & B5: Identificador de correlación único y registro previo en la bitácora ('en_curso')
         correlation_id = str(body.get("correlation_id") or body.get("message_id") or request.headers.get("x-message-id") or f"MSP-{uuid.uuid4().hex[:12].upper()}").strip()
         from teamilyClient import MARGARETTE_AGENT_ENDPOINT
+        resolved_display_audit = (
+            f"{u_name} · {session_nonce}" if (is_jwt_valid and trusted_session and u_name and session_nonce)
+            else (u_name if (is_jwt_valid and trusted_session) else None)
+        )
         sessionSecurity.record_turn_pre_call(
             correlation_id=correlation_id,
             session_id=th_id,
@@ -9026,7 +9173,7 @@ async def teamily_chat(request: Request):
             user_input=raw_user_msg or msg,
             endpoint_engine=MARGARETTE_AGENT_ENDPOINT,
             declared_identity=declared_identity_val,
-            resolved_identity=(u_name if (is_jwt_valid and trusted_session) else None),
+            resolved_identity=resolved_display_audit,
             id_token_audit=id_token_val
         )
 
@@ -9045,12 +9192,16 @@ async def teamily_chat(request: Request):
                         pet_names_ctx.append(_pn)
         pets_str_ctx = ",".join(pet_names_ctx)
         ctx_role = "staff" if is_staff_auth else ("cliente" if (is_jwt_valid and trusted_session) else "anonymous")
+        ctx_display_name = (
+            f"{u_name} · {session_nonce}" if (is_jwt_valid and trusted_session and u_name and session_nonce)
+            else (str(u_name) if (is_jwt_valid and trusted_session and u_name) else None)
+        )
         teamily_context_obj = {
             "verified": "true" if (is_jwt_valid and trusted_session) else "false",
             "auth_level": str(v_sess.get("auth_level", "anonymous")),
             "sub": (str(verified_sub or subject_id) if (is_jwt_valid and trusted_session and (verified_sub or subject_id)) else None),
             "role": ctx_role,
-            "display_name": (str(u_name) if (is_jwt_valid and trusted_session and u_name) else None),
+            "display_name": ctx_display_name,
             "pets": pets_str_ctx,
             "id_token": id_token_val,
         }

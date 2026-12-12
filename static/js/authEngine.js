@@ -1579,10 +1579,11 @@ class AuthEngine {
     if (!this.pendingPinPetId) return;
 
     const showPinError = (msg) => {
+      const genericMsg = msg || 'No se pudo verificar el acceso.';
       const errEl = document.getElementById('client-profile-pin-error');
       if (errEl) {
         errEl.style.display = 'block';
-        errEl.innerText = msg || '⚠️ Clave incorrecta. Acceso denegado a este perfil.';
+        errEl.innerText = genericMsg;
       }
       if (inputEl) {
         inputEl.style.borderColor = '#ef4444';
@@ -1591,12 +1592,12 @@ class AuthEngine {
         inputEl.select();
       }
       if (window.app && typeof window.app.showToast === 'function') {
-        window.app.showToast(msg || '⚠️ Clave incorrecta. Acceso denegado al perfil.', 'error');
+        window.app.showToast(genericMsg, 'error');
       }
     };
 
     if (!inputVal) {
-      showPinError('⚠️ Ingresa tu clave personal para continuar.');
+      showPinError('No se pudo verificar el acceso.');
       return;
     }
 
@@ -1605,9 +1606,9 @@ class AuthEngine {
     const ownerIdentifier = (patient && (patient.owner || patient.ownerName || patient.email || patient.rif)) || '';
 
     // Validación estricta y fail-closed EXCLUSIVAMENTE contra el servidor (/api/session/client-login).
-    // Sin PINs fijos ('1234'/'2026') ni comparación local; si el servidor rechaza o no responde, se deniega.
+    // Sin PINs fijos ni comparación local; ante cualquier rechazo o fallo se devuelve mensaje neutro único.
     let serverOk = false;
-    let serverErrMsg = '⚠️ Clave incorrecta. Acceso denegado a este perfil.';
+    const serverErrMsg = 'No se pudo verificar el acceso.';
     try {
       const resp = await fetch('/api/session/client-login', {
         method: 'POST',
@@ -1625,12 +1626,9 @@ class AuthEngine {
       } catch (_eJson) {}
       if (resp.ok && resData && resData.ok === true) {
         serverOk = true;
-      } else if (resData && resData.message) {
-        serverErrMsg = `⚠️ ${resData.message}`;
       }
     } catch (_netErr) {
       serverOk = false;
-      serverErrMsg = '⚠️ No se pudo verificar tu clave con el servidor. Acceso denegado (fail-closed).';
     }
 
     if (!serverOk) {
@@ -2651,7 +2649,7 @@ class AuthEngine {
       if (matched) {
         // Validación fail-closed exclusivamente contra /api/session/client-login en el servidor
         let cliOk = false;
-        let cliErrMsg = `❌ Clave personal incorrecta para ${matched.owner || user}. Acceso denegado.`;
+        const cliErrMsg = 'No se pudo verificar el acceso.';
         try {
           const cliRes = await fetch('/api/session/client-login', {
             method: 'POST',
@@ -2669,12 +2667,9 @@ class AuthEngine {
           } catch (_eCliJson) {}
           if (cliRes.ok && cliData && cliData.ok === true) {
             cliOk = true;
-          } else if (cliData && cliData.message) {
-            cliErrMsg = `❌ ${cliData.message}`;
           }
         } catch (_eCliNet) {
           cliOk = false;
-          cliErrMsg = '⚠️ No se pudo validar la clave con el servidor. Acceso denegado.';
         }
 
         if (cliOk) {
