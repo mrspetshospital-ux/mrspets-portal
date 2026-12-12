@@ -360,9 +360,11 @@ class TestAvatarTurnAudit(unittest.TestCase):
         import server
 
         orig_env = os.environ.get("APP_ENV")
+        orig_svc = os.environ.get("RENDER_SERVICE_NAME")
         try:
-            # 1. Guarda de producción: postgres + APP_ENV != 'staging' -> RuntimeError antes de init_schema()
-            os.environ["APP_ENV"] = "production"
+            # 1. Guarda de PostgreSQL: APP_ENV ausente o inválido (sin servicio oficial) -> RuntimeError antes de init_schema()
+            os.environ.pop("RENDER_SERVICE_NAME", None)
+            os.environ["APP_ENV"] = "unknown_env"
             with patch.object(db, "IS_POSTGRES", True), patch.object(db, "init_schema") as mock_init:
                 with self.assertRaises(RuntimeError):
                     server._startup()
@@ -374,7 +376,7 @@ class TestAvatarTurnAudit(unittest.TestCase):
                     server._startup()
                 mock_init.assert_not_called()
 
-            # 2. En APP_ENV='staging', '2026'/'1234' NO autentican cuentas sin hash coincidente
+            # 2. En APP_ENV='staging' o 'production', '2026'/'1234' NO autentican cuentas sin hash coincidente
             os.environ["APP_ENV"] = "staging"
             r_bad_1 = self.client.post("/api/session/login", json={"username": "harryt", "password": "1234"})
             self.assertEqual(r_bad_1.status_code, 401)
@@ -385,6 +387,10 @@ class TestAvatarTurnAudit(unittest.TestCase):
                 os.environ["APP_ENV"] = orig_env
             else:
                 os.environ.pop("APP_ENV", None)
+            if orig_svc is not None:
+                os.environ["RENDER_SERVICE_NAME"] = orig_svc
+            else:
+                os.environ.pop("RENDER_SERVICE_NAME", None)
 
     def test_verify_control_key_autodeploy_401_and_orchestrate_honesty(self):
         """

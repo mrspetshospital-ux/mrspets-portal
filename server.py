@@ -286,21 +286,26 @@ def _seed_staging_test_client_pin_if_configured() -> bool:
 
 @app.on_event("startup")
 def _startup():
-    app_env = os.environ.get("APP_ENV", "").strip().lower()
+    raw_app_env = os.environ.get("APP_ENV", "").strip().lower()
+    render_svc = os.environ.get("RENDER_SERVICE_NAME", "").strip().lower()
+    if not raw_app_env and render_svc == "mrspets-portal":
+        app_env = "production"
+    else:
+        app_env = raw_app_env
     is_remote_or_staging = _is_remote_or_staging_env()
 
-    # GUARDA DE PRODUCCIÓN (Advertencia 2):
-    # Si el motor es PostgreSQL y el entorno NO está marcado explícitamente como APP_ENV=staging,
-    # el arranque se niega a ejecutarse antes de tocar esquema o sembrar datos.
-    if db.IS_POSTGRES and app_env != "staging":
+    # GUARDA DE PRODUCCIÓN:
+    # Si el motor es PostgreSQL, solo se permite arrancar en entornos explícitos ('staging' o 'production').
+    # Si APP_ENV falta o es un valor desconocido (y no es el servicio oficial mrspets-portal), bloquea arranque.
+    if db.IS_POSTGRES and app_env not in ("staging", "production"):
         err_msg = (
-            f"ARRANQUE BLOQUEADO POR SEGURIDAD: motor=postgres con APP_ENV='{app_env or 'unset'}' != 'staging'. "
-            "Se niega la ejecución de init_schema() para evitar escrituras accidentales sobre la base de producción."
+            f"ARRANQUE BLOQUEADO POR SEGURIDAD: motor=postgres con APP_ENV='{app_env or 'unset'}' "
+            "(solo se permite 'staging' o 'production'). Se niega init_schema() para evitar escrituras accidentales."
         )
         log.critical(err_msg)
         raise RuntimeError(err_msg)
 
-    log.info("Arrancando Mrs Pets staging | motor=%s | env=%s",
+    log.info("Arrancando Mrs Pets | motor=%s | env=%s",
              "postgres" if db.IS_POSTGRES else "sqlite", app_env or "local")
     validate_startup_critical_env()
     try:
@@ -10389,7 +10394,10 @@ def get_service_version_info():
         "commit": commit_sha,
         "build": build_id,
         "deploy_id": deploy_id,
-        "env": os.environ.get("APP_ENV", "").strip().lower() or "local",
+        "env": (
+            os.environ.get("APP_ENV", "").strip().lower()
+            or ("production" if os.environ.get("RENDER_SERVICE_NAME", "").strip().lower() == "mrspets-portal" else "local")
+        ),
         "database": "postgres" if db.IS_POSTGRES else "sqlite",
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
