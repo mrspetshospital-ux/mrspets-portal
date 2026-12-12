@@ -4222,7 +4222,8 @@ def get_calendar_events_endpoint(
         all_appts.append(m)
 
     if caller_role == "anonymous":
-        filtered_appts = [_sanitize_anonymous_calendar_event(a) for a in all_appts]
+        # Observación de Margarette: un anónimo no debe ver ni nombres/teléfonos ni el volumen de la agenda del día.
+        filtered_appts = []
     else:
         filtered_appts = all_appts
 
@@ -4253,11 +4254,19 @@ def get_calendar_events_endpoint(
 async def add_calendar_appointment_endpoint(request: Request):
     if not calendar_engine:
         raise HTTPException(500, "Motor de calendario no inicializado")
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] == "anonymous":
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
     try:
         body = await request.json()
     except Exception:
         body = {}
-    
+
+    if caller["role"] == "client" and caller.get("subject_id"):
+        body["tutor_id"] = caller["subject_id"]
     appt = calendar_engine.add_appointment(body)
     return ok(cita=appt)
 
@@ -4285,22 +4294,52 @@ def get_pending_calendar_appointments_endpoint(request: Request):
 
 
 @app.post("/api/v1/calendario/citas/{code_or_id}/aprobar")
-async def approve_calendar_appointment_endpoint(code_or_id: str):
-    """Aprueba una cita pendiente, actualizando estado='confirmada' en BD y sincronizando con Google Calendar."""
+async def approve_calendar_appointment_endpoint(code_or_id: str, request: Request):
+    """Aprueba una cita pendiente EXCLUSIVAMENTE para Staff autenticado, actualizando PostgreSQL y memoria."""
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] != "staff":
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
     try:
-        db.execute(
-            "UPDATE citas SET estado='confirmada', updated_at=NOW() WHERE (codigo=%s OR id::text=%s) AND activo=TRUE",
-            (code_or_id, code_or_id)
-        )
-        c = db.q(
-            """SELECT c.*, m.nombre AS mascota_nombre, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
-               FROM citas c
-               JOIN mascotas m ON m.id = c.mascota_id
-               JOIN tutores t ON t.id = m.tutor_id
-               WHERE (c.codigo=%s OR c.id::text=%s) AND c.activo=TRUE LIMIT 1""",
-            (code_or_id, code_or_id), one=True
-        )
+        if str(code_or_id).isdigit():
+            db.execute(
+                "UPDATE citas SET estado='confirmada' WHERE (codigo=%s OR id=%s) AND activo=TRUE",
+                (str(code_or_id), int(code_or_id))
+            )
+            c = db.q(
+                """SELECT c.*, m.nombre AS mascota_nombre, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
+                   FROM citas c
+                   JOIN mascotas m ON m.id = c.mascota_id
+                   JOIN tutores t ON t.id = m.tutor_id
+                   WHERE (c.codigo=%s OR c.id=%s) AND c.activo=TRUE LIMIT 1""",
+                (str(code_or_id), int(code_or_id)), one=True
+            )
+        else:
+            db.execute(
+                "UPDATE citas SET estado='confirmada' WHERE codigo=%s AND activo=TRUE",
+                (str(code_or_id),)
+            )
+            c = db.q(
+                """SELECT c.*, m.nombre AS mascota_nombre, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
+                   FROM citas c
+                   JOIN mascotas m ON m.id = c.mascota_id
+                   JOIN tutores t ON t.id = m.tutor_id
+                   WHERE c.codigo=%s AND c.activo=TRUE LIMIT 1""",
+                (str(code_or_id),), one=True
+            )
+        if calendar_engine:
+            for m_appt in (calendar_engine._memory_appointments or []):
+                if str(m_appt.get("codigo") or m_appt.get("id")) == str(code_or_id):
+                    m_appt["estado"] = "confirmada"
+                    m_appt["status"] = "Aprobado por Staff"
         if c and calendar_engine:
+            raw_fh = str(c.get("fecha_hora", ""))
+            date_part = raw_fh.split(" ")[0].split("T")[0]
+            time_part = calendar_engine.normalize_time_24h(
+                raw_fh.split("T", 1)[1][:5] if "T" in raw_fh else (raw_fh.split(" ", 1)[1][:5] if " " in raw_fh else "10:00")
+            )
             appt_dict = {
                 "id": c["codigo"],
                 "codigo": c["codigo"],
@@ -4309,8 +4348,8 @@ async def approve_calendar_appointment_endpoint(code_or_id: str):
                 "phone": c.get("tutor_telefono", ""),
                 "area": c.get("area", "grooming"),
                 "service": c.get("notas", "Servicio"),
-                "date": str(c.get("fecha_hora", "")).split(" ")[0].split("T")[0],
-                "time": str(c.get("fecha_hora", "")).split(" ")[1][:5] if " " in str(c.get("fecha_hora", "")) else "10:00",
+                "date": date_part,
+                "time": time_part,
                 "status": "Aprobado por Staff",
                 "account_email": TARGET_GCAL_ACCOUNT
             }
@@ -4319,6 +4358,99 @@ async def approve_calendar_appointment_endpoint(code_or_id: str):
         return ok(status="approved", codigo=code_or_id)
     except Exception as e:
         return ok(status="error", message=str(e))
+
+
+@app.post("/api/staff/client-pin")
+async def staff_update_client_pin_endpoint(request: Request):
+    """
+    Permite a personal staff autenticado cambiar/asignar el PIN de un cliente directamente desde el perfil
+    del portal y persistirlo como hash PBKDF2 en PostgreSQL (tutores.pin_hash).
+    Rechaza PINs débiles/quemados ('1234', '2026', < 4 caracteres).
+    """
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] != "staff":
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    new_pin = str(body.get("new_pin") or body.get("pin") or "").strip()
+    if len(new_pin) < 4 or new_pin in ("1234", "2026", "0000"):
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "WEAK_PIN", "message": "La clave debe tener al menos 4 caracteres y no puede ser 1234, 2026 ni 0000."}
+        )
+
+    pet_id_in = str(body.get("pet_id") or "").strip()
+    owner_in = str(body.get("owner") or body.get("nombre") or "").strip()
+    email_in = str(body.get("email") or "").strip()
+    rif_in = str(body.get("rif") or "").strip()
+    phone_in = str(body.get("phone") or body.get("telefono") or "").strip()
+    pet_name_in = str(body.get("pet_name") or "").strip()
+
+    row = None
+    if pet_id_in:
+        p_row = db.q(
+            "SELECT tutor_id FROM mascotas WHERE UPPER(codigo)=UPPER(%s) AND activo=TRUE LIMIT 1",
+            (pet_id_in,),
+            one=True,
+        )
+        if p_row and p_row.get("tutor_id"):
+            row = db.q("SELECT * FROM tutores WHERE id=%s AND activo=TRUE LIMIT 1", (p_row["tutor_id"],), one=True)
+
+    if not row:
+        rif_n = norm_rif(rif_in) if rif_in else None
+        tel_n = norm_phone(phone_in) if phone_in else None
+        if owner_in or email_in or rif_n or tel_n:
+            row = db.q(
+                """SELECT * FROM tutores WHERE activo=TRUE AND (
+                       (%s <> '' AND LOWER(nombre)=LOWER(%s))
+                    OR (%s <> '' AND LOWER(email)=LOWER(%s))
+                    OR (%s IS NOT NULL AND rif_norm=%s)
+                    OR (%s IS NOT NULL AND telefono_norm=%s)
+                ) LIMIT 1""",
+                (owner_in, owner_in, email_in, email_in, rif_n, rif_n, tel_n, tel_n),
+                one=True,
+            )
+
+    new_hash = sec.hash_password(new_pin)
+    if row:
+        tutor_id = row["id"]
+        db.execute("UPDATE tutores SET pin_hash=%s WHERE id=%s", (new_hash, tutor_id))
+    elif owner_in:
+        tutor_id = db.execute(
+            """INSERT INTO tutores (nombre, rif, rif_norm, telefono, telefono_norm, email, pin_hash, activo)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,TRUE) RETURNING id""",
+            (
+                owner_in,
+                rif_in or None,
+                norm_rif(rif_in) if rif_in else None,
+                phone_in or None,
+                norm_phone(phone_in) if phone_in else None,
+                email_in or None,
+                new_hash,
+            ),
+            returning=True,
+        )
+        if tutor_id and pet_id_in:
+            ex_pet = db.q("SELECT id FROM mascotas WHERE UPPER(codigo)=UPPER(%s) LIMIT 1", (pet_id_in,), one=True)
+            if not ex_pet:
+                db.execute(
+                    "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES (%s,%s,%s,%s,TRUE)",
+                    (pet_id_in, tutor_id, pet_name_in or "Mascota VIP", "Canino"),
+                )
+    else:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "NOT_FOUND", "message": "Tutor no encontrado para actualizar clave."}
+        )
+
+    sec.audit("tutores", "STAFF_PIN_UPDATE", tutor_id, usuario={"tipo": "staff", "id": caller.get("subject_id")}, ip=client_ip(request))
+    return ok(tutor_id=tutor_id, updated=True)
 
 
 @app.post("/api/v1/calendario/bloquear")
@@ -9139,7 +9271,13 @@ async def teamily_chat(request: Request):
             and os.environ.get("APP_ENV", "").strip().lower() == "staging"
         ):
             session_nonce = secrets.token_hex(3).upper()
-            log.info("SESSION_NONCE %s %s", str(subject_id or verified_sub or "unknown"), session_nonce)
+            # Emitir sub trazable (ej. PET-104 o tutor_<id> en vez del índice numérico suelto)
+            traceable_sub = str(subject_id or verified_sub or "unknown")
+            if not is_staff_auth:
+                mascotas_log = (client_info or {}).get("mascotas") if isinstance(client_info, dict) else []
+                first_code = next((str(m.get("codigo")).strip() for m in (mascotas_log or []) if isinstance(m, dict) and m.get("codigo")), "")
+                traceable_sub = first_code or (f"tutor_{traceable_sub}" if traceable_sub.isdigit() else traceable_sub)
+            log.info("SESSION_NONCE %s %s", traceable_sub, session_nonce)
 
         # Ensamblado estricto en servidor (cierra el portal, no el endpoint directo):
         # - Solo el backend emite [CONTEXTO DE SESION VERIFICADA] tras validar __Host-mp_session / JWT (staff o client).

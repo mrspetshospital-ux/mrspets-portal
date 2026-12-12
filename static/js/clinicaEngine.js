@@ -2129,6 +2129,7 @@ class ClinicaEngine {
       try {
         fetch('/api/v1/calendario/citas', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: bookingId,
@@ -2995,6 +2996,7 @@ class ClinicaEngine {
     try {
       fetch('/api/v1/calendario/citas', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: bookingId,
@@ -3375,6 +3377,7 @@ class ClinicaEngine {
         try {
           fetch('/api/v1/calendario/citas', {
             method: 'POST',
+            credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               id: bookingId,

@@ -6,6 +6,7 @@ y sincronización bidireccional con Google Calendar vía Make.com.
 """
 
 import os
+import re
 import json
 import logging
 import urllib.request
@@ -221,6 +222,31 @@ class CalendarEngine:
             return True
         return False
 
+    @staticmethod
+    def normalize_time_24h(time_str: Optional[str], default: str = "09:00") -> str:
+        """Convierte cualquier hora ('9:00', '10:30 AM', '2:30 PM', '14:00:00') a formato 24h 'HH:MM'."""
+        raw = str(time_str or "").strip().upper()
+        if not raw:
+            return default
+        m = re.match(r"^(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*(A\.?M\.?|P\.?M\.?)?", raw)
+        if not m:
+            return default
+        hour = int(m.group(1))
+        minute = int(m.group(2) or "0")
+        ampm = (m.group(3) or "").replace(".", "")
+        if ampm == "PM" and hour < 12:
+            hour += 12
+        elif ampm == "AM" and hour == 12:
+            hour = 0
+        hour = max(0, min(23, hour))
+        minute = max(0, min(59, minute))
+        return f"{hour:02d}:{minute:02d}"
+
+    @staticmethod
+    def local_venezuela_date_iso() -> str:
+        """Fecha actual en hora local Venezuela (UTC-4), evitando desfase UTC tras las 8:00 p.m."""
+        return datetime.now(timezone(timedelta(hours=-4))).strftime("%Y-%m-%d")
+
     def add_appointment(self, appt_data: dict) -> dict:
         """Registra una cita en memoria / base de datos y la almacena persistentemente."""
         if not appt_data.get("id"):
@@ -228,32 +254,70 @@ class CalendarEngine:
         appt_data["codigo"] = appt_data.get("id")
         appt_data["activo"] = True
 
+        # Normalizar fecha (hora Venezuela UTC-4 si falta) y hora 24h HH:MM
+        raw_date = str(appt_data.get("date") or appt_data.get("fecha_dia") or "").split("T")[0].split(" ")[0].strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", raw_date):
+            raw_date = self.local_venezuela_date_iso()
+        norm_time = self.normalize_time_24h(appt_data.get("time") or appt_data.get("hora"), default="09:00")
+        appt_data["date"] = raw_date
+        appt_data["fecha_dia"] = raw_date
+        appt_data["time"] = norm_time
+        appt_data["fecha_hora"] = f"{raw_date}T{norm_time}:00-04:00"
+
         # Evitar duplicados por id/codigo
         self._memory_appointments = [a for a in self._memory_appointments if a.get("id") != appt_data["id"] and a.get("codigo") != appt_data["codigo"]]
         self._memory_appointments.append(appt_data)
 
-        # También intentar persistir en DB si existe y no fue insertada previamente
+        # Persistir en DB (resolviendo mascota_id entero para PostgreSQL)
         if not appt_data.get("cita_id"):
             try:
                 import db
-                pet_id = appt_data.get("pet_id") or appt_data.get("mascota_id")
-                if not pet_id:
-                    p_row = db.q("SELECT id FROM mascotas WHERE activo=TRUE LIMIT 1", one=True)
+                raw_pet_ref = appt_data.get("mascota_id") or appt_data.get("pet_id")
+                pet_id_int = None
+                if raw_pet_ref is not None and str(raw_pet_ref).strip().isdigit():
+                    pet_id_int = int(str(raw_pet_ref).strip())
+                elif raw_pet_ref:
+                    p_row = db.q(
+                        "SELECT id FROM mascotas WHERE UPPER(codigo)=UPPER(%s) AND activo=TRUE LIMIT 1",
+                        (str(raw_pet_ref).strip(),),
+                        one=True,
+                    )
                     if p_row:
-                        pet_id = p_row["id"]
-                if pet_id:
-                    fecha_hora = f"{appt_data.get('date')} {appt_data.get('time', '09:00')}:00-04:00"
-                    estado_val = "confirmada" if "Aprobado" in str(appt_data.get("status", "")) else "pendiente"
-                    sql = """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, estado, notas, activo)
-                             VALUES (%s, %s, %s, %s, %s, %s, TRUE)"""
-                    db.execute(sql, (
-                        appt_data["codigo"],
-                        pet_id,
-                        appt_data.get("area", "grooming"),
-                        fecha_hora,
-                        estado_val,
-                        f"{appt_data.get('pet')} - {appt_data.get('tutor')} ({appt_data.get('service')})"
-                    ))
+                        pet_id_int = int(p_row["id"])
+                if not pet_id_int and appt_data.get("pet"):
+                    p_row = db.q(
+                        "SELECT id FROM mascotas WHERE LOWER(nombre)=LOWER(%s) AND activo=TRUE LIMIT 1",
+                        (str(appt_data.get("pet")).strip(),),
+                        one=True,
+                    )
+                    if p_row:
+                        pet_id_int = int(p_row["id"])
+                if not pet_id_int:
+                    p_row = db.q("SELECT id FROM mascotas WHERE activo=TRUE ORDER BY id ASC LIMIT 1", one=True)
+                    if p_row:
+                        pet_id_int = int(p_row["id"])
+
+                if pet_id_int:
+                    fecha_hora = f"{raw_date} {norm_time}:00-04:00"
+                    raw_status = str(appt_data.get("estado") or appt_data.get("status") or "").lower()
+                    estado_val = "confirmada" if ("confirm" in raw_status or "aprobad" in raw_status) else "pendiente"
+                    area_val = str(appt_data.get("area") or "grooming").strip().lower()
+                    notas_val = f"{appt_data.get('pet') or 'Mascota'} - {appt_data.get('tutor') or 'Tutor'} ({appt_data.get('service') or area_val})"
+                    existing = db.q("SELECT id FROM citas WHERE codigo=%s LIMIT 1", (appt_data["codigo"],), one=True)
+                    if existing:
+                        db.execute(
+                            "UPDATE citas SET mascota_id=%s, area=%s, fecha_hora=%s, estado=%s, notas=%s, activo=TRUE WHERE id=%s",
+                            (pet_id_int, area_val, fecha_hora, estado_val, notas_val, existing["id"]),
+                        )
+                        appt_data["cita_id"] = existing["id"]
+                    else:
+                        new_cid = db.execute(
+                            """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, estado, notas, activo)
+                               VALUES (%s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+                            (appt_data["codigo"], pet_id_int, area_val, fecha_hora, estado_val, notas_val),
+                            returning=True,
+                        )
+                        appt_data["cita_id"] = new_cid
             except Exception as _e_add:
                 log.warning("No se pudo persistir cita en DB desde calendarEngine: %s", _e_add)
 

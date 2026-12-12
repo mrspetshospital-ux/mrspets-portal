@@ -637,17 +637,54 @@ class TestAvatarTurnAudit(unittest.TestCase):
                     "estado": "confirmada",
                 })
 
-            # 1a. Anónimo en calendario
+            # 1a. Anónimo en calendario (sin nombres, sin teléfonos y SIN exponer volumen de citas del día)
             c_anon = TestClient(app)
             r_ev_anon = c_anon.get("/api/v1/calendario/eventos")
             self.assertEqual(r_ev_anon.status_code, 200)
             ev_anon_text = r_ev_anon.text
             self.assertEqual(r_ev_anon.json().get("caller_role"), "anonymous")
+            self.assertEqual(r_ev_anon.json().get("citas"), [])
             for pii in ["Tutor Confidencial", "414-0001122", "Princesa Secreta", "Sofía Rodríguez", "414-9988776"]:
                 self.assertNotIn(pii, ev_anon_text)
-            for item in (r_ev_anon.json().get("citas") or []):
-                for forbidden_k in ("tutor_nombre", "tutor_telefono", "tutor", "phone", "mascota_nombre", "pet", "notas"):
-                    self.assertNotIn(forbidden_k, item)
+
+            # Anónimo no puede crear ni aprobar citas
+            self.assertEqual(c_anon.post("/api/v1/calendario/citas", json={"area": "grooming"}).status_code, 401)
+            self.assertEqual(c_anon.post("/api/v1/calendario/citas/APT-PRIV-999/aprobar").status_code, 401)
+            self.assertEqual(c_anon.post("/api/staff/client-pin", json={"pet_id": "PET-104", "new_pin": "987654"}).status_code, 401)
+
+            # Staff crea cita con hora 12h AM/PM y código PET-104 -> se normaliza a 14:30 y se aprueba en BD
+            st_jwt_cal1 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_cal_add = c_anon.post(
+                "/api/v1/calendario/citas",
+                headers={"Authorization": f"Bearer {st_jwt_cal1}"},
+                json={"id": "APT-TEST-PM-01", "area": "grooming", "date": "2026-12-16", "time": "2:30 PM", "pet_id": "PET-104", "pet": "Luna", "tutor": "Sofía Rodríguez"},
+            )
+            self.assertEqual(r_cal_add.status_code, 200)
+            self.assertEqual(r_cal_add.json()["cita"]["time"], "14:30")
+            st_jwt_cal2 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_cal_apr = c_anon.post(
+                "/api/v1/calendario/citas/APT-TEST-PM-01/aprobar",
+                headers={"Authorization": f"Bearer {st_jwt_cal2}"},
+            )
+            self.assertEqual(r_cal_apr.status_code, 200)
+            self.assertEqual(r_cal_apr.json().get("status"), "approved")
+
+            # Staff actualiza PIN de cliente desde perfil -> rechaza '1234' (400), acepta PIN fuerte y abre client-login (200)
+            st_jwt_pin1 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_pin_weak = c_anon.post(
+                "/api/staff/client-pin",
+                headers={"Authorization": f"Bearer {st_jwt_pin1}"},
+                json={"pet_id": "PET-104", "owner": "Sofía Rodríguez", "new_pin": "1234"},
+            )
+            self.assertEqual(r_pin_weak.status_code, 400)
+            st_jwt_pin2 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_pin_ok = c_anon.post(
+                "/api/staff/client-pin",
+                headers={"Authorization": f"Bearer {st_jwt_pin2}"},
+                json={"pet_id": "PET-104", "owner": "Sofía Rodríguez", "new_pin": "PinCanaryStaging_7741"},
+            )
+            self.assertEqual(r_pin_ok.status_code, 200)
+            self.assertTrue(r_pin_ok.json().get("updated"))
 
             r_pend_anon = c_anon.get("/api/v1/calendario/pendientes")
             self.assertEqual(r_pend_anon.status_code, 401)
@@ -739,8 +776,12 @@ class TestAvatarTurnAudit(unittest.TestCase):
         finally:
             if calendar_engine:
                 calendar_engine._memory_appointments = [
-                    a for a in calendar_engine._memory_appointments if a.get("id") != "APT-PRIV-999"
+                    a for a in calendar_engine._memory_appointments if a.get("id") not in ("APT-PRIV-999", "APT-TEST-PM-01")
                 ]
+            try:
+                db.execute("DELETE FROM citas WHERE codigo=%s", ("APT-TEST-PM-01",))
+            except Exception:
+                pass
             if orig_env is not None:
                 os.environ["APP_ENV"] = orig_env
             else:

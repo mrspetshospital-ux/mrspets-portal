@@ -1299,13 +1299,14 @@ class AdminEngine {
       }
 
       // 🐾 RESTAURACIÓN DE IDENTIDAD TUTOR VIP AL RETORNAR A VISTA CLIENTE
+      let activeCustomer = 'Visitante';
       const isClientAuth = (window.authEngine && window.authEngine.userRole === 'client' && window.authEngine.isAuthenticated) ||
                            ((typeof sessionStorage !== 'undefined' && sessionStorage.getItem('mrs_pets_client_authenticated') === 'true') &&
                             (typeof localStorage !== 'undefined' && localStorage.getItem('mrs_pets_auth_role') === 'client'));
 
       if (isClientAuth) {
         const storedCustomer = (typeof localStorage !== 'undefined') ? localStorage.getItem('mrs_pets_active_customer_name') : null;
-        let activeCustomer = (storedCustomer && !storedCustomer.toLowerCase().includes('staff') && storedCustomer !== 'Visitante VIP' && storedCustomer !== 'Visitante')
+        activeCustomer = (storedCustomer && !storedCustomer.toLowerCase().includes('staff') && storedCustomer !== 'Visitante VIP' && storedCustomer !== 'Visitante')
           ? storedCustomer.split('(')[0].trim()
           : (window.authEngine && window.authEngine.userName && window.authEngine.userName !== 'Visitante VIP' && window.authEngine.userName !== 'Visitante' && !window.authEngine.userName.toLowerCase().includes('staff')
               ? window.authEngine.userName.split('(')[0].trim()
@@ -2954,26 +2955,34 @@ class AdminEngine {
     // Notificar al backend la aprobación formal en base de datos PostgreSQL y sincronizar Google Calendar
     fetch(`/api/v1/calendario/citas/${encodeURIComponent(appt.codigo || appt.id)}/aprobar`, {
       method: 'POST',
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' }
     }).catch(err => console.warn('[Approve Calendar API Warning]', err));
 
-    const isAlreadyBooked = this.bookedAppointments.some(a => a.id === appt.id || (a.pet === appt.pet && a.date === appt.date && a.time === appt.time));
+    const localNow = new Date();
+    const localTodayISO = `${localNow.getFullYear()}-${String(localNow.getMonth() + 1).padStart(2, '0')}-${String(localNow.getDate()).padStart(2, '0')}`;
+    const normDate = String(appt.date || localTodayISO).split('T')[0].split(' ')[0];
+    const normTime = this.normalizeTimeTo24h(appt.time || '10:00');
+
+    const isAlreadyBooked = this.bookedAppointments.some(a => a.id === appt.id || (a.pet === appt.pet && a.date === normDate && this.normalizeTimeTo24h(a.time) === normTime));
     if (!isAlreadyBooked) {
       this.bookedAppointments.push({
         id: appt.id || `APT-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+        codigo: appt.codigo || appt.id,
         area: appt.area || 'grooming',
-        date: appt.date || new Date().toISOString().split('T')[0],
-        time: appt.time || '10:00',
+        date: normDate,
+        time: normTime,
         pet: appt.pet || 'Mascota VIP',
         tutor: appt.tutor || 'Cliente VIP',
         service: appt.service || 'Circuito Grooming Spa 7 Estaciones'
       });
     }
+    this.saveBookedAppointmentsToStorage();
 
     const petPhoto = ((appt.pet || '').toLowerCase().includes('buddy') ? 'assets/mrs_pets_golden_welcome_1787694735845.jpg' : 'assets/media__1787694901704.jpg');
     const ownerPhoto = 'assets/leia_avatar.jpg';
     const targetArea = this.normalizeService(appt.area || 'grooming');
-    const targetDate = appt.date || new Date().toISOString().split('T')[0];
+    const targetDate = normDate;
     const targetStepIndex = autoReceive ? 1 : 0;
     
     let nextTurn = 1;
@@ -4070,9 +4079,24 @@ class AdminEngine {
     this.renderAgendaManager();
   }
 
+  normalizeTimeTo24h(rawTime) {
+    const raw = String(rawTime || '').trim().toUpperCase();
+    if (!raw) return '09:00';
+    const m = raw.match(/^(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*(A\.?M\.?|P\.?M\.?)?/);
+    if (!m) return '09:00';
+    let h = parseInt(m[1], 10);
+    const min = parseInt(m[2] || '0', 10);
+    const ampm = (m[3] || '').replace(/\./g, '');
+    if (ampm === 'PM' && h < 12) h += 12;
+    else if (ampm === 'AM' && h === 12) h = 0;
+    h = Math.max(0, Math.min(23, h));
+    const safeMin = Math.max(0, Math.min(59, min));
+    return `${String(h).padStart(2, '0')}:${String(safeMin).padStart(2, '0')}`;
+  }
+
   async loadLiveAgenda() {
     try {
-      const res = await fetch('/api/v1/calendario/eventos');
+      const res = await fetch('/api/v1/calendario/eventos', { credentials: 'same-origin' });
       if (res.ok) {
         const data = await res.json();
         const serverAppts = (Array.isArray(data.citas) && data.citas.length > 0)
@@ -4779,16 +4803,17 @@ class AdminEngine {
                 <!-- Franjas Horarias Operativas (08:00 a 17:00) -->
                 <div style="padding:8px 6px; display:flex; flex-direction:column; gap:8px; flex:1;">
                   ${operatingHours.map(hour => {
-                    // Citas de esta hora
+                    const slotHourPrefix = hour.substring(0, 2);
+                    // Citas de esta franja horaria (empareja HH:00, HH:30, y formatos 12h AM/PM normalizados a 24h)
                     const hourAppts = dayAppts.filter(a => {
-                      const t = String(a.time || '').substring(0, 5);
-                      return t === hour;
+                      const t24 = this.normalizeTimeTo24h(a.time);
+                      return t24.substring(0, 2) === slotHourPrefix;
                     });
 
                     // Bloqueos de esta hora
                     const hourBlock = dayBlocks.find(b => {
-                      const t = String(b.time || '').substring(0, 5);
-                      return t === hour;
+                      const t24 = this.normalizeTimeTo24h(b.time);
+                      return t24.substring(0, 2) === slotHourPrefix;
                     });
 
                     // Aforo de Grooming (máx 4 por hora)
@@ -6359,6 +6384,36 @@ class AdminEngine {
       cP.tutorRif = newRif;
       cP.sector = newSector;
       cP.address = newAddress || `Sector ${newSector}, Maracaibo`;
+    }
+
+    // Sincronizar clave/PIN de cliente en PostgreSQL (/api/staff/client-pin) si staff ingresó una clave válida
+    if (newPassword && String(newPassword).trim().length >= 4 && !['1234', '2026', '0000'].includes(String(newPassword).trim())) {
+      fetch('/api/staff/client-pin', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pet_id: petId,
+          pet_name: newPetName,
+          owner: newOwner,
+          email: newEmail,
+          rif: newRif,
+          phone: newPhone,
+          new_pin: String(newPassword).trim()
+        })
+      }).then(async (rPin) => {
+        if (rPin.ok) {
+          if (window.app && typeof window.app.showToast === 'function') {
+            window.app.showToast('✅ Clave del cliente guardada en el servidor (PostgreSQL).', 'success');
+          }
+        } else {
+          let errP = null;
+          try { errP = await rPin.json(); } catch (_e) {}
+          if (window.app && typeof window.app.showToast === 'function') {
+            window.app.showToast(`⚠️ ${(errP && errP.message) || 'No se pudo actualizar la clave en el servidor.'}`, 'warning');
+          }
+        }
+      }).catch(() => {});
     }
 
     // Persistir cliente y teléfono activo en localStorage
