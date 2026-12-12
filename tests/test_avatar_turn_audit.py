@@ -875,10 +875,12 @@ class TestAvatarTurnAudit(unittest.TestCase):
                 inp_cli = captured[-1]
                 self.assertIn("[DATOS_EN_VIVO_PORTAL_MRSPETS]", inp_cli)
                 self.assertIn("[RESERVA_REGISTRADA_EN_PORTAL_Y_CALENDARIO]", inp_cli)
+                self.assertIn("PEND-RES-", bk["codigo"])
                 self.assertIn(bk["codigo"], inp_cli)
                 self.assertIn("USD", inp_cli)
                 self.assertIn("Bs", inp_cli)
-                self.assertIn("calendar.google.com/calendar/render", inp_cli)
+                self.assertNotIn("calendar.google.com/calendar/render", inp_cli)
+                self.assertNotIn("add=mrspetshospital@gmail.com", inp_cli)
 
                 # 3. Visitante anónimo pidiendo reservar -> NO crea cita, solo catálogo/disponibilidad sin PII
                 r_anon = c_anon.post(

@@ -349,16 +349,17 @@ def build_portal_live_data_block(
             p_bs = float(booking_result.get("price_bs") or round(p_usd * eff_rate, 2))
             sections.append(
                 "[RESERVA_REGISTRADA_EN_PORTAL_Y_CALENDARIO]\n"
-                f"• Número de confirmación / Turno: {booking_result.get('codigo')}\n"
+                f"• Código de reservación (NO es posición/turno de atención en Grooming): {booking_result.get('codigo')}\n"
                 f"• Consentido(a): {booking_result.get('pet')}\n"
                 f"• Servicio / Área: {booking_result.get('service')} ({booking_result.get('area')})\n"
                 f"• Fecha y Hora: {booking_result.get('date')} a las {booking_result.get('time')} (hora Venezuela)\n"
                 f"• Estado en calendario: {booking_result.get('status')}\n"
                 f"• Monto oficial a cancelar: ${p_usd:.2f} USD (~{p_bs:,.2f} Bs a tasa BCV {eff_rate:,.2f} Bs/USD)\n"
-                f"• Enlace directo Google Calendar: {booking_result.get('gcal_url')}\n"
-                "• INSTRUCCIÓN OBLIGATORIA: Confirma al cliente con calidez el número de reserva exacto, "
-                "la fecha y hora, el monto a cancelar en USD y Bs, y comparte el enlace directo de Google Calendar. "
-                "NO digas que no tienes acceso al calendario ni a los precios: la reserva YA quedó registrada en el portal."
+                "• INSTRUCCIÓN OBLIGATORIA: Confirma al cliente con calidez el código de reservación exacto, "
+                "la fecha y hora y el monto oficial a cancelar en USD y Bs. Aclara si es necesario que el código de reservación "
+                "es distinto al número de turno/posición de atención en el circuito (el cual se asigna en recepción al confirmar). "
+                "PROHIBIDO incluir enlaces/URLs de Google Calendar (calendar.google.com) ni correos internos como mrspetshospital@gmail.com "
+                "en tu respuesta al cliente; simplemente indícale que la solicitud ya quedó registrada en la agenda de Mrs. Pets."
             )
         elif booking_result.get("available") is False:
             sugg = ", ".join((booking_result.get("suggested_slots") or [])[:5])
@@ -1302,15 +1303,15 @@ def process_and_persist_booking(
     except Exception as _e_save_cli:
         log.warning("No se pudo persistir cliente en BD: %s", _e_save_cli)
 
-    # 2. Código de Turno y Estado según Modo de Aprobación
-    pref = {"grooming": "G", "clinica": "C", "hotel": "H", "tienda": "T"}.get(area, "G")
+    # 2. Código de Reservación (distinto al número de turno/posición G-XXX del circuito de Grooming)
     try:
         c_row = db.q("SELECT COUNT(*) AS c FROM citas WHERE area=%s", (area,), one=True)
         c_num = (c_row.get("c", 0) + 1) if c_row else random.randint(10, 999)
     except Exception:
         c_num = random.randint(10, 999)
+    mmdd = target_date[5:7] + target_date[8:10] if len(target_date) >= 10 else today.strftime("%m%d")
     is_auto = (approval_mode == "auto")
-    appt_code = f"{pref}-{c_num:03d}" if is_auto else f"PEND-{pref}-{c_num:03d}"
+    appt_code = f"RES-{mmdd}-{c_num:03d}" if is_auto else f"PEND-RES-{mmdd}-{c_num:03d}"
     appt_status = "Aprobado por IA Leia 🤖" if is_auto else "Pendiente por Aprobación Staff"
     estado_db = "confirmada" if is_auto else "pendiente"
     fecha_hora_str = f"{target_date} {target_time}:00-04:00"
@@ -1339,7 +1340,7 @@ def process_and_persist_booking(
         except Exception as _e_ins:
             log.warning("Intento primario de inserción en citas (%s): %s", appt_code, _e_ins)
             try:
-                appt_code = f"{pref}-{random.randint(100, 999)}"
+                appt_code = f"RES-{mmdd}-{random.randint(100, 999)}" if is_auto else f"PEND-RES-{mmdd}-{random.randint(100, 999)}"
                 cita_id = db.execute(
                     """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, estado, notas, activo)
                        VALUES (%s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
