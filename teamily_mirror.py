@@ -14,20 +14,23 @@ Garantías de aislamiento y seguridad:
   5. Ningún secreto en el código: lee la clave desde el entorno en cada envío.
 """
 
+import copy
 import json
 import logging
 import os
 import queue
+import re
 import ssl
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 log = logging.getLogger("mrspets.teamily_mirror")
 
@@ -91,12 +94,40 @@ def _resolve_server_key() -> Tuple[str, Optional[str]]:
     return "", None
 
 
+_SECRET_PATTERNS = (
+    re.compile(r"tmly_sk_[A-Za-z0-9_\-\.]+", re.IGNORECASE),
+    re.compile(r"Bearer\s+[A-Za-z0-9_\-\.=]+", re.IGNORECASE),
+)
+
+
+def _sanitize_value(obj: Any) -> Any:
+    """Elimina cualquier patrón de secreto o token antes de exponer payloads de diagnóstico."""
+    if isinstance(obj, str):
+        out = obj
+        for pat in _SECRET_PATTERNS:
+            out = pat.sub("<redacted>", out)
+        return out
+    if isinstance(obj, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(s in kl for s in ("authorization", "secret", "password", "token", "api_key", "server_key")):
+                cleaned[k] = "<omitido por seguridad>"
+            else:
+                cleaned[k] = _sanitize_value(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [_sanitize_value(x) for x in obj]
+    return copy.deepcopy(obj)
+
+
 class TeamilyMirrorService:
     """Cola acotada + deduplicación TTL + worker daemon único para espejar turnos sin bloquear."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._dedupe: Dict[str, float] = {}
+        self._last_records: Deque[Dict[str, Any]] = deque(maxlen=10)
         self._queue: queue.Queue = queue.Queue(maxsize=_env_int("TEAMILY_MIRROR_QUEUE_MAX", 500, minimum=10))
         self._stats: Dict[str, Any] = {
             "enqueued": 0,
@@ -128,6 +159,7 @@ class TeamilyMirrorService:
         """Limpia cola, caché de dedupe y contadores (solo para pruebas unitarias)."""
         with self._lock:
             self._dedupe.clear()
+            self._last_records.clear()
             for k in ("enqueued", "sent", "dry_run", "deduped", "dropped", "failed", "ignored_loop", "ignored_no_key"):
                 self._stats[k] = 0
             self._stats["last_error"] = None
@@ -256,6 +288,20 @@ class TeamilyMirrorService:
         }
         return cfg["endpoint"], headers, payload
 
+    def _record_sanitized_entry(self, *, mode: str, endpoint: str, item: Dict[str, Any], payload: Dict[str, Any]) -> None:
+        ts_now = datetime.now(timezone.utc).isoformat()
+        entry = {
+            "mode": mode,
+            "recorded_at": ts_now,
+            "endpoint": endpoint,
+            "headers": "<omitidas por seguridad>",
+            "message_id": item.get("message_id"),
+            "role": item.get("role"),
+            "payload": _sanitize_value(payload),
+        }
+        with self._lock:
+            self._last_records.append(entry)
+
     def _send(self, item: Dict[str, Any]) -> None:
         cfg = get_mirror_config()
         if not cfg["enabled"]:
@@ -265,6 +311,7 @@ class TeamilyMirrorService:
 
         if cfg["dry_run"]:
             log.info("[teamily_mirror][DRY_RUN] endpoint=%s payload=%s", url, json.dumps(payload, ensure_ascii=False))
+            self._record_sanitized_entry(mode="dry_run", endpoint=url, item=item, payload=payload)
             with self._lock:
                 self._stats["dry_run"] += 1
                 self._stats["last_dry_run_at"] = datetime.now(timezone.utc).isoformat()
@@ -284,6 +331,7 @@ class TeamilyMirrorService:
         try:
             with urllib.request.urlopen(req, timeout=cfg["timeout"], context=ctx) as resp:
                 _ = resp.read()
+                self._record_sanitized_entry(mode="live", endpoint=url, item=item, payload=payload)
                 with self._lock:
                     self._stats["sent"] += 1
                     self._stats["last_sent_at"] = datetime.now(timezone.utc).isoformat()
@@ -320,6 +368,29 @@ class TeamilyMirrorService:
             "queue_size": self._queue.qsize(),
             "worker_alive": bool(self._worker and self._worker.is_alive()),
             "stats": stats_copy,
+        }
+
+    def get_last_payload(self) -> Dict[str, Any]:
+        """Devuelve el último payload sanitizado (sin cabeceras ni secretos) y el historial reciente."""
+        cfg = get_mirror_config()
+        with self._lock:
+            records = copy.deepcopy(list(self._last_records))
+            stats_copy = dict(self._stats)
+        return {
+            "status": "ok",
+            "enabled": cfg["enabled"],
+            "dry_run": cfg["dry_run"],
+            "count": len(records),
+            "last": records[-1] if records else None,
+            "recent": records,
+            "stats": {
+                "enqueued": stats_copy["enqueued"],
+                "dry_run": stats_copy["dry_run"],
+                "sent": stats_copy["sent"],
+                "failed": stats_copy["failed"],
+                "last_dry_run_at": stats_copy["last_dry_run_at"],
+                "last_sent_at": stats_copy["last_sent_at"],
+            },
         }
 
 
@@ -463,11 +534,36 @@ class TeamilyMirrorMiddleware:
 
 mirror_router = APIRouter(tags=["teamily-mirror"])
 
+_staff_auth_fn: Optional[Callable[[Request], Any]] = None
+
+
+def configure_staff_auth(fn: Optional[Callable[[Request], Any]]) -> None:
+    """Inyecta el validador de sesión de staff del portal (fail-closed si no se configura)."""
+    global _staff_auth_fn
+    _staff_auth_fn = fn
+
+
+def _require_mirror_staff(request: Request):
+    if _staff_auth_fn is None:
+        raise HTTPException(status_code=401, detail="Sesión requerida. Inicie sesión.")
+    return _staff_auth_fn(request)
+
 
 @mirror_router.get("/api/v1/teamily/mirror/health")
 def teamily_mirror_health():
     """Diagnóstico en caliente del espejo (sin exponer secretos ni contenido de conversaciones)."""
     return mirror_service.health()
+
+
+@mirror_router.get("/api/v1/teamily/mirror/last")
+def teamily_mirror_last(request: Request, _staff=Depends(_require_mirror_staff)):
+    """
+    Devuelve el último payload sanitizado registrado por el espejo (solo personal de staff autenticado).
+    - Sin cookie válida -> 401
+    - Sesión de cliente (no staff) -> 403
+    - Sesión de staff válida -> 200 con headers: "<omitidas por seguridad>" y cero secretos.
+    """
+    return mirror_service.get_last_payload()
 
 
 @mirror_router.post("/api/v1/teamily/mirror/turn")

@@ -715,6 +715,13 @@ def require_staff(request: Request) -> dict:
     return u
 
 
+try:
+    from teamily_mirror import configure_staff_auth as _configure_mirror_staff_auth
+    _configure_mirror_staff_auth(require_staff)
+except Exception as _e_mirror_auth:
+    log.warning("No se pudo vincular require_staff a teamily_mirror: %s", _e_mirror_auth)
+
+
 def require_roles(*roles):
     def _dep(request: Request) -> dict:
         u = require_staff(request)
@@ -9644,10 +9651,12 @@ async def teamily_chat(
             body = {}
     msg = (
         body.get("message")
+        or body.get("mensaje")
         or body.get("input")
         or body.get("prompt")
         or body.get("userQuery")
         or request.query_params.get("message")
+        or request.query_params.get("mensaje")
         or request.query_params.get("prompt")
         or ""
     )

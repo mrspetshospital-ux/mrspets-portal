@@ -5,10 +5,15 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
 import json
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
-from teamily_mirror import TeamilyMirrorMiddleware, mirror_router, mirror_service
+from teamily_mirror import (
+    TeamilyMirrorMiddleware,
+    configure_staff_auth,
+    mirror_router,
+    mirror_service,
+)
 
 
 class _MockTeamilyHandler(BaseHTTPRequestHandler):
@@ -200,6 +205,69 @@ class TestTeamilyMirror(unittest.TestCase):
         mirror_service.wait_drained()
         h = self.client.get("/api/v1/teamily/mirror/health").json()
         self.assertEqual(h["stats"]["failed"], 2)
+
+    def test_06_mirror_last_auth_matrix_and_sanitized_payload(self):
+        # 1) Fail-closed si no hay validador de staff configurado
+        configure_staff_auth(None)
+        r_unwired = self.client.get("/api/v1/teamily/mirror/last")
+        self.assertEqual(r_unwired.status_code, 401)
+
+        # 2) Configurar validador tipo require_staff (sin cookie -> 401, cliente -> 403, staff -> 200)
+        def _fake_require_staff(request: Request):
+            role = request.cookies.get("mrspets_session")
+            if not role:
+                raise HTTPException(401, "Sesión requerida. Inicie sesión.")
+            if role == "client_cookie":
+                raise HTTPException(403, "Solo personal autorizado.")
+            if role == "staff_cookie":
+                return {"tipo": "staff", "username": "margarette", "rol": "recepcion"}
+            raise HTTPException(401, "Sesión inválida.")
+
+        configure_staff_auth(_fake_require_staff)
+        try:
+            self.assertEqual(self.client.get("/api/v1/teamily/mirror/last").status_code, 401)
+            self.assertEqual(
+                self.client.get("/api/v1/teamily/mirror/last", cookies={"mrspets_session": "client_cookie"}).status_code,
+                403,
+            )
+
+            # 3) Provocar un turno DRY_RUN con clave secreta en el entorno
+            os.environ["TEAMILY_MIRROR_ENABLED"] = "1"
+            os.environ["TEAMILY_MIRROR_DRY_RUN"] = "1"
+            os.environ["TEAMILY_SERVER_KEY"] = "tmly_sk_live_SUPER_SECRET_DO_NOT_LEAK"
+
+            r_chat = self.client.post(
+                "/api/v1/leia/chat",
+                json={"message": "Hola, vengo a preguntar por el grooming de mi princesa", "message_id": "MSG-LAST-1"},
+            )
+            self.assertEqual(r_chat.status_code, 200)
+            mirror_service.wait_drained()
+
+            r_staff = self.client.get(
+                "/api/v1/teamily/mirror/last",
+                cookies={"mrspets_session": "staff_cookie"},
+            )
+            self.assertEqual(r_staff.status_code, 200)
+            body = r_staff.json()
+            raw_json = json.dumps(body, ensure_ascii=False)
+
+            self.assertEqual(body["status"], "ok")
+            self.assertTrue(body["enabled"])
+            self.assertTrue(body["dry_run"])
+            self.assertEqual(body["count"], 2)
+            self.assertEqual(body["stats"]["sent"], 0)
+            self.assertEqual(body["stats"]["dry_run"], 2)
+            self.assertEqual(body["last"]["headers"], "<omitidas por seguridad>")
+            self.assertEqual(body["last"]["mode"], "dry_run")
+            self.assertEqual(body["recent"][0]["role"], "user")
+            self.assertEqual(body["recent"][1]["role"], "assistant")
+            self.assertEqual(body["recent"][0]["headers"], "<omitidas por seguridad>")
+            self.assertEqual(body["recent"][0]["payload"]["recipient_user_id"], "9000408632300095")
+            # Cero fugas de secretos
+            self.assertNotIn("tmly_sk_live_SUPER_SECRET_DO_NOT_LEAK", raw_json)
+            self.assertNotIn("Bearer ", raw_json)
+        finally:
+            configure_staff_auth(None)
 
 
 if __name__ == "__main__":
