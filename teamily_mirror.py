@@ -71,6 +71,7 @@ def get_mirror_config() -> Dict[str, Any]:
         "dry_run": _env_bool("TEAMILY_MIRROR_DRY_RUN", True),
         "endpoint": os.environ.get("TEAMILY_MIRROR_ENDPOINT", "https://teamily.ai/v1/messages").strip(),
         "recipient_id": os.environ.get("TEAMILY_MIRROR_RECIPIENT_ID", "9000408632300095").strip(),
+        "agent_id": os.environ.get("TEAMILY_MIRROR_AGENT_ID", "da16ab39-324f-426f-a603-0c1e66a214c1").strip(),
         "board_id": os.environ.get("TEAMILY_MIRROR_BOARD_ID", "5803df5a-7127-4d28-b97c-5c840d47cdc7").strip(),
         "agent_slug": os.environ.get("TEAMILY_MIRROR_AGENT_SLUG", "margarette").strip(),
         "timeout": _env_float("TEAMILY_MIRROR_TIMEOUT", 12.0, minimum=0.5),
@@ -259,6 +260,7 @@ class TeamilyMirrorService:
         formatted_text = f"{prefix}\n{item['text']}"
 
         payload: Dict[str, Any] = {
+            "agent_id": cfg["agent_id"],
             "recipient_user_id": cfg["recipient_id"],
             "to_user_id": cfg["recipient_id"],
             "board_id": cfg["board_id"],
@@ -290,14 +292,17 @@ class TeamilyMirrorService:
 
     def _record_sanitized_entry(self, *, mode: str, endpoint: str, item: Dict[str, Any], payload: Dict[str, Any]) -> None:
         ts_now = datetime.now(timezone.utc).isoformat()
+        sanitized_payload = _sanitize_value(payload)
         entry = {
             "mode": mode,
             "recorded_at": ts_now,
             "endpoint": endpoint,
             "headers": "<omitidas por seguridad>",
+            "agent_id": sanitized_payload.get("agent_id"),
+            "recipient_user_id": sanitized_payload.get("recipient_user_id"),
             "message_id": item.get("message_id"),
             "role": item.get("role"),
-            "payload": _sanitize_value(payload),
+            "payload": sanitized_payload,
         }
         with self._lock:
             self._last_records.append(entry)

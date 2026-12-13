@@ -42,11 +42,14 @@ class TestTeamilyMirror(unittest.TestCase):
         self._env_backup = {
             k: os.environ.get(k)
             for k in (
+                "APP_ENV",
                 "TEAMILY_MIRROR_ENABLED",
                 "TEAMILY_MIRROR_DRY_RUN",
                 "TEAMILY_MIRROR_ENDPOINT",
                 "TEAMILY_MIRROR_PATHS",
                 "TEAMILY_MIRROR_TIMEOUT",
+                "TEAMILY_MIRROR_AGENT_ID",
+                "TEAMILY_MIRROR_RECIPIENT_ID",
                 "TEAMILY_SERVER_KEY",
                 "TEAMILY_MIRROR_SERVER_KEY",
             )
@@ -90,11 +93,16 @@ class TestTeamilyMirror(unittest.TestCase):
 
     def test_01_disabled_by_default_zero_activity(self):
         os.environ.pop("TEAMILY_MIRROR_ENABLED", None)
+        os.environ.pop("TEAMILY_MIRROR_DRY_RUN", None)
+        # Candado #1: incluso en APP_ENV=staging, sin TEAMILY_MIRROR_ENABLED debe quedar apagado
+        os.environ["APP_ENV"] = "staging"
         r = self.client.post("/api/v1/leia/chat", json={"message": "hola"})
         self.assertEqual(r.status_code, 200)
         h = self.client.get("/api/v1/teamily/mirror/health").json()
         self.assertFalse(h["config"]["enabled"])
         self.assertTrue(h["config"]["dry_run"])
+        self.assertEqual(h["config"]["agent_id"], "da16ab39-324f-426f-a603-0c1e66a214c1")
+        self.assertEqual(h["config"]["recipient_id"], "9000408632300095")
         self.assertEqual(h["stats"]["enqueued"], 0)
         self.assertEqual(h["stats"]["sent"], 0)
         self.assertEqual(h["stats"]["dry_run"], 0)
@@ -259,9 +267,14 @@ class TestTeamilyMirror(unittest.TestCase):
             self.assertEqual(body["stats"]["dry_run"], 2)
             self.assertEqual(body["last"]["headers"], "<omitidas por seguridad>")
             self.assertEqual(body["last"]["mode"], "dry_run")
+            self.assertEqual(body["last"]["agent_id"], "da16ab39-324f-426f-a603-0c1e66a214c1")
+            self.assertEqual(body["last"]["recipient_user_id"], "9000408632300095")
+            self.assertEqual(body["last"]["payload"]["agent_id"], "da16ab39-324f-426f-a603-0c1e66a214c1")
+            self.assertEqual(body["last"]["payload"]["recipient_user_id"], "9000408632300095")
             self.assertEqual(body["recent"][0]["role"], "user")
             self.assertEqual(body["recent"][1]["role"], "assistant")
             self.assertEqual(body["recent"][0]["headers"], "<omitidas por seguridad>")
+            self.assertEqual(body["recent"][0]["payload"]["agent_id"], "da16ab39-324f-426f-a603-0c1e66a214c1")
             self.assertEqual(body["recent"][0]["payload"]["recipient_user_id"], "9000408632300095")
             # Cero fugas de secretos
             self.assertNotIn("tmly_sk_live_SUPER_SECRET_DO_NOT_LEAK", raw_json)
