@@ -260,15 +260,14 @@ class TeamilyMirrorService:
         formatted_text = f"{prefix}\n{item['text']}"
 
         payload: Dict[str, Any] = {
+            "user_id": cfg["recipient_id"],
             "agent_id": cfg["agent_id"],
             "recipient_user_id": cfg["recipient_id"],
-            "to_user_id": cfg["recipient_id"],
             "board_id": cfg["board_id"],
-            "project_id": cfg["board_id"],
             "agent_slug": cfg["agent_slug"],
-            "message": formatted_text,
-            "text": formatted_text,
             "content": formatted_text,
+            "text": formatted_text,
+            "message": formatted_text,
             "metadata": {
                 "source": "mrspets_portal_mirror",
                 "origin": item.get("source", "middleware"),

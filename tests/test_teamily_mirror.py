@@ -269,6 +269,7 @@ class TestTeamilyMirror(unittest.TestCase):
             self.assertEqual(body["last"]["mode"], "dry_run")
             self.assertEqual(body["last"]["agent_id"], "da16ab39-324f-426f-a603-0c1e66a214c1")
             self.assertEqual(body["last"]["recipient_user_id"], "9000408632300095")
+            self.assertEqual(body["last"]["payload"]["user_id"], "9000408632300095")
             self.assertEqual(body["last"]["payload"]["agent_id"], "da16ab39-324f-426f-a603-0c1e66a214c1")
             self.assertEqual(body["last"]["payload"]["recipient_user_id"], "9000408632300095")
             self.assertEqual(body["recent"][0]["role"], "user")
