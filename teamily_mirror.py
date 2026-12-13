@@ -66,10 +66,13 @@ def get_mirror_config() -> Dict[str, Any]:
         paths = ["/api/v1/leia/chat"]
 
     key_val, key_source = _resolve_server_key()
+    group_id = (os.environ.get("TEAMILY_MIRROR_GROUP_ID") or "").strip()
     return {
         "enabled": _env_bool("TEAMILY_MIRROR_ENABLED", False),
         "dry_run": _env_bool("TEAMILY_MIRROR_DRY_RUN", True),
         "endpoint": os.environ.get("TEAMILY_MIRROR_ENDPOINT", "https://teamily.ai/v1/messages").strip(),
+        "group_id": group_id or None,
+        "group_id_configured": bool(group_id),
         "recipient_id": os.environ.get("TEAMILY_MIRROR_RECIPIENT_ID", "9000408632300095").strip(),
         "agent_id": os.environ.get("TEAMILY_MIRROR_AGENT_ID", "da16ab39-324f-426f-a603-0c1e66a214c1").strip(),
         "board_id": os.environ.get("TEAMILY_MIRROR_BOARD_ID", "5803df5a-7127-4d28-b97c-5c840d47cdc7").strip(),
@@ -139,6 +142,7 @@ class TeamilyMirrorService:
             "failed": 0,
             "ignored_loop": 0,
             "ignored_no_key": 0,
+            "ignored_no_group": 0,
             "last_error": None,
             "last_sent_at": None,
             "last_dry_run_at": None,
@@ -161,7 +165,17 @@ class TeamilyMirrorService:
         with self._lock:
             self._dedupe.clear()
             self._last_records.clear()
-            for k in ("enqueued", "sent", "dry_run", "deduped", "dropped", "failed", "ignored_loop", "ignored_no_key"):
+            for k in (
+                "enqueued",
+                "sent",
+                "dry_run",
+                "deduped",
+                "dropped",
+                "failed",
+                "ignored_loop",
+                "ignored_no_key",
+                "ignored_no_group",
+            ):
                 self._stats[k] = 0
             self._stats["last_error"] = None
             self._stats["last_sent_at"] = None
@@ -214,68 +228,71 @@ class TeamilyMirrorService:
         msg_id = str(message_id or "").strip() or f"MIR-{uuid.uuid4().hex[:12]}"
         ttl = cfg["dedupe_ttl"]
         ts_iso = datetime.now(timezone.utc).isoformat()
-        queued = 0
 
-        pairs = []
-        if str(user_text or "").strip():
-            pairs.append(("user", str(user_text).strip()))
-        if str(assistant_text or "").strip():
-            pairs.append(("assistant", str(assistant_text).strip()))
+        u_txt = str(user_text or "").strip()
+        a_txt = str(assistant_text or "").strip()
+        if not u_txt and not a_txt:
+            return {"accepted": False, "queued": 0, "message_id": msg_id}
 
-        for role, text in pairs:
-            if self._is_duplicate(msg_id, role, ttl):
-                continue
-            item = {
-                "message_id": msg_id,
-                "role": role,
-                "text": text,
-                "session_id": str(session_id or ""),
-                "thread_id": str(thread_id or ""),
-                "user_id": user_id,
-                "display_name": display_name,
-                "verified": bool(verified),
-                "source": source,
-                "timestamp": ts_iso,
-            }
-            try:
-                self._queue.put_nowait(item)
-                with self._lock:
-                    self._stats["enqueued"] += 1
-                queued += 1
-            except queue.Full:
-                with self._lock:
-                    self._stats["dropped"] += 1
-                log.warning("[teamily_mirror] Cola llena (%s); turno descartado (%s/%s)", self._queue.maxsize, msg_id, role)
+        # Un turno del avatar produce EXACTAMENTE UN mensaje consolidado (no dos envíos).
+        if self._is_duplicate(msg_id, "turn", ttl):
+            return {"accepted": False, "queued": 0, "message_id": msg_id, "reason": "duplicate"}
 
-        return {"accepted": queued > 0, "queued": queued, "message_id": msg_id}
+        item = {
+            "message_id": msg_id,
+            "role": "turn",
+            "user_text": u_txt,
+            "assistant_text": a_txt,
+            "session_id": str(session_id or ""),
+            "thread_id": str(thread_id or ""),
+            "user_id": user_id,
+            "display_name": display_name,
+            "verified": bool(verified),
+            "source": source,
+            "timestamp": ts_iso,
+        }
+        try:
+            self._queue.put_nowait(item)
+            with self._lock:
+                self._stats["enqueued"] += 1
+            return {"accepted": True, "queued": 1, "message_id": msg_id}
+        except queue.Full:
+            with self._lock:
+                self._stats["dropped"] += 1
+            log.warning("[teamily_mirror] Cola llena (%s); turno descartado (%s)", self._queue.maxsize, msg_id)
+            return {"accepted": False, "queued": 0, "message_id": msg_id, "reason": "queue_full"}
 
     def _build_request(self, item: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[str, Dict[str, str], Dict[str, Any]]:
         """
-        Punto único del contrato HTTP hacia Teamily.
-        Aislado para facilitar ajuste fino tras el primer DRY_RUN en staging (§6).
+        Punto único del contrato HTTP hacia Teamily POST /v1/messages.
+        - Respeta estrictamente "Name exactly one of user_id or group_id":
+          envía SOLO group_id (leído de TEAMILY_MIRROR_GROUP_ID), sin user_id vacío ni null.
+        - Consolida consulta + respuesta de Leia en UN SOLO mensaje por turno.
         """
-        role_lbl = "Usuario" if item["role"] == "user" else "Leia (Portal)"
         actor = item.get("display_name") or item.get("user_id") or "Visitante anónimo"
-        prefix = f"[ESPEJO PORTAL · {role_lbl} · {actor} · hilo:{item.get('thread_id') or '-'}]"
-        formatted_text = f"{prefix}\n{item['text']}"
+        header_line = f"[ESPEJO PORTAL · {actor} · hilo:{item.get('thread_id') or '-'}]"
+        parts = [header_line]
+        if item.get("user_text"):
+            parts.append(f"👤 Consulta: {item['user_text']}")
+        if item.get("assistant_text"):
+            parts.append(f"🐾 Leia (Portal): {item['assistant_text']}")
+        formatted_text = "\n\n".join(parts)
 
         payload: Dict[str, Any] = {
-            "user_id": cfg["recipient_id"],
-            "agent_id": cfg["agent_id"],
-            "recipient_user_id": cfg["recipient_id"],
-            "board_id": cfg["board_id"],
-            "agent_slug": cfg["agent_slug"],
+            "group_id": str(cfg["group_id"]),
             "content": formatted_text,
             "text": formatted_text,
             "message": formatted_text,
             "metadata": {
                 "source": "mrspets_portal_mirror",
                 "origin": item.get("source", "middleware"),
+                "agent_id": cfg["agent_id"],
+                "recipient_user_id": cfg["recipient_id"],
                 "mirror_role": item["role"],
                 "message_id": item["message_id"],
                 "session_id": item.get("session_id"),
                 "thread_id": item.get("thread_id"),
-                "user_id": item.get("user_id"),
+                "portal_user_id": item.get("user_id"),
                 "verified": item.get("verified", False),
                 "timestamp": item.get("timestamp"),
             },
@@ -301,13 +318,15 @@ class TeamilyMirrorService:
     ) -> None:
         ts_now = datetime.now(timezone.utc).isoformat()
         sanitized_payload = _sanitize_value(payload)
+        meta = sanitized_payload.get("metadata") if isinstance(sanitized_payload.get("metadata"), dict) else {}
         entry: Dict[str, Any] = {
             "mode": mode,
             "recorded_at": ts_now,
             "endpoint": endpoint,
             "headers": "<omitidas por seguridad>",
-            "agent_id": sanitized_payload.get("agent_id"),
-            "recipient_user_id": sanitized_payload.get("recipient_user_id"),
+            "group_id": sanitized_payload.get("group_id"),
+            "agent_id": meta.get("agent_id"),
+            "recipient_user_id": meta.get("recipient_user_id"),
             "message_id": item.get("message_id"),
             "role": item.get("role"),
             "payload": sanitized_payload,
@@ -334,6 +353,14 @@ class TeamilyMirrorService:
     def _send(self, item: Dict[str, Any]) -> None:
         cfg = get_mirror_config()
         if not cfg["enabled"]:
+            return
+
+        # Requisito estricto: sin TEAMILY_MIRROR_GROUP_ID configurada se omite el envío (sin fallback a user_id).
+        if not cfg.get("group_id"):
+            with self._lock:
+                self._stats["ignored_no_group"] += 1
+                self._stats["last_error"] = "Sin TEAMILY_MIRROR_GROUP_ID configurada (envío omitido; sin fallback a user_id)"
+            log.warning("[teamily_mirror] Envío omitido (%s): TEAMILY_MIRROR_GROUP_ID ausente o vacía.", item.get("message_id"))
             return
 
         url, headers, payload = self._build_request(item, cfg)
