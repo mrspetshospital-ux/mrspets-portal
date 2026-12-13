@@ -290,10 +290,19 @@ class TeamilyMirrorService:
         }
         return cfg["endpoint"], headers, payload
 
-    def _record_sanitized_entry(self, *, mode: str, endpoint: str, item: Dict[str, Any], payload: Dict[str, Any]) -> None:
+    def _record_sanitized_entry(
+        self,
+        *,
+        mode: str,
+        endpoint: str,
+        item: Dict[str, Any],
+        payload: Dict[str, Any],
+        http_status: Optional[int] = None,
+        response_body: Optional[Any] = None,
+    ) -> None:
         ts_now = datetime.now(timezone.utc).isoformat()
         sanitized_payload = _sanitize_value(payload)
-        entry = {
+        entry: Dict[str, Any] = {
             "mode": mode,
             "recorded_at": ts_now,
             "endpoint": endpoint,
@@ -304,8 +313,24 @@ class TeamilyMirrorService:
             "role": item.get("role"),
             "payload": sanitized_payload,
         }
+        if http_status is not None:
+            entry["http_status"] = int(http_status)
+        if response_body is not None:
+            entry["response_body"] = _sanitize_value(response_body)
         with self._lock:
             self._last_records.append(entry)
+
+    @staticmethod
+    def _parse_body_snippet(raw_bytes: bytes, limit: int = 800) -> Any:
+        txt = (raw_bytes or b"").decode("utf-8", errors="replace").strip()
+        if not txt:
+            return ""
+        if len(txt) > limit:
+            txt = txt[:limit] + "...[truncado]"
+        try:
+            return _sanitize_value(json.loads(txt))
+        except Exception:
+            return _sanitize_value(txt)
 
     def _send(self, item: Dict[str, Any]) -> None:
         cfg = get_mirror_config()
@@ -335,13 +360,50 @@ class TeamilyMirrorService:
         ctx = ssl.create_default_context()
         try:
             with urllib.request.urlopen(req, timeout=cfg["timeout"], context=ctx) as resp:
-                _ = resp.read()
-                self._record_sanitized_entry(mode="live", endpoint=url, item=item, payload=payload)
+                resp_raw = resp.read()
+                resp_code = getattr(resp, "status", 200)
+                resp_parsed = self._parse_body_snippet(resp_raw)
+                self._record_sanitized_entry(
+                    mode="live",
+                    endpoint=url,
+                    item=item,
+                    payload=payload,
+                    http_status=resp_code,
+                    response_body=resp_parsed,
+                )
                 with self._lock:
                     self._stats["sent"] += 1
                     self._stats["last_sent_at"] = datetime.now(timezone.utc).isoformat()
+        except urllib.error.HTTPError as he:
+            err_body_raw = b""
+            try:
+                err_body_raw = he.read() or b""
+            except Exception:
+                pass
+            err_parsed = self._parse_body_snippet(err_body_raw)
+            err_preview = json.dumps(err_parsed, ensure_ascii=False) if isinstance(err_parsed, (dict, list)) else str(err_parsed)
+            err_str = f"HTTPError {he.code}: {err_preview[:400]}" if err_preview else f"HTTPError: {str(he)[:200]}"
+            self._record_sanitized_entry(
+                mode="live_failed",
+                endpoint=url,
+                item=item,
+                payload=payload,
+                http_status=he.code,
+                response_body=err_parsed,
+            )
+            with self._lock:
+                self._stats["failed"] += 1
+                self._stats["last_error"] = err_str
+            log.warning("[teamily_mirror] Fallo HTTP enviando turno %s/%s: %s", item.get("message_id"), item.get("role"), err_str)
         except Exception as e:
-            err_str = f"{type(e).__name__}: {str(e)[:200]}"
+            err_str = _sanitize_value(f"{type(e).__name__}: {str(e)[:200]}")
+            self._record_sanitized_entry(
+                mode="live_failed",
+                endpoint=url,
+                item=item,
+                payload=payload,
+                response_body=err_str,
+            )
             with self._lock:
                 self._stats["failed"] += 1
                 self._stats["last_error"] = err_str

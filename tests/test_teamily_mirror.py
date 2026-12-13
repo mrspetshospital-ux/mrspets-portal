@@ -282,6 +282,57 @@ class TestTeamilyMirror(unittest.TestCase):
         finally:
             configure_staff_auth(None)
 
+    def test_07_http_error_400_captures_sanitized_body_in_health_and_last(self):
+        import io
+        import urllib.error
+        from unittest.mock import patch
+
+        def _fake_require_staff(request: Request):
+            if request.cookies.get("mrspets_session") == "staff_cookie":
+                return {"tipo": "staff", "username": "margarette", "rol": "recepcion"}
+            raise HTTPException(401, "Sesión requerida.")
+
+        def _fake_400(req, timeout=None, context=None):
+            body = json.dumps({
+                "error": "missing_field",
+                "detail": "field channel_id is required",
+                "echo_secret": "tmly_sk_live_DO_NOT_EXPOSE",
+            }).encode("utf-8")
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", hdrs=None, fp=io.BytesIO(body)
+            )
+
+        os.environ["TEAMILY_MIRROR_ENABLED"] = "1"
+        os.environ["TEAMILY_MIRROR_DRY_RUN"] = "0"
+        os.environ["TEAMILY_SERVER_KEY"] = "tmly_sk_live_DO_NOT_EXPOSE"
+
+        configure_staff_auth(_fake_require_staff)
+        try:
+            with patch("teamily_mirror.urllib.request.urlopen", side_effect=_fake_400):
+                r = self.client.post("/api/v1/leia/chat", json={"message": "prueba 400", "message_id": "MSG-400-1"})
+                self.assertEqual(r.status_code, 200)
+                mirror_service.wait_drained()
+
+            h = self.client.get("/api/v1/teamily/mirror/health").json()
+            self.assertEqual(h["stats"]["failed"], 2)
+            self.assertEqual(h["stats"]["sent"], 0)
+            self.assertIn("HTTPError 400", h["stats"]["last_error"])
+            self.assertIn("channel_id", h["stats"]["last_error"])
+            self.assertNotIn("tmly_sk_live_DO_NOT_EXPOSE", h["stats"]["last_error"])
+
+            r_last = self.client.get("/api/v1/teamily/mirror/last", cookies={"mrspets_session": "staff_cookie"})
+            self.assertEqual(r_last.status_code, 200)
+            b = r_last.json()
+            raw = json.dumps(b, ensure_ascii=False)
+            self.assertEqual(b["count"], 2)
+            self.assertEqual(b["last"]["mode"], "live_failed")
+            self.assertEqual(b["last"]["http_status"], 400)
+            self.assertEqual(b["last"]["headers"], "<omitidas por seguridad>")
+            self.assertEqual(b["last"]["response_body"]["error"], "missing_field")
+            self.assertNotIn("tmly_sk_live_DO_NOT_EXPOSE", raw)
+        finally:
+            configure_staff_auth(None)
+
 
 if __name__ == "__main__":
     unittest.main()
