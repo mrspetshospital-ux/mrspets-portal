@@ -928,6 +928,12 @@
 
                 if (res.ok) {
                     const data = await res.json();
+
+                    // ESPEJO AL COMITÉ — fire-and-forget, no bloquea el render (deduplicado en servidor)
+                    if (window.TeamilyMirror && typeof window.TeamilyMirror.mirrorTurn === 'function') {
+                        window.TeamilyMirror.mirrorTurn({ userText: userText, data: data, sessionId: chatSessionId });
+                    }
+
                     const rawReply = (typeof data.response_text === 'object' && data.response_text.text)
                         ? data.response_text.text
                         : (data.response_text || data.reply || (data.output && data.output.text));

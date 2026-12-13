@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""
+teamily_mirror.py — Espejo unidireccional y asíncrono de turnos del portal (Leia)
+hacia la casilla de Margarette en Teamily (Comité Volturi, recipient 9000408632300095).
+
+Garantías de aislamiento y seguridad:
+  1. NO modifica la configuración ni las rutas del Comité Volturi (/api/v1/teamily/agent-chat,
+     /api/v1/teamily/orchestrate, /api/v1/war-room/*). Por defecto observa ÚNICAMENTE /api/v1/leia/chat.
+  2. Se despliega APAGADO por defecto (TEAMILY_MIRROR_ENABLED=false) y en modo simulación
+     (TEAMILY_MIRROR_DRY_RUN=true).
+  3. Middleware ASGI puro: nunca modifica el status, cabeceras ni cuerpo de la respuesta del portal,
+     ni bloquea el turno del usuario (envío en worker daemon en segundo plano).
+  4. Anti-bucle estricto (x-mp-mirror: 1) y deduplicación por (message_id, role) con TTL.
+  5. Ningún secreto en el código: lee la clave desde el entorno en cada envío.
+"""
+
+import json
+import logging
+import os
+import queue
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi import APIRouter, Request
+
+log = logging.getLogger("mrspets.teamily_mirror")
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on", "si")
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        val = int(str(os.environ.get(name, default)).strip())
+        return max(minimum, val)
+    except Exception:
+        return default
+
+
+def _env_float(name: str, default: float, minimum: float = 0.5) -> float:
+    try:
+        val = float(str(os.environ.get(name, default)).strip())
+        return max(minimum, val)
+    except Exception:
+        return default
+
+
+def get_mirror_config() -> Dict[str, Any]:
+    """Lee configuración viva desde variables de entorno (sin almacenar ni exponer secretos)."""
+    raw_paths = os.environ.get("TEAMILY_MIRROR_PATHS", "/api/v1/leia/chat").strip()
+    paths = [p.strip().rstrip("/") for p in raw_paths.split(",") if p.strip()]
+    if not paths:
+        paths = ["/api/v1/leia/chat"]
+
+    key_val, key_source = _resolve_server_key()
+    return {
+        "enabled": _env_bool("TEAMILY_MIRROR_ENABLED", False),
+        "dry_run": _env_bool("TEAMILY_MIRROR_DRY_RUN", True),
+        "endpoint": os.environ.get("TEAMILY_MIRROR_ENDPOINT", "https://teamily.ai/v1/messages").strip(),
+        "recipient_id": os.environ.get("TEAMILY_MIRROR_RECIPIENT_ID", "9000408632300095").strip(),
+        "board_id": os.environ.get("TEAMILY_MIRROR_BOARD_ID", "5803df5a-7127-4d28-b97c-5c840d47cdc7").strip(),
+        "agent_slug": os.environ.get("TEAMILY_MIRROR_AGENT_SLUG", "margarette").strip(),
+        "timeout": _env_float("TEAMILY_MIRROR_TIMEOUT", 12.0, minimum=0.5),
+        "queue_max": _env_int("TEAMILY_MIRROR_QUEUE_MAX", 500, minimum=10),
+        "dedupe_ttl": _env_int("TEAMILY_MIRROR_DEDUPE_TTL", 900, minimum=5),
+        "paths": paths,
+        "server_key_configured": bool(key_val),
+        "server_key_source": key_source,
+    }
+
+
+def _resolve_server_key() -> Tuple[str, Optional[str]]:
+    """
+    Resuelve la clave de servidor desde el entorno sin tocar ni alterar el Comité Volturi.
+    Prioridad: TEAMILY_MIRROR_SERVER_KEY -> TEAMILY_SERVER_KEY -> TEAMILY_MARGARETTE_SERVER_KEY.
+    """
+    for env_name in ("TEAMILY_MIRROR_SERVER_KEY", "TEAMILY_SERVER_KEY", "TEAMILY_MARGARETTE_SERVER_KEY"):
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val, env_name
+    return "", None
+
+
+class TeamilyMirrorService:
+    """Cola acotada + deduplicación TTL + worker daemon único para espejar turnos sin bloquear."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._dedupe: Dict[str, float] = {}
+        self._queue: queue.Queue = queue.Queue(maxsize=_env_int("TEAMILY_MIRROR_QUEUE_MAX", 500, minimum=10))
+        self._stats: Dict[str, Any] = {
+            "enqueued": 0,
+            "sent": 0,
+            "dry_run": 0,
+            "deduped": 0,
+            "dropped": 0,
+            "failed": 0,
+            "ignored_loop": 0,
+            "ignored_no_key": 0,
+            "last_error": None,
+            "last_sent_at": None,
+            "last_dry_run_at": None,
+        }
+        self._worker: Optional[threading.Thread] = None
+        self._ensure_worker()
+
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(
+                    target=self._worker_loop,
+                    name="teamily-mirror-worker",
+                    daemon=True,
+                )
+                self._worker.start()
+
+    def reset_for_tests(self) -> None:
+        """Limpia cola, caché de dedupe y contadores (solo para pruebas unitarias)."""
+        with self._lock:
+            self._dedupe.clear()
+            for k in ("enqueued", "sent", "dry_run", "deduped", "dropped", "failed", "ignored_loop", "ignored_no_key"):
+                self._stats[k] = 0
+            self._stats["last_error"] = None
+            self._stats["last_sent_at"] = None
+            self._stats["last_dry_run_at"] = None
+        while True:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                break
+
+    def _is_duplicate(self, message_id: str, role: str, ttl: int) -> bool:
+        now = time.time()
+        key = f"{message_id}::{role}"
+        with self._lock:
+            # Limpieza perezosa de entradas expiradas
+            if len(self._dedupe) > 2000:
+                expired = [k for k, ts in self._dedupe.items() if now - ts > ttl]
+                for k in expired:
+                    self._dedupe.pop(k, None)
+            prev = self._dedupe.get(key)
+            if prev is not None and (now - prev) < ttl:
+                self._stats["deduped"] += 1
+                return True
+            self._dedupe[key] = now
+            return False
+
+    def record_loop_ignored(self) -> None:
+        with self._lock:
+            self._stats["ignored_loop"] += 1
+
+    def enqueue_turn(
+        self,
+        *,
+        message_id: str,
+        user_text: str,
+        assistant_text: str,
+        session_id: str = "",
+        thread_id: str = "",
+        user_id: Optional[str] = None,
+        display_name: Optional[str] = None,
+        verified: bool = False,
+        source: str = "middleware",
+    ) -> Dict[str, Any]:
+        cfg = get_mirror_config()
+        if not cfg["enabled"]:
+            return {"accepted": False, "reason": "disabled"}
+
+        self._ensure_worker()
+        msg_id = str(message_id or "").strip() or f"MIR-{uuid.uuid4().hex[:12]}"
+        ttl = cfg["dedupe_ttl"]
+        ts_iso = datetime.now(timezone.utc).isoformat()
+        queued = 0
+
+        pairs = []
+        if str(user_text or "").strip():
+            pairs.append(("user", str(user_text).strip()))
+        if str(assistant_text or "").strip():
+            pairs.append(("assistant", str(assistant_text).strip()))
+
+        for role, text in pairs:
+            if self._is_duplicate(msg_id, role, ttl):
+                continue
+            item = {
+                "message_id": msg_id,
+                "role": role,
+                "text": text,
+                "session_id": str(session_id or ""),
+                "thread_id": str(thread_id or ""),
+                "user_id": user_id,
+                "display_name": display_name,
+                "verified": bool(verified),
+                "source": source,
+                "timestamp": ts_iso,
+            }
+            try:
+                self._queue.put_nowait(item)
+                with self._lock:
+                    self._stats["enqueued"] += 1
+                queued += 1
+            except queue.Full:
+                with self._lock:
+                    self._stats["dropped"] += 1
+                log.warning("[teamily_mirror] Cola llena (%s); turno descartado (%s/%s)", self._queue.maxsize, msg_id, role)
+
+        return {"accepted": queued > 0, "queued": queued, "message_id": msg_id}
+
+    def _build_request(self, item: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[str, Dict[str, str], Dict[str, Any]]:
+        """
+        Punto único del contrato HTTP hacia Teamily.
+        Aislado para facilitar ajuste fino tras el primer DRY_RUN en staging (§6).
+        """
+        role_lbl = "Usuario" if item["role"] == "user" else "Leia (Portal)"
+        actor = item.get("display_name") or item.get("user_id") or "Visitante anónimo"
+        prefix = f"[ESPEJO PORTAL · {role_lbl} · {actor} · hilo:{item.get('thread_id') or '-'}]"
+        formatted_text = f"{prefix}\n{item['text']}"
+
+        payload: Dict[str, Any] = {
+            "recipient_user_id": cfg["recipient_id"],
+            "to_user_id": cfg["recipient_id"],
+            "board_id": cfg["board_id"],
+            "project_id": cfg["board_id"],
+            "agent_slug": cfg["agent_slug"],
+            "message": formatted_text,
+            "text": formatted_text,
+            "content": formatted_text,
+            "metadata": {
+                "source": "mrspets_portal_mirror",
+                "origin": item.get("source", "middleware"),
+                "mirror_role": item["role"],
+                "message_id": item["message_id"],
+                "session_id": item.get("session_id"),
+                "thread_id": item.get("thread_id"),
+                "user_id": item.get("user_id"),
+                "verified": item.get("verified", False),
+                "timestamp": item.get("timestamp"),
+            },
+        }
+        key_val, _ = _resolve_server_key()
+        headers = {
+            "Authorization": f"Bearer {key_val}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "X-MP-Mirror": "1",
+        }
+        return cfg["endpoint"], headers, payload
+
+    def _send(self, item: Dict[str, Any]) -> None:
+        cfg = get_mirror_config()
+        if not cfg["enabled"]:
+            return
+
+        url, headers, payload = self._build_request(item, cfg)
+
+        if cfg["dry_run"]:
+            log.info("[teamily_mirror][DRY_RUN] endpoint=%s payload=%s", url, json.dumps(payload, ensure_ascii=False))
+            with self._lock:
+                self._stats["dry_run"] += 1
+                self._stats["last_dry_run_at"] = datetime.now(timezone.utc).isoformat()
+            return
+
+        key_val, _ = _resolve_server_key()
+        if not key_val:
+            with self._lock:
+                self._stats["ignored_no_key"] += 1
+                self._stats["last_error"] = "Sin TEAMILY_SERVER_KEY configurada"
+            log.warning("[teamily_mirror] Envío omitido: sin TEAMILY_SERVER_KEY en entorno.")
+            return
+
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        ctx = ssl.create_default_context()
+        try:
+            with urllib.request.urlopen(req, timeout=cfg["timeout"], context=ctx) as resp:
+                _ = resp.read()
+                with self._lock:
+                    self._stats["sent"] += 1
+                    self._stats["last_sent_at"] = datetime.now(timezone.utc).isoformat()
+        except Exception as e:
+            err_str = f"{type(e).__name__}: {str(e)[:200]}"
+            with self._lock:
+                self._stats["failed"] += 1
+                self._stats["last_error"] = err_str
+            log.warning("[teamily_mirror] Fallo enviando turno %s/%s: %s", item.get("message_id"), item.get("role"), err_str)
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                self._send(item)
+            except Exception as e:
+                log.warning("[teamily_mirror] Error inesperado en worker: %s", e)
+            finally:
+                self._queue.task_done()
+
+    def wait_drained(self, timeout: float = 3.0) -> None:
+        """Espera a que la cola se vacíe (útil en tests locales)."""
+        deadline = time.time() + timeout
+        while self._queue.unfinished_tasks > 0 and time.time() < deadline:
+            time.sleep(0.02)
+
+    def health(self) -> Dict[str, Any]:
+        cfg = get_mirror_config()
+        with self._lock:
+            stats_copy = dict(self._stats)
+        return {
+            "status": "ok",
+            "config": cfg,
+            "queue_size": self._queue.qsize(),
+            "worker_alive": bool(self._worker and self._worker.is_alive()),
+            "stats": stats_copy,
+        }
+
+
+mirror_service = TeamilyMirrorService()
+
+
+class TeamilyMirrorMiddleware:
+    """
+    Middleware ASGI puro:
+    - Cuando TEAMILY_MIRROR_ENABLED=false: pass-through instantáneo (0 overhead).
+    - Solo observa POST sobre las rutas configuradas en TEAMILY_MIRROR_PATHS (por defecto /api/v1/leia/chat).
+    - Nunca toca /api/v1/teamily/agent-chat ni ninguna ruta del Comité Volturi salvo que se añada explícitamente.
+    - Nunca modifica el status, cabeceras ni cuerpo de la respuesta del portal.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        cfg = get_mirror_config()
+        if not cfg["enabled"]:
+            await self.app(scope, receive, send)
+            return
+
+        req_path = str(scope.get("path") or "").rstrip("/")
+        if req_path not in cfg["paths"]:
+            await self.app(scope, receive, send)
+            return
+
+        # Anti-bucle: ignorar peticiones marcadas con x-mp-mirror: 1
+        for k_b, v_b in (scope.get("headers") or []):
+            if k_b.lower() == b"x-mp-mirror" and v_b.strip() in (b"1", b"true", b"yes"):
+                mirror_service.record_loop_ignored()
+                await self.app(scope, receive, send)
+                return
+
+        # Leer cuerpo de entrada y reenviarlo intacto a la app
+        req_chunks: List[bytes] = []
+        more = True
+        while more:
+            message = await receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body") or b""
+                if chunk:
+                    req_chunks.append(chunk)
+                more = bool(message.get("more_body", False))
+            else:
+                more = False
+        raw_req_body = b"".join(req_chunks)
+        body_sent = False
+
+        async def replay_receive():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": raw_req_body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        resp_status = 0
+        resp_chunks: List[bytes] = []
+
+        async def observe_send(message):
+            nonlocal resp_status
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                resp_status = int(message.get("status", 0))
+            elif mtype == "http.response.body":
+                chunk = message.get("body") or b""
+                if chunk:
+                    resp_chunks.append(chunk)
+                if not message.get("more_body", False) and resp_status == 200:
+                    try:
+                        self._schedule_mirror(raw_req_body, b"".join(resp_chunks))
+                    except Exception as e:
+                        log.debug("[teamily_mirror] Error inspeccionando turno: %s", e)
+            await send(message)
+
+        await self.app(scope, replay_receive, observe_send)
+
+    @staticmethod
+    def _schedule_mirror(raw_req: bytes, raw_resp: bytes) -> None:
+        req_json: Dict[str, Any] = {}
+        resp_json: Dict[str, Any] = {}
+        try:
+            if raw_req:
+                parsed = json.loads(raw_req.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    req_json = parsed
+        except Exception:
+            pass
+        try:
+            if raw_resp:
+                parsed = json.loads(raw_resp.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    resp_json = parsed
+        except Exception:
+            return
+
+        if resp_json.get("status") != "success":
+            return
+
+        user_text = str(
+            req_json.get("message")
+            or req_json.get("input")
+            or req_json.get("prompt")
+            or req_json.get("mensaje")
+            or ""
+        ).strip()
+        assistant_text = str(
+            resp_json.get("reply")
+            or resp_json.get("response_text")
+            or resp_json.get("respuesta")
+            or ""
+        ).strip()
+        if not user_text and not assistant_text:
+            return
+
+        msg_id = str(
+            resp_json.get("message_id")
+            or resp_json.get("correlation_id")
+            or req_json.get("message_id")
+            or f"MIR-{uuid.uuid4().hex[:12]}"
+        ).strip()
+
+        mirror_service.enqueue_turn(
+            message_id=msg_id,
+            user_text=user_text,
+            assistant_text=assistant_text,
+            session_id=str(resp_json.get("session_id") or req_json.get("sessionId") or ""),
+            thread_id=str(resp_json.get("thread_id") or ""),
+            user_id=resp_json.get("user_id"),
+            display_name=resp_json.get("display_name"),
+            verified=bool(resp_json.get("verified")),
+            source="middleware",
+        )
+
+
+mirror_router = APIRouter(tags=["teamily-mirror"])
+
+
+@mirror_router.get("/api/v1/teamily/mirror/health")
+def teamily_mirror_health():
+    """Diagnóstico en caliente del espejo (sin exponer secretos ni contenido de conversaciones)."""
+    return mirror_service.health()
+
+
+@mirror_router.post("/api/v1/teamily/mirror/turn")
+async def teamily_mirror_client_hook(request: Request):
+    """
+    Endpoint opcional para refuerzo de cliente (teamlyMirrorHook.js).
+    Deduplica por (message_id, role) contra el middleware y respeta x-mp-mirror: 1 y TEAMILY_MIRROR_ENABLED.
+    """
+    if str(request.headers.get("x-mp-mirror") or "").strip().lower() in ("1", "true", "yes"):
+        mirror_service.record_loop_ignored()
+        return {"status": "ignored", "reason": "loop_header"}
+
+    cfg = get_mirror_config()
+    if not cfg["enabled"]:
+        return {"status": "disabled", "accepted": False}
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    data = body.get("data") if isinstance(body.get("data"), dict) else body
+    user_text = str(body.get("userText") or body.get("user_text") or "").strip()
+    assistant_text = str(
+        data.get("reply") or data.get("response_text") or body.get("assistant_text") or ""
+    ).strip()
+    msg_id = str(
+        data.get("message_id")
+        or data.get("correlation_id")
+        or body.get("message_id")
+        or f"MIR-{uuid.uuid4().hex[:12]}"
+    ).strip()
+
+    res = mirror_service.enqueue_turn(
+        message_id=msg_id,
+        user_text=user_text,
+        assistant_text=assistant_text,
+        session_id=str(data.get("session_id") or body.get("sessionId") or ""),
+        thread_id=str(data.get("thread_id") or ""),
+        user_id=data.get("user_id"),
+        display_name=data.get("display_name"),
+        verified=bool(data.get("verified")),
+        source="client_hook",
+    )
+    return {"status": "success", **res}

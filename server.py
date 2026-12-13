@@ -175,6 +175,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+try:
+    from teamily_mirror import TeamilyMirrorMiddleware, mirror_router
+    app.add_middleware(TeamilyMirrorMiddleware)
+    app.include_router(mirror_router)
+except Exception as _e_mirror:
+    log.warning("No se pudo registrar TeamilyMirrorMiddleware: %s", _e_mirror)
+
 
 # ---------------------------------------------------------------------
 def validate_startup_critical_env():
