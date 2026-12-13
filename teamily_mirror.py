@@ -70,7 +70,10 @@ def get_mirror_config() -> Dict[str, Any]:
     return {
         "enabled": _env_bool("TEAMILY_MIRROR_ENABLED", False),
         "dry_run": _env_bool("TEAMILY_MIRROR_DRY_RUN", True),
-        "endpoint": os.environ.get("TEAMILY_MIRROR_ENDPOINT", "https://teamily.ai/v1/messages").strip(),
+        "endpoint": os.environ.get(
+            "TEAMILY_MIRROR_ENDPOINT",
+            "https://teamily.ai/v1/agents/margarette-gerente-de-planta/responses",
+        ).strip(),
         "group_id": group_id or None,
         "group_id_configured": bool(group_id),
         "recipient_id": os.environ.get("TEAMILY_MIRROR_RECIPIENT_ID", "9000408632300095").strip(),
@@ -278,25 +281,33 @@ class TeamilyMirrorService:
             parts.append(f"🐾 Leia (Portal): {item['assistant_text']}")
         formatted_text = "\n\n".join(parts)
 
-        payload: Dict[str, Any] = {
-            "group_id": str(cfg["group_id"]),
-            "content": formatted_text,
-            "text": formatted_text,
-            "message": formatted_text,
-            "metadata": {
-                "source": "mrspets_portal_mirror",
-                "origin": item.get("source", "middleware"),
-                "agent_id": cfg["agent_id"],
-                "recipient_user_id": cfg["recipient_id"],
-                "mirror_role": item["role"],
-                "message_id": item["message_id"],
-                "session_id": item.get("session_id"),
-                "thread_id": item.get("thread_id"),
-                "portal_user_id": item.get("user_id"),
-                "verified": item.get("verified", False),
-                "timestamp": item.get("timestamp"),
-            },
-        }
+        endpoint_clean = str(cfg["endpoint"] or "").strip()
+        if endpoint_clean.rstrip("/").endswith("/responses"):
+            payload: Dict[str, Any] = {
+                "input": f"[REGISTRO ESPEJO DEL PORTAL — NO RESPONDER AL CLIENTE, SOLO DEJAR CONSTANCIA EN GRUPO]\n{formatted_text}",
+                "group_id": str(cfg["group_id"]),
+                "wait": False,
+            }
+        else:
+            payload = {
+                "group_id": str(cfg["group_id"]),
+                "content": formatted_text,
+                "text": formatted_text,
+                "message": formatted_text,
+                "metadata": {
+                    "source": "mrspets_portal_mirror",
+                    "origin": item.get("source", "middleware"),
+                    "agent_id": cfg["agent_id"],
+                    "recipient_user_id": cfg["recipient_id"],
+                    "mirror_role": item["role"],
+                    "message_id": item["message_id"],
+                    "session_id": item.get("session_id"),
+                    "thread_id": item.get("thread_id"),
+                    "portal_user_id": item.get("user_id"),
+                    "verified": item.get("verified", False),
+                    "timestamp": item.get("timestamp"),
+                },
+            }
         key_val, _ = _resolve_server_key()
         headers = {
             "Authorization": f"Bearer {key_val}",
@@ -319,14 +330,15 @@ class TeamilyMirrorService:
         ts_now = datetime.now(timezone.utc).isoformat()
         sanitized_payload = _sanitize_value(payload)
         meta = sanitized_payload.get("metadata") if isinstance(sanitized_payload.get("metadata"), dict) else {}
+        cfg_now = get_mirror_config()
         entry: Dict[str, Any] = {
             "mode": mode,
             "recorded_at": ts_now,
             "endpoint": endpoint,
             "headers": "<omitidas por seguridad>",
             "group_id": sanitized_payload.get("group_id"),
-            "agent_id": meta.get("agent_id"),
-            "recipient_user_id": meta.get("recipient_user_id"),
+            "agent_id": meta.get("agent_id") or cfg_now.get("agent_id"),
+            "recipient_user_id": meta.get("recipient_user_id") or cfg_now.get("recipient_id"),
             "message_id": item.get("message_id"),
             "role": item.get("role"),
             "payload": sanitized_payload,

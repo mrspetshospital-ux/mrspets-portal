@@ -328,6 +328,48 @@ class TestTeamilyMirror(unittest.TestCase):
         self.assertEqual(h["stats"]["failed"], 0)
         self.assertEqual(h["stats"]["ignored_no_group"], 1)
 
+    def test_09_responses_endpoint_builds_input_and_group_id_without_user_id(self):
+        received = []
+
+        class _FakeResp:
+            status = 202
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"id":"run_123","status":"queued"}'
+
+        def _fake_urlopen(req, timeout=None, context=None):
+            received.append({
+                "url": req.full_url,
+                "body": json.loads(req.data.decode("utf-8")),
+            })
+            return _FakeResp()
+
+        os.environ["TEAMILY_MIRROR_ENABLED"] = "1"
+        os.environ["TEAMILY_MIRROR_DRY_RUN"] = "0"
+        os.environ["TEAMILY_MIRROR_GROUP_ID"] = "1596849411"
+        os.environ.pop("TEAMILY_MIRROR_ENDPOINT", None)
+        os.environ["TEAMILY_SERVER_KEY"] = "tmly_sk_test_resp"
+
+        with patch("teamily_mirror.urllib.request.urlopen", side_effect=_fake_urlopen):
+            r = self.client.post("/api/v1/leia/chat", json={"message": "Prueba Opcion A", "message_id": "MSG-OPTA-1"})
+            self.assertEqual(r.status_code, 200)
+            mirror_service.wait_drained()
+
+        self.assertEqual(len(received), 1)
+        self.assertTrue(received[0]["url"].endswith("/v1/agents/margarette-gerente-de-planta/responses"))
+        body = received[0]["body"]
+        self.assertEqual(body["group_id"], "1596849411")
+        self.assertFalse(body["wait"])
+        self.assertIn("Prueba Opcion A", body["input"])
+        self.assertIn("Hola desde Leia.", body["input"])
+        self.assertNotIn("user_id", body)
+
 
 if __name__ == "__main__":
     unittest.main()
