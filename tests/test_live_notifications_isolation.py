@@ -208,6 +208,60 @@ class TestLiveNotificationsRoleIsolation(unittest.TestCase):
             self.assertEqual(body.get("provider"), "elevenlabs_scribe")
             mock_stt.assert_called_once()
 
+    def test_04_client_calendar_events_returns_confirmed_and_excludes_audit_and_others(self):
+        # Crear mascota + 1 cita confirmada + 1 cita AUDIT-* para Sofía, y 1 cita para Carlos
+        sofia_pet_id = db.execute(
+            "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES (%s, %s, %s, %s, TRUE) RETURNING id",
+            ("PET-QA-SOF", self.sofia_id, "LunaNotif", "Perro"),
+            returning=True,
+        )
+        carlos_pet_id = db.execute(
+            "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES (%s, %s, %s, %s, TRUE) RETURNING id",
+            ("PET-QA-CAR", self.carlos_id, "FifiNotif", "Perro"),
+            returning=True,
+        )
+        c1 = db.execute(
+            """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, notas, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+            ("PEND-RES-1215-901", sofia_pet_id, "grooming", "2026-12-15 15:00:00-04:00", 60, "confirmada", "Baño Estándar Premium"),
+            returning=True,
+        )
+        c2 = db.execute(
+            """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, notas, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+            ("AUDIT-QA-902", sofia_pet_id, "grooming", "2026-12-16 10:00:00-04:00", 60, "pendiente", "Auditoría QA"),
+            returning=True,
+        )
+        c3 = db.execute(
+            """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, notas, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+            ("PEND-RES-1215-903", carlos_pet_id, "grooming", "2026-12-15 16:00:00-04:00", 60, "confirmada", "Baño Carlos"),
+            returning=True,
+        )
+        try:
+            r_sof = self.client.get(
+                "/api/v1/calendario/eventos",
+                headers={"Authorization": f"Bearer {self.sofia_jwt}"},
+            )
+            self.assertEqual(r_sof.status_code, 200)
+            d_sof = r_sof.json()
+            self.assertEqual(d_sof.get("caller_role"), "client")
+            codes = [str(x.get("codigo") or "") for x in (d_sof.get("citas") or [])]
+            self.assertIn("PEND-RES-1215-901", codes)
+            self.assertNotIn("AUDIT-QA-902", codes)
+            self.assertNotIn("PEND-RES-1215-903", codes)
+        finally:
+            for cid in (c1, c2, c3):
+                try:
+                    db.execute("DELETE FROM citas WHERE id=%s", (cid,))
+                except Exception:
+                    pass
+            for pid in (sofia_pet_id, carlos_pet_id):
+                try:
+                    db.execute("DELETE FROM mascotas WHERE id=%s", (pid,))
+                except Exception:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

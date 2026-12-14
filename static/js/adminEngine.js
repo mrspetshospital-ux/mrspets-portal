@@ -2842,106 +2842,178 @@ class AdminEngine {
     `;
   }
 
-  renderCustomerActiveReservationBanner() {
-    const bannerContainer = document.getElementById('welcome-customer-booking-banner');
-    if (!bannerContainer) return;
+  _collectClientReservationsForActiveProfile() {
+    const norm = (s) => String(s || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim();
 
-    if (this.viewEnvironment === 'enterprise') {
-      bannerContainer.innerHTML = '';
-      bannerContainer.style.display = 'none';
-      return;
+    let currentCustomer = '';
+    if (window.authEngine && window.authEngine.userRole === 'client' && window.authEngine.userName) {
+      currentCustomer = window.authEngine.userName.split('(')[0].trim();
+    }
+    if (!currentCustomer) {
+      currentCustomer = this.getCurrentCustomerName() || '';
+    }
+    const cNorm = norm(currentCustomer);
+
+    // 1. Fuente autoritativa desde PostgreSQL (/api/v1/calendario/eventos con cookie del cliente)
+    let rawList = [];
+    if (Array.isArray(this.clientServerAppointments)) {
+      rawList = this.clientServerAppointments.filter(a => a && !String(a.codigo || a.id || '').toUpperCase().startsWith('AUDIT-'));
+    } else {
+      // Respaldo defensivo SOLO filtrado estrictamente por el cliente activo (NUNCA hardcodeando Dalybell ni terceros)
+      const combined = [
+        ...(Array.isArray(this.bookedAppointments) ? this.bookedAppointments : []),
+        ...(Array.isArray(this.pendingAppointments) ? this.pendingAppointments : [])
+      ];
+      if (cNorm && cNorm !== 'visitante vip') {
+        rawList = combined.filter(a => {
+          if (!a) return false;
+          const codeU = String(a.codigo || a.id || '').toUpperCase();
+          if (codeU.startsWith('AUDIT-')) return false;
+          const tNorm = norm(a.tutor || a.ownerName || a.owner || '');
+          return tNorm && (tNorm === cNorm || tNorm.includes(cNorm) || cNorm.includes(tNorm));
+        });
+      }
     }
 
-    const currentCustomer = this.getCurrentCustomerName();
-    const activePetId = localStorage.getItem('mrs_pets_active_vip_patient_id') || (window.authEngine ? window.authEngine.currentVipPetId : null);
-
-    // Buscar reservaciones confirmadas o pendientes del cliente activo
-    const allPets = (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) ? window.petStatusEngine.pets : (this.patientsStatus || []);
-    
-    // Buscar paciente con cita activa
-    let activePet = null;
-    if (activePetId) {
-      activePet = allPets.find(p => p.id === activePetId && p.hasReservation);
+    // Deduplicar por codigo/id y ordenar (más recientes / futuras primero)
+    const seen = new Set();
+    const dedup = [];
+    for (const item of rawList) {
+      const k = String(item.codigo || item.id || `${item.pet}_${item.date}_${item.time}`).toUpperCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      dedup.push(item);
     }
-    if (!activePet && currentCustomer) {
-      const cNorm = currentCustomer.toLowerCase();
-      activePet = allPets.find(p => {
-        const oNorm = (p.owner || p.ownerName || '').toLowerCase();
-        return (oNorm.includes('dalybell') || oNorm === cNorm || cNorm.includes(oNorm)) && p.hasReservation;
-      });
-    }
+    dedup.sort((a, b) => {
+      const ka = `${a.date || ''} ${a.time || ''}`;
+      const kb = `${b.date || ''} ${b.time || ''}`;
+      return kb.localeCompare(ka);
+    });
+    return { currentCustomer: currentCustomer || 'Cliente VIP', reservations: dedup };
+  }
 
-    // También buscar en bookedAppointments
-    let bookedAppt = null;
-    if (Array.isArray(this.bookedAppointments) && this.bookedAppointments.length > 0) {
-      const cNorm = currentCustomer.toLowerCase();
-      bookedAppt = this.bookedAppointments.find(a => {
-        const tNorm = (a.tutor || '').toLowerCase();
-        return tNorm.includes('dalybell') || tNorm === cNorm || cNorm.includes(tNorm);
-      });
-    }
+  _buildClientReservationsCardHtml(currentCustomer, reservations, compact = false) {
+    if (!reservations || reservations.length === 0) return '';
+    const confirmedCount = reservations.filter(r => String(r.estado || '').toLowerCase() === 'confirmada' || String(r.status || '').toLowerCase().includes('aprobado')).length;
+    const pendingCount = reservations.length - confirmedCount;
 
-    if (!activePet && !bookedAppt) {
-      bannerContainer.innerHTML = '';
-      bannerContainer.style.display = 'none';
-      return;
-    }
+    const rowsHtml = reservations.slice(0, 8).map(r => {
+      const isApproved = String(r.estado || '').toLowerCase() === 'confirmada' || String(r.status || '').toLowerCase().includes('aprobado');
+      const areaKey = String(r.area || 'grooming').toLowerCase();
+      const areaLabel = areaKey === 'clinica' ? '🩺 Clínica Veterinaria' : (areaKey === 'hotel' ? '🏨 Hotel 5★' : '✂️ Grooming & Spa');
+      const code = r.codigo || r.id || 'RES';
+      const petName = r.pet || r.mascota_nombre || 'Consentido VIP';
+      const serviceName = String(r.service || r.notas || `Servicio ${areaKey}`).split('•')[0].trim();
+      const dateVal = r.date || 'Fecha pautada';
+      const timeVal = r.time || '';
+      const badgeBg = isApproved ? '#10B981' : '#F59E0B';
+      const badgeText = isApproved ? '✅ Confirmada' : '⏳ Pendiente';
 
-    const petName = activePet ? (activePet.petName || activePet.name) : (bookedAppt.pet || 'Princesa');
-    const serviceName = activePet ? (activePet.service || 'Circuito Grooming Spa 7 Estaciones') : (bookedAppt.service || 'Circuito Grooming Spa');
-    const areaName = activePet ? (activePet.area || 'grooming') : (bookedAppt.area || 'grooming');
-    const areaLabel = areaName === 'clinica' ? '🩺 Clínica Veterinaria' : (areaName === 'hotel' ? '🏨 Hotel 5 Estrellas' : '✂️ Grooming & Spa');
-    const dateVal = (activePet && activePet.reservationDate) || (bookedAppt && bookedAppt.date) || 'Hoy';
-    const timeVal = (activePet && activePet.reservationTime) || (bookedAppt && bookedAppt.time) || '10:00 AM';
-    const turnVal = (activePet && (activePet.turnTicket || (activePet.turnNumber ? `#${activePet.turnNumber}` : 'G-001'))) || '#G-001';
-    const isApproved = activePet ? Boolean(activePet.approved || activePet.isApproved || activePet.reservationStatus === 'approved') : true;
+      return `
+        <div style="background:rgba(255,255,255,0.06); border:1px solid ${isApproved ? 'rgba(16,185,129,0.45)' : 'rgba(245,158,11,0.45)'}; border-radius:14px; padding:12px 14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+          <div style="flex:1; min-width:200px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+              <span style="background:rgba(212,175,55,0.22); color:#FDE047; font-family:monospace; font-weight:900; font-size:0.78rem; padding:2px 8px; border-radius:6px; border:1px solid rgba(212,175,55,0.45);">${code}</span>
+              <strong style="color:#FFFFFF; font-size:0.95rem;">🐾 ${petName}</strong>
+              <span style="color:#CBD5E1; font-size:0.8rem; font-weight:700;">${areaLabel}</span>
+            </div>
+            <div style="font-size:0.82rem; color:#E2E8F0; margin-bottom:3px;">${serviceName}</div>
+            <div style="font-size:0.8rem; color:#34D399; font-weight:800;">📅 ${dateVal}${timeVal ? ` • ⏰ ${timeVal} (hora VZLA)` : ''}</div>
+          </div>
+          <span style="background:${badgeBg}; color:#FFFFFF; font-weight:900; font-size:0.76rem; padding:5px 12px; border-radius:10px; white-space:nowrap; box-shadow:0 2px 8px rgba(0,0,0,0.2);">
+            ${badgeText}
+          </span>
+        </div>
+      `;
+    }).join('');
 
-    bannerContainer.style.display = 'block';
-    bannerContainer.innerHTML = `
-      <div style="background:linear-gradient(135deg, #0F172A, #1E293B); border:2px solid #D4AF37; border-radius:20px; padding:18px 22px; margin-bottom:24px; color:#FFFFFF; box-shadow:0 10px 30px rgba(0,0,0,0.3); position:relative; overflow:hidden;">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:12px; border-bottom:1px solid rgba(212,175,55,0.35); padding-bottom:10px;">
+    return `
+      <div style="background:linear-gradient(135deg, #0F172A, #1E293B); border:2px solid #D4AF37; border-radius:20px; padding:${compact ? '16px 18px' : '18px 22px'}; margin-bottom:20px; color:#FFFFFF; box-shadow:0 10px 30px rgba(0,0,0,0.28);">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px; border-bottom:1px solid rgba(212,175,55,0.35); padding-bottom:10px;">
           <div style="display:flex; align-items:center; gap:10px;">
-            <div style="background:#D4AF37; color:#0F172A; width:38px; height:38px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:1.3rem; font-weight:900;">👑</div>
+            <div style="background:#D4AF37; color:#0F172A; width:36px; height:36px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:1.2rem; font-weight:900;">📅</div>
             <div>
-              <div style="font-size:0.75rem; font-weight:800; color:#D4AF37; text-transform:uppercase; letter-spacing:0.08em;">
-                PORTAL CONCIERGE VIP • TUTOR: ${currentCustomer}
+              <div style="font-size:0.72rem; font-weight:800; color:#D4AF37; text-transform:uppercase; letter-spacing:0.08em;">
+                MI PERFIL VIP • TUTOR: ${currentCustomer}
               </div>
-              <h3 style="margin:2px 0 0 0; font-size:1.15rem; font-weight:900; color:#FFFFFF; display:flex; align-items:center; gap:8px;">
-                <span>${isApproved ? '🎉 ¡Cita Confirmada y Turno Asignado!' : '⏳ Cita Solicitada • En Proceso de Aprobación'}</span>
+              <h3 style="margin:2px 0 0 0; font-size:1.08rem; font-weight:900; color:#FFFFFF;">
+                Mis Reservaciones (${reservations.length})
               </h3>
             </div>
           </div>
-          <span class="badge" style="background:${isApproved ? '#10B981' : '#F59E0B'}; color:#FFFFFF; font-weight:900; font-size:0.8rem; padding:6px 14px; border-radius:10px; box-shadow:0 2px 8px rgba(0,0,0,0.2);">
-            ${isApproved ? '✅ Aprobada por Staff' : '⏳ Pendiente'}
-          </span>
-        </div>
-
-        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:12px; align-items:center; margin-bottom:14px;">
-          <div style="background:rgba(255,255,255,0.06); border:1px solid rgba(212,175,55,0.3); border-radius:12px; padding:10px 14px;">
-            <div style="font-size:0.72rem; color:#CBD5E1; text-transform:uppercase;">Mascota & Turno</div>
-            <div style="font-size:1rem; font-weight:900; color:#FBBF24;">🐾 ${petName} <span style="color:#FFFFFF; font-size:0.85rem;">(Turno ${turnVal})</span></div>
-          </div>
-          <div style="background:rgba(255,255,255,0.06); border:1px solid rgba(212,175,55,0.3); border-radius:12px; padding:10px 14px;">
-            <div style="font-size:0.72rem; color:#CBD5E1; text-transform:uppercase;">Área & Servicio</div>
-            <div style="font-size:0.92rem; font-weight:800; color:#FFFFFF;">${areaLabel}</div>
-            <div style="font-size:0.75rem; color:#94A3B8;">${serviceName}</div>
-          </div>
-          <div style="background:rgba(255,255,255,0.06); border:1px solid rgba(212,175,55,0.3); border-radius:12px; padding:10px 14px;">
-            <div style="font-size:0.72rem; color:#CBD5E1; text-transform:uppercase;">Fecha & Hora Pautada</div>
-            <div style="font-size:0.92rem; font-weight:800; color:#34D399;">📅 ${dateVal} • ⏰ ${timeVal}</div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            ${confirmedCount > 0 ? `<span style="background:#10B981; color:#FFFFFF; font-weight:900; font-size:0.75rem; padding:4px 10px; border-radius:8px;">✅ ${confirmedCount} Confirmada${confirmedCount > 1 ? 's' : ''}</span>` : ''}
+            ${pendingCount > 0 ? `<span style="background:#F59E0B; color:#FFFFFF; font-weight:900; font-size:0.75rem; padding:4px 10px; border-radius:8px;">⏳ ${pendingCount} Pendiente${pendingCount > 1 ? 's' : ''}</span>` : ''}
+            <button type="button" class="btn btn-sm" onclick="if(window.adminEngine) window.adminEngine.loadLiveAgenda()" style="background:rgba(255,255,255,0.12); color:#FFFFFF; border:1px solid rgba(255,255,255,0.25); font-weight:800; padding:4px 10px; border-radius:8px; font-size:0.74rem; cursor:pointer;">🔄 Actualizar</button>
           </div>
         </div>
-
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-          <div style="font-size:0.78rem; color:#CBD5E1;">
-            💡 <em>Su turno correlativo está activo en nuestro circuito en vivo bajo doctrina Silent Luxury.</em>
-          </div>
-          <button type="button" class="btn btn-sm" onclick="app.switchTab('pet-status', false, null, '${areaName}')" style="background:linear-gradient(135deg, #D4AF37, #B8860B); color:#0F172A; font-weight:900; border:none; padding:8px 18px; border-radius:10px; cursor:pointer; font-size:0.82rem; box-shadow:0 4px 12px rgba(212,175,55,0.35);">
-            ✂️ Monitorear en Control Estatus Grooming ➔
-          </button>
+        <div style="display:flex; flex-direction:column; gap:10px;">
+          ${rowsHtml}
         </div>
       </div>
     `;
+  }
+
+  renderClientReservationsInProfile() {
+    if (this.viewEnvironment === 'enterprise') {
+      const existing = document.getElementById('client-profile-reservations-panel');
+      if (existing) {
+        existing.innerHTML = '';
+        existing.style.display = 'none';
+      }
+      return;
+    }
+
+    const anchor = document.getElementById('grooming-queue-banner');
+    if (!anchor || !anchor.parentNode) return;
+
+    let panel = document.getElementById('client-profile-reservations-panel');
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.id = 'client-profile-reservations-panel';
+      anchor.parentNode.insertBefore(panel, anchor.nextSibling);
+    }
+
+    const { currentCustomer, reservations } = this._collectClientReservationsForActiveProfile();
+    if (!reservations || reservations.length === 0) {
+      panel.innerHTML = '';
+      panel.style.display = 'none';
+      return;
+    }
+
+    panel.style.display = 'block';
+    panel.innerHTML = this._buildClientReservationsCardHtml(currentCustomer, reservations, true);
+  }
+
+  renderCustomerActiveReservationBanner() {
+    const bannerContainer = document.getElementById('welcome-customer-booking-banner');
+    if (this.viewEnvironment === 'enterprise') {
+      if (bannerContainer) {
+        bannerContainer.innerHTML = '';
+        bannerContainer.style.display = 'none';
+      }
+      this.renderClientReservationsInProfile();
+      return;
+    }
+
+    const { currentCustomer, reservations } = this._collectClientReservationsForActiveProfile();
+
+    if (bannerContainer) {
+      if (!reservations || reservations.length === 0) {
+        bannerContainer.innerHTML = '';
+        bannerContainer.style.display = 'none';
+      } else {
+        bannerContainer.style.display = 'block';
+        bannerContainer.innerHTML = this._buildClientReservationsCardHtml(currentCustomer, reservations, false);
+      }
+    }
+
+    // También mantener sincronizada la sección de reservaciones dentro del perfil/estatus del cliente
+    this.renderClientReservationsInProfile();
   }
 
   getPendingIndex(pendingId, explicitIndex = null) {
@@ -4354,6 +4426,19 @@ class AdminEngine {
         if (Array.isArray(data.bloqueos)) {
           this.blockedSlots = data.bloqueos;
           this.saveBlockedSlotsToStorage();
+        }
+
+        // Fuente autoritativa de citas reales en PostgreSQL para el perfil del cliente autenticado
+        if (data.caller_role === 'client') {
+          this.clientServerAppointments = serverAppts;
+          this._clientAgendaLoaded = true;
+        } else if (data.caller_role === 'anonymous') {
+          this.clientServerAppointments = null;
+        }
+
+        // Refrescar tarjetas de "Mis Reservaciones" en Inicio y Perfil Cliente sin necesidad de recargar
+        if (this.viewEnvironment !== 'enterprise' && typeof this.renderCustomerActiveReservationBanner === 'function') {
+          this.renderCustomerActiveReservationBanner();
         }
       }
     } catch (e) {

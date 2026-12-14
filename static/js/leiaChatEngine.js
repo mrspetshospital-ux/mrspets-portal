@@ -1159,6 +1159,9 @@
                         if (window.adminEngine && typeof window.adminEngine.addPendingAppointment === 'function') {
                             window.adminEngine.addPendingAppointment(data.booking);
                         }
+                        if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
+                            window.adminEngine.loadLiveAgenda();
+                        }
                     }
                 }
             } catch (teamilyErr) {

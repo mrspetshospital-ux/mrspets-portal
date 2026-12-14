@@ -205,6 +205,11 @@ class AuthEngine {
       if (window.adminEngine) {
         window.adminEngine.viewEnvironment = 'customer';
         window.adminEngine.isEnterpriseAuthenticated = false;
+        window.adminEngine.clientServerAppointments = null;
+        window.adminEngine._clientAgendaLoaded = false;
+        if (typeof window.adminEngine.loadLiveAgenda === 'function') {
+          window.adminEngine.loadLiveAgenda();
+        }
       }
       console.log("[AuthEngine] Sesión de Cliente VIP restaurada correctamente.");
       this.hidePortalAndShowApp();
@@ -1798,6 +1803,13 @@ class AuthEngine {
 
     if (window.adminEngine && typeof window.adminEngine.updateHeaderAccountDisplay === 'function') {
       window.adminEngine.updateHeaderAccountDisplay();
+    }
+    if (window.adminEngine) {
+      window.adminEngine.clientServerAppointments = null;
+      window.adminEngine._clientAgendaLoaded = false;
+      if (typeof window.adminEngine.loadLiveAgenda === 'function') {
+        window.adminEngine.loadLiveAgenda();
+      }
     }
 
     if (window.app && typeof window.app.showToast === 'function') {

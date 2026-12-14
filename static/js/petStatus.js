@@ -2193,6 +2193,15 @@ class PetStatusEngine {
           </div>
         </div>
       `;
+      if (window.adminEngine) {
+        if (typeof window.adminEngine.renderClientReservationsInProfile === 'function') {
+          window.adminEngine.renderClientReservationsInProfile();
+        }
+        if (!window.adminEngine._clientAgendaLoaded && typeof window.adminEngine.loadLiveAgenda === 'function') {
+          window.adminEngine._clientAgendaLoaded = true;
+          window.adminEngine.loadLiveAgenda();
+        }
+      }
       return;
     }
 

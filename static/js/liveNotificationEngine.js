@@ -527,13 +527,17 @@
         case 'RESERVATION_APPROVED':
           // SEPARACIÓN ESTRICTA POR ROL:
           // - Staff administrativo ve UN SOLO banner operativo de confirmación de aprobación.
-          // - Cliente (en su teléfono/navegador) ve el screen pop de celebración "¡Felicitaciones! Su reserva ha sido confirmada".
+          // - Cliente (en su teléfono/navegador) ve el screen pop de celebración "¡Felicitaciones! Su reserva ha sido confirmada"
+          //   y refresca automáticamente sus reservaciones reales desde PostgreSQL en su perfil.
           if (isStaff) {
             this.showStaffApprovalConfirmationBanner(data, eventObj.id);
             this.playChime('staff');
           } else {
             this.showClientConfirmedBanner(data, eventObj.id);
             this.playChime('celebration');
+            if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
+              window.adminEngine.loadLiveAgenda();
+            }
           }
           break;
         case 'RESERVATION_CANCELLED':
@@ -541,6 +545,9 @@
           if (!isStaff) {
             this.showClientCancelledBanner(data, eventObj.id);
             this.playChime('warning');
+            if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
+              window.adminEngine.loadLiveAgenda();
+            }
           }
           break;
         case 'PAYMENT_CONFIRMED':

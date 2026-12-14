@@ -4683,8 +4683,9 @@ def get_calendar_events_endpoint(
         params = []
         if caller_role == "client":
             if caller_sub and str(caller_sub).isdigit():
-                sql += " AND m.tutor_id = %s"
+                sql += " AND m.tutor_id = %s AND UPPER(COALESCE(c.codigo, '')) NOT LIKE %s"
                 params.append(int(caller_sub))
+                params.append("AUDIT-%")
                 pet_rows = db.q("SELECT id, codigo FROM mascotas WHERE tutor_id=%s AND activo=TRUE", (int(caller_sub),)) or []
                 for pr in pet_rows:
                     client_pet_ids.add(str(pr.get("id")))
