@@ -7981,18 +7981,26 @@ def _save_live_pet_status_to_disk():
 
 _load_live_pet_status_from_disk()
 
+@app.get("/api/v1/pet-status/stages")
+def get_pet_status_stages_catalog():
+    """Fase 1: Catálogo canónico de etapas operativas por área (grooming, clinica, hotel, tienda)."""
+    from stageCatalog import get_catalog_payload
+    return get_catalog_payload()
+
 @app.get("/api/v1/pet-status/live")
 def get_live_pet_status():
+    from stageCatalog import enrich_pet_status_record
     with _live_pet_status_lock:
         return {
             "status": "success",
             "revision": _live_pet_status_revision,
             "last_updated": datetime.now(timezone.utc).isoformat(),
-            "pets": list(_live_pet_status_cache.values())
+            "pets": [enrich_pet_status_record(p) for p in _live_pet_status_cache.values()]
         }
 
 @app.get("/api/v1/pet-status/poll")
 def poll_pet_status(since: int = Query(0)):
+    from stageCatalog import enrich_pet_status_record
     with _live_pet_status_lock:
         has_updates = since < _live_pet_status_revision
         return {
@@ -8000,7 +8008,7 @@ def poll_pet_status(since: int = Query(0)):
             "has_updates": has_updates,
             "revision": _live_pet_status_revision,
             "last_updated": datetime.now(timezone.utc).isoformat(),
-            "pets": list(_live_pet_status_cache.values()) if has_updates else []
+            "pets": [enrich_pet_status_record(p) for p in _live_pet_status_cache.values()] if has_updates else []
         }
 
 @app.post("/api/v1/pet-status/update")

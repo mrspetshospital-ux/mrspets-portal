@@ -146,6 +146,7 @@ _TOPIC_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     ),
     "grooming": (
         "grooming", "estética", "estetica", "baño", "bano", "corte", "estación", "estaciones",
+        "etapa", "etapas", "estatus", "status", "folio",
         "pet-status", "pet status", "tablero de mascotas", "cola", "tiempo de espera",
         "calidad", "qc", "autonomía", "autonomia", "groomer", "duración real", "duracion real",
         "cuello de botella", "analítica", "analitica", "príncipes", "principes", "princesas",
@@ -315,17 +316,32 @@ def _collect_grooming(eff_rate: float, pet_status_snapshot: Optional[Dict[str, A
 
     pets = (pet_status_snapshot or {}).get("pets") if isinstance(pet_status_snapshot, dict) else []
     if isinstance(pets, list):
+        from stageCatalog import resolve_stage
         by_area: Dict[str, List[str]] = {}
         for p in pets:
             if not isinstance(p, dict):
                 continue
             ar = str(p.get("area") or "grooming").lower()
-            label = f"{p.get('petName') or p.get('name') or p.get('id')} (folio {p.get('turnTicket') or '-'}, est.{p.get('stepIndex')})"
-            by_area.setdefault(ar, []).append(label)
+            raw_idx = p.get("stepIndex") if p.get("stepIndex") is not None else p.get("step_index")
+            st_meta = resolve_stage(ar, raw_idx)
+            pet_lbl = p.get("petName") or p.get("name") or p.get("id")
+            folio = p.get("turnTicket") or "-"
+            if st_meta.get("stage_mapped"):
+                stage_txt = (
+                    f"Etapa {st_meta['stage_order']}/{st_meta['stage_total']}: "
+                    f"{st_meta['stage_name']} [{st_meta['service_state_label']}]"
+                )
+            else:
+                stage_txt = f"Sin mapeo (stepIndex={raw_idx})"
+            label = f"{pet_lbl} (folio {folio} · {stage_txt})"
+            by_area.setdefault(st_meta["stage_area"], []).append(label)
         counts_str = ", ".join(f"{k}: {len(v)}" for k, v in sorted(by_area.items())) or "0"
         lines.append(f"• Tablero en vivo (pet-status): {len(pets)} príncipes/princesas ({counts_str}).")
+        lines.append(
+            "• Escala de etapas por área (NO confundir con puestos físicos Batea/Mesa Secado; cada área tiene su propio circuito):"
+        )
         for ar, items in sorted(by_area.items()):
-            lines.append(f"  - {ar}: {', '.join(items[:12])}")
+            lines.append(f"  - {ar}: {'; '.join(items[:12])}")
 
     qce = _get_qc_engine()
     if qce:
@@ -366,8 +382,12 @@ def _collect_hotel(pet_status_snapshot: Optional[Dict[str, Any]]) -> str:
     pets = (pet_status_snapshot or {}).get("pets") if isinstance(pet_status_snapshot, dict) else []
     hotel_pets = [p for p in pets if isinstance(p, dict) and str(p.get("area") or "").lower() == "hotel"]
     lines.append(f"• Huéspedes en tablero pet-status (area=hotel): {len(hotel_pets)}")
+    from stageCatalog import resolve_stage
     for hp in hotel_pets[:10]:
-        lines.append(f"  - {hp.get('petName') or hp.get('id')} | folio: {hp.get('turnTicket') or '-'} | nota: {hp.get('notes') or '-'}")
+        raw_idx = hp.get("stepIndex") if hp.get("stepIndex") is not None else hp.get("step_index")
+        st_h = resolve_stage("hotel", raw_idx)
+        st_txt = f"Etapa {st_h['stage_order']}/{st_h['stage_total']}: {st_h['stage_name']}" if st_h.get("stage_mapped") else "Sin mapeo"
+        lines.append(f"  - {hp.get('petName') or hp.get('id')} | folio: {hp.get('turnTicket') or '-'} | {st_txt} | nota: {hp.get('notes') or '-'}")
 
     try:
         c_row = db.q("SELECT COUNT(*) AS n FROM citas WHERE activo=TRUE AND LOWER(area)='hotel'", one=True) or {}
@@ -947,7 +967,20 @@ def build_executive_operational_block(
     cfg = bcv_cfg or {}
     eff_rate = float(cfg.get("effective_rate") or cfg.get("manual_rate") or 939.32)
     topics = detect_executive_topics(user_message)
-    specific_topics = topics - {"overview"}
+    specific_topics = set(topics - {"overview"})
+
+    # Si Dirección pregunta directamente por el nombre de una mascota activa del tablero (ej. "¿cómo está Buga?"),
+    # activar el bloque de tablero/etapas automáticamente.
+    if not specific_topics and isinstance(pet_status_snapshot, dict):
+        msg_l = (user_message or "").lower()
+        for p in (pet_status_snapshot.get("pets") or []):
+            if not isinstance(p, dict):
+                continue
+            p_name = str(p.get("petName") or p.get("name") or "").strip().lower()
+            p_folio = str(p.get("turnTicket") or "").strip().lower()
+            if (len(p_name) >= 3 and re.search(rf"\b{re.escape(p_name)}\b", msg_l)) or (p_folio and p_folio in msg_l):
+                specific_topics.add("grooming")
+                break
 
     full_board = ("overview" in topics) or (len(specific_topics) >= 4)
 
