@@ -45,22 +45,24 @@ def norm_rif(v: Optional[str]) -> Optional[str]:
 
 def get_client_active_appointments(tutor_id: int) -> List[Dict[str, Any]]:
     """
-    Recupera las citas activas o recientes (hoy y futuras, o en curso) para el tutor autenticado.
-    Evita exponer citas pasadas irrelevantes y protege la privacidad.
+    Recupera las citas activas o recientes para el tutor autenticado,
+    excluyendo registros internos de auditoría (AUDIT-*) y protegiendo privacidad.
     """
     if not tutor_id:
         return []
     try:
         sql = """
-            SELECT c.id, c.codigo, c.area, c.fecha_hora, c.estado, c.notas,
+            SELECT c.id, c.codigo, c.area, c.fecha_hora, c.duracion_min, c.estado, c.notas,
                    m.nombre AS mascota_nombre
             FROM citas c
             JOIN mascotas m ON m.id = c.mascota_id
-            WHERE m.tutor_id = %s AND c.activo = TRUE
+            WHERE m.tutor_id = %s
+              AND c.activo = TRUE
+              AND UPPER(COALESCE(c.codigo, '')) NOT LIKE %s
             ORDER BY c.fecha_hora DESC
-            LIMIT 3
+            LIMIT 5
         """
-        return db.q(sql, (tutor_id,)) or []
+        return db.q(sql, (tutor_id, "AUDIT-%")) or []
     except Exception as _e_citas:
         log.warning("Error al consultar citas activas de tutor %s: %s", tutor_id, _e_citas)
         return []
@@ -103,6 +105,7 @@ def sanitize_visible_response(text: str) -> str:
         r'\[REGLAS_DE_REPORTE[^\]]*\]',
         r'\[LIMITE_PERFIL[^\]]*\]',
         r'\[FIN_LIMITE_PERFIL\]',
+        r'\[ESTADO_RESERVA_TURNO[^\]]*\]',
         r'\[DATOS_EN_VIVO_PORTAL[^\]]*\]',
         r'\[FIN_DATOS_PORTAL\]',
     ]
@@ -157,10 +160,21 @@ def _row_date_vzla(val: Any) -> str:
 
 def _format_vzla_datetime(val: Any) -> str:
     """Formatea fecha/hora en hora local Venezuela (UTC-4) legible para el avatar."""
+    vzla_tz = timezone(timedelta(hours=-4))
     if isinstance(val, datetime):
-        dt = val.astimezone(timezone(timedelta(hours=-4))) if val.tzinfo is not None else val
+        dt = val.astimezone(vzla_tz) if val.tzinfo is not None else val
         return dt.strftime("%Y-%m-%d %H:%M")
-    return str(val or "").replace("T", " ")[:16]
+    raw = str(val or "").strip()
+    if raw:
+        try:
+            iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(vzla_tz)
+            return dt.strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            pass
+    return raw.replace("T", " ")[:16]
 
 
 def _extract_requested_date_time(msg: str) -> Tuple[Optional[str], Optional[str]]:
@@ -199,6 +213,22 @@ def _extract_requested_date_time(msg: str) -> Tuple[Optional[str], Optional[str]
                 explicit_date = True
             except ValueError:
                 pass
+        if not explicit_date:
+            m_dm = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", date_text)
+            if m_dm:
+                day_n = int(m_dm.group(1))
+                mon_n = int(m_dm.group(2))
+                yr_raw = m_dm.group(3)
+                yr_n = vzla_now.year
+                if yr_raw:
+                    yr_n = int(yr_raw) if len(yr_raw) == 4 else (2000 + int(yr_raw))
+                if 1 <= mon_n <= 12 and 1 <= day_n <= 31:
+                    try:
+                        cand_d = vzla_now.replace(year=yr_n, month=mon_n, day=day_n)
+                        target_date = cand_d.strftime("%Y-%m-%d")
+                        explicit_date = True
+                    except ValueError:
+                        pass
 
     # 3. Día de la semana explícito ("el lunes", "día lunes", "sábado", etc.)
     if not explicit_date:
@@ -380,21 +410,48 @@ def build_portal_live_data_block(
                 + "• INSTRUCCIÓN: Informa exactamente este motivo al cliente y ofrece los horarios o fechas disponibles."
             )
 
-    # 4. Citas activas propias del cliente verificado (NUNCA de terceros)
+    # 4. Citas activas propias del cliente verificado (NUNCA de terceros ni AUDIT-*) + reloj real Venezuela + candado anti-cita-fantasma
     if is_client and isinstance(client_info, dict):
-        appts = client_info.get("active_appointments") or []
-        if appts and any(k in lower for k in ["cita", "reserva", "confirmaci", "número", "numero", "monto", "pagar", "cancelar", "turno", "tengo"]):
-            c_lines = ["[RESERVAS_ACTIVAS_DEL_CLIENTE_VERIFICADO]:"]
+        vzla_now_dt = datetime.now(timezone(timedelta(hours=-4)))
+        vzla_now_str = vzla_now_dt.strftime("%Y-%m-%d %H:%M")
+        appts = [
+            ap for ap in (client_info.get("active_appointments") or [])
+            if not str(ap.get("codigo") or "").upper().startswith("AUDIT-")
+        ]
+        wants_booking_or_status = any(k in lower for k in [
+            "cita", "reserva", "confirmaci", "número", "numero", "monto", "pagar",
+            "cancelar", "turno", "tengo", "a las", "ok", "conf", "hora", "hoy", "mañana", "manana"
+        ])
+        if appts and wants_booking_or_status:
+            c_lines = [
+                "[RESERVAS_ACTIVAS_DEL_CLIENTE_VERIFICADO]:",
+                f"• Reloj actual Venezuela (UTC-4): {vzla_now_str}.",
+            ]
             for ap in appts[:5]:
                 ap_area = str(ap.get("area") or "grooming").lower()
                 ap_usd = _lookup_service_price_usd(ap_area)
                 ap_bs = round(ap_usd * eff_rate, 2)
+                vzla_fh = _format_vzla_datetime(ap.get("fecha_hora"))
+                vigencia_lbl = "VIGENTE/FUTURA" if (vzla_fh >= vzla_now_str) else "HORA YA PASADA (NO ES UNA NUEVA RESERVA)"
                 c_lines.append(
-                    f"• Confirmación: {ap.get('codigo')} | Consentido(a): {ap.get('mascota_nombre')} | "
-                    f"Área: {ap_area} | Fecha/Hora: {_format_vzla_datetime(ap.get('fecha_hora'))} (hora Venezuela) | "
+                    f"• Código: {ap.get('codigo')} | Consentido(a): {ap.get('mascota_nombre')} | "
+                    f"Área: {ap_area} | Fecha/Hora VZLA: {vzla_fh} (UTC-4) [{vigencia_lbl}] | "
                     f"Estado: {ap.get('estado')} | Tarifa base: ${ap_usd:.2f} USD (~{ap_bs:,.2f} Bs)"
                 )
             sections.append("\n".join(c_lines))
+
+        # Guardrail anti-cita-fantasma: si NO se creó ninguna reserva nueva en BD en este turno
+        if not (isinstance(booking_result, dict) and (booking_result.get("codigo") or booking_result.get("available") is False)):
+            if wants_booking_or_status:
+                sections.append(
+                    "[ESTADO_RESERVA_TURNO: NO_REGISTRADA_AUN]\n"
+                    f"• Reloj actual Venezuela (UTC-4): {vzla_now_str}.\n"
+                    "• En este turno el servidor NO ha creado ni modificado ninguna nueva cita en PostgreSQL.\n"
+                    "• PROHIBIDO decir 'Queda confirmado', 'Cupo reservado' o entregar códigos de citas pasadas/anteriores "
+                    "(como PEND-G-005) como si correspondieran a una nueva reserva solicitada ahora.\n"
+                    "• Si el cliente desea agendar, pídele confirmar claramente el servicio (ej. Baño, Corte, Circuito Grooming, Consulta u Hotel), "
+                    "fecha y hora futura (horario 8:00 a.m.–6:00 p.m., lunes a sábado) para registrarla en el sistema y emitir el código oficial PEND-RES-MMDD-NNN."
+                )
 
     # 5. Inteligencia Operativa Completa EXCLUSIVA para Dirección General (Dalybell / Harryt)
     #    y restricción explícita de perfil para cualquier otro staff / cliente / anónimo.
@@ -1227,31 +1284,62 @@ def process_and_persist_booking(
     approval_mode: str = "manual",
     bcv_cfg: Optional[Dict[str, Any]] = None,
     require_verified_session: bool = False,
-    trusted_session: Optional[Dict[str, Any]] = None
+    trusted_session: Optional[Dict[str, Any]] = None,
+    conversation_memory: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Analiza si se dispone de la información necesaria para registrar la ficha y crear
     la cita en el cronograma, agenda de Mrs. Pets (PostgreSQL) y Google Calendar (mrspetshospital@gmail.com).
-    Aplica verificación estricta de sesión (si require_verified_session=True), disponibilidad real
-    del calendario, hora local Venezuela (UTC-4) y cálculo de monto oficial USD/Bs (BCV).
+    Soporta reservas multi-turno dentro del mismo hilo aislado (ej. Turno 1: 'Deseo hacer una reserva',
+    Turno 2: 'Ok a las 2'), aplica verificación estricta de sesión (si require_verified_session=True),
+    valida disponibilidad real + hora futura en Venezuela (UTC-4) y calcula monto oficial USD/Bs (BCV).
     """
     if require_verified_session and not trusted_session:
         return None
 
     lower = msg.lower()
     booking_triggers = ["reserva", "reservar", "cita", "agendar", "turno", "baño", "grooming", "consulta", "hotel"]
-    if not any(trig in lower for trig in booking_triggers) and not body.get("service"):
-        return None
 
-    # Requerir obligatoriamente hora numérica explícita (ej. "10 am", "3 pm", "14:00", "a las 4" -> 16:00)
+    # Construir contexto reciente multi-turno del mismo hilo aislado (máx. últimos 6 mensajes)
+    recent_mem = list(conversation_memory or [])[-6:]
+    recent_ctx_lower = " \n ".join(
+        str(m.get("content") or m.get("text") or "").lower()
+        for m in recent_mem
+        if isinstance(m, dict)
+    )
+    has_direct_trigger = any(trig in lower for trig in booking_triggers) or bool(body.get("service"))
+    has_thread_booking_ctx = any(trig in recent_ctx_lower for trig in booking_triggers)
+
+    # Requerir obligatoriamente hora numérica explícita en este turno (ej. "10 am", "3 pm", "14:00", "Ok a las 2")
     parsed_date, parsed_time = _extract_requested_date_time(msg)
     target_time = parsed_time
     if not target_time and body.get("time"):
         target_time = calendar_engine.normalize_time_24h(str(body["time"])) if calendar_engine else str(body["time"])
 
+    # Si no hay gatillo ni en el mensaje actual ni contexto previo de reserva en el hilo, no agendar
+    if not has_direct_trigger and not (has_thread_booking_ctx and target_time):
+        return None
+
     # Si no se pudo determinar una hora numérica específica, no se puede agendar cita
     if not target_time:
         return None
+
+    # Si es una respuesta corta de confirmación ("Ok a las 2") sin fecha explícita en este mensaje,
+    # revisar si el turno inmediatamente anterior del usuario mencionó una fecha explícita.
+    explicit_date_in_msg = bool(
+        re.search(r"\d{4}-\d{2}-\d{2}|\b\d{1,2}/\d{1,2}\b|\b\d{1,2}\s+de\s+[a-záéíóúñ]+\b|\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[nñ]ana|pasado\s+ma[nñ]ana|hoy)\b", lower)
+    )
+    if not explicit_date_in_msg and recent_mem:
+        for m in reversed(recent_mem[-3:]):
+            if isinstance(m, dict) and str(m.get("role") or "").lower() == "user":
+                prev_txt = str(m.get("content") or m.get("text") or "")
+                prev_d, _ = _extract_requested_date_time(prev_txt)
+                if prev_d and re.search(
+                    r"\d{4}-\d{2}-\d{2}|\b\d{1,2}/\d{1,2}\b|\b\d{1,2}\s+de\s+[a-záéíóúñ]+\b|\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[nñ]ana|pasado\s+ma[nñ]ana|hoy)\b",
+                    prev_txt.lower(),
+                ):
+                    parsed_date = prev_d
+                    break
 
     tutor = client_info.get("tutor")
     mascotas = client_info.get("mascotas", [])
@@ -1289,35 +1377,84 @@ def process_and_persist_booking(
     if not clean_pet or clean_pet.lower() in ("mascota", "perro", "gato"):
         clean_pet = "Consentido VIP"
 
-    # Determinar área y servicio según el contexto del mensaje o payload
-    area = None
-    service_name = None
+    def _detect_all_areas(text_low: str) -> List[Tuple[str, str]]:
+        found: List[Tuple[str, str]] = []
+        if any(w in text_low for w in ["vacun", "vacuna", "clinica", "clínica", "veterinari", "consulta", "médic", "medic", "ecograf", "idexx"]):
+            found.append(("clinica", "Vacunación" if "vacun" in text_low else "Consulta Veterinaria"))
+        if any(w in text_low for w in ["hotel", "guarder", "suite", "hospedaje"]):
+            found.append(("hotel", "Hotel Suite Bioclimática (noche)"))
+        if any(w in text_low for w in ["grooming", "baño", "bano", "corte", "peluquer", "spa", "deslanado", "uñas"]):
+            if "circuito" in text_low or "7 estacion" in text_low or "spa" in text_low:
+                found.append(("grooming", "Circuito Grooming Spa (7 Estaciones)"))
+            elif "corte" in text_low:
+                found.append(("grooming", "Corte de Raza"))
+            else:
+                found.append(("grooming", "Baño Estándar Premium"))
+        return found
 
-    if any(w in lower for w in ["vacun", "vacuna", "clinica", "clínica", "veterinari", "consulta", "médic", "medic", "ecograf", "idexx"]):
-        area = "clinica"
-        service_name = "Vacunación y Consulta Médica" if "vacun" in lower else "Consulta Médica Veterinaria"
-    elif any(w in lower for w in ["hotel", "guarder", "suite", "hospedaje"]):
-        area = "hotel"
-        service_name = "Suites Hotel VIP 5★"
-    elif any(w in lower for w in ["grooming", "baño", "corte", "peluquer", "spa", "deslanado", "uñas"]):
-        area = "grooming"
-        service_name = "Circuito Grooming Spa 7 Estaciones"
+    def _detect_area_and_service(text_low: str) -> Tuple[Optional[str], Optional[str]]:
+        areas = _detect_all_areas(text_low)
+        return areas[0] if areas else (None, None)
 
-    # Si no se menciona ningún área en el mensaje, verificar si viene en body
+    # Determinar área y servicio: primero mensaje actual, luego body, luego mensajes recientes del USUARIO,
+    # y por último el asistente únicamente si mencionó una sola área (evita confundir menús genéricos).
+    area, service_name = _detect_area_and_service(lower)
+
+    if not area and body.get("area") in ("grooming", "clinica", "hotel"):
+        area = body["area"]
+        service_name = {
+            "grooming": "Baño Estándar Premium",
+            "clinica": "Consulta Veterinaria",
+            "hotel": "Hotel Suite Bioclimática (noche)",
+        }.get(area, "Baño Estándar Premium")
+
+    if not area and recent_mem:
+        for m in reversed(recent_mem[-4:]):
+            if not isinstance(m, dict) or str(m.get("role") or "").lower() != "user":
+                continue
+            cand_txt = str(m.get("content") or m.get("text") or "").lower()
+            a_prev, s_prev = _detect_area_and_service(cand_txt)
+            if a_prev:
+                area, service_name = a_prev, s_prev
+                break
+
+    if not area and recent_mem:
+        for m in reversed(recent_mem[-4:]):
+            if not isinstance(m, dict) or str(m.get("role") or "").lower() == "user":
+                continue
+            cand_txt = str(m.get("content") or m.get("text") or "").lower()
+            areas_found = _detect_all_areas(cand_txt)
+            if len(areas_found) == 1:
+                area, service_name = areas_found[0]
+                break
+
     if not area:
-        if body.get("area") in ("grooming", "clinica", "hotel"):
-            area = body["area"]
-            service_name = {
-                "grooming": "Circuito Grooming Spa 7 Estaciones",
-                "clinica": "Consulta Médica Veterinaria",
-                "hotel": "Suites Hotel VIP 5★"
-            }.get(area, "Circuito Grooming Spa 7 Estaciones")
-        else:
-            return None
+        return None
 
     # Determinar fecha en hora local Venezuela (UTC-4)
     today = datetime.now(timezone(timedelta(hours=-4)))
     target_date = parsed_date or today.strftime("%Y-%m-%d")
+
+    # Rechazar horas que ya pasaron hoy (tolerancia 5 min) en hora local Venezuela (UTC-4)
+    try:
+        req_dt_vzla = datetime.strptime(f"{target_date} {target_time}", "%Y-%m-%d %H:%M").replace(
+            tzinfo=timezone(timedelta(hours=-4))
+        )
+        if req_dt_vzla < (today - timedelta(minutes=5)):
+            return {
+                "available": False,
+                "rejected_reason": (
+                    f"La hora solicitada ({target_date} {target_time} hora Venezuela) ya pasó "
+                    f"(son las {today.strftime('%H:%M')} hora Venezuela)."
+                ),
+                "suggested_date": (today + timedelta(days=1)).strftime("%Y-%m-%d"),
+                "suggested_slots": ["09:00", "10:00", "11:00", "14:00", "15:00"],
+                "date": target_date,
+                "time": target_time,
+                "area": area,
+            }
+    except Exception:
+        pass
 
     # Validar disponibilidad real contra CalendarEngine antes de persistir
     if calendar_engine:

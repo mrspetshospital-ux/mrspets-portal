@@ -1,0 +1,277 @@
+import os
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import db  # noqa: E402
+import receptionBridge as rb  # noqa: E402
+
+
+def _next_business_day_vzla(days_ahead: int = 1) -> str:
+    """Devuelve YYYY-MM-DD de un día hábil futuro (lun-sáb) en Venezuela (UTC-4)."""
+    vzla = datetime.now(timezone(timedelta(hours=-4)))
+    d = vzla + timedelta(days=days_ahead)
+    while d.weekday() == 6:  # domingo cerrado
+        d += timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
+class TestMultiturnBookingAndAntiGhost(unittest.TestCase):
+    def setUp(self):
+        self.created_cita_ids = []
+        self.created_pet_ids = []
+        self.created_tutor_ids = []
+
+        # Crear tutor + mascota de prueba aislados en BD local
+        self.tutor_id = db.execute(
+            """INSERT INTO tutores (nombre, telefono, telefono_norm, sector, activo)
+               VALUES (%s, %s, %s, %s, TRUE) RETURNING id""",
+            ("Sofía QA Multiturn", "+58 414-9001122", "584149001122", "El Milagro"),
+            returning=True,
+        )
+        self.created_tutor_ids.append(self.tutor_id)
+
+        self.pet_id = db.execute(
+            """INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo)
+               VALUES (%s, %s, %s, %s, TRUE) RETURNING id""",
+            ("PET-QA99", self.tutor_id, "LunaQA", "Perro"),
+            returning=True,
+        )
+        self.created_pet_ids.append(self.pet_id)
+
+        self.client_info = {
+            "found": True,
+            "tutor": {
+                "id": self.tutor_id,
+                "nombre": "Sofía QA Multiturn",
+                "telefono": "+58 414-9001122",
+            },
+            "mascotas": [
+                {"id": self.pet_id, "nombre": "LunaQA", "especie": "Perro"},
+            ],
+            "active_appointments": [],
+        }
+        self.trusted_client_session = {
+            "role": "client",
+            "subject_id": f"client_{self.tutor_id}",
+            "tutor_id": self.tutor_id,
+            "name": "Sofía QA Multiturn",
+        }
+        self.bcv_cfg = {"rate": 500.0, "bcv_rate": 500.0}
+
+    def tearDown(self):
+        for cid in self.created_cita_ids:
+            try:
+                db.execute("DELETE FROM citas WHERE id=%s", (cid,))
+            except Exception:
+                pass
+        for pid in self.created_pet_ids:
+            try:
+                db.execute("DELETE FROM citas WHERE mascota_id=%s", (pid,))
+                db.execute("DELETE FROM mascotas WHERE id=%s", (pid,))
+            except Exception:
+                pass
+        for tid in self.created_tutor_ids:
+            try:
+                db.execute("DELETE FROM tutores WHERE id=%s", (tid,))
+            except Exception:
+                pass
+
+    def test_01_multiturn_booking_persists_real_code(self):
+        future_date = _next_business_day_vzla(2)
+        conv_mem = [
+            {"role": "user", "content": f"Deseo hacer una reserva de baño para Luna el {future_date}"},
+            {"role": "assistant", "content": "Con gusto, ¿a qué hora deseas el baño de Luna?"},
+        ]
+        res = rb.process_and_persist_booking(
+            msg="Ok a las 2",
+            client_info=self.client_info,
+            body={},
+            approval_mode="manual",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=conv_mem,
+        )
+        self.assertIsNotNone(res, "Debe persistir reserva multi-turno con hora y contexto previo")
+        self.assertNotEqual(res.get("available"), False, f"No debía ser rechazada: {res}")
+        codigo = str(res.get("codigo") or "")
+        self.assertTrue(codigo.startswith("PEND-RES-"), f"Código debe ser PEND-RES-MMDD-NNN, recibido: {codigo}")
+        self.assertFalse(codigo.startswith("PEND-G-"), "Nunca debe emitir códigos viejos PEND-G-*")
+        self.assertFalse(codigo.startswith("PS-"), "Nunca debe emitir códigos PS-*")
+        self.assertEqual(res.get("area"), "grooming")
+        self.assertEqual(res.get("date"), future_date)
+        self.assertEqual(res.get("time"), "14:00")
+        self.assertEqual(res.get("service"), "Baño Estándar Premium")
+
+        cita_id = res.get("cita_id")
+        self.assertIsNotNone(cita_id, "Debe devolver cita_id persistido en BD")
+        self.created_cita_ids.append(cita_id)
+        row = db.q("SELECT id, codigo, area, estado, duracion_min FROM citas WHERE id=%s", (cita_id,), one=True)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["codigo"], codigo)
+        self.assertEqual(row["estado"], "pendiente")
+        self.assertEqual(int(row["duracion_min"]), 60)
+
+    def test_02_generic_assistant_menu_does_not_guess_wrong_area(self):
+        future_date = _next_business_day_vzla(3)
+        # Usuario NO indicó servicio, asistente listó las 3 áreas (menú)
+        conv_mem_menu = [
+            {"role": "user", "content": f"Deseo hacer una reserva para el {future_date}"},
+            {"role": "assistant", "content": "¿Para cuál área deseas agendar: grooming, consulta veterinaria o hotel?"},
+        ]
+        res = rb.process_and_persist_booking(
+            msg="Ok a las 2",
+            client_info=self.client_info,
+            body={},
+            approval_mode="manual",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=conv_mem_menu,
+        )
+        self.assertIsNone(res, "Un menú con múltiples áreas NO debe inventar ni asumir 'clinica'")
+
+        # En cambio, si el asistente habló únicamente de grooming, sí resuelve grooming
+        conv_mem_single = [
+            {"role": "user", "content": f"Deseo hacer una reserva para el {future_date}"},
+            {"role": "assistant", "content": "Con gusto agendamos el baño de LunaQA. ¿Qué hora prefieres?"},
+        ]
+        res_ok = rb.process_and_persist_booking(
+            msg="Ok a las 3",
+            client_info=self.client_info,
+            body={},
+            approval_mode="manual",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=conv_mem_single,
+        )
+        self.assertIsNotNone(res_ok)
+        self.assertEqual(res_ok.get("area"), "grooming")
+        self.assertEqual(res_ok.get("time"), "15:00")
+        if res_ok.get("cita_id"):
+            self.created_cita_ids.append(res_ok["cita_id"])
+
+    def test_03_rejects_past_hour_in_venezuela_without_inserting(self):
+        vzla_now = datetime.now(timezone(timedelta(hours=-4)))
+        past_dt = vzla_now - timedelta(hours=2)
+        past_date = past_dt.strftime("%Y-%m-%d")
+        past_time = past_dt.strftime("%H:%M")
+
+        count_before = db.q("SELECT COUNT(*) AS c FROM citas WHERE mascota_id=%s", (self.pet_id,), one=True)["c"]
+        res = rb.process_and_persist_booking(
+            msg=f"Quiero reservar un baño el {past_date} a las {past_time}",
+            client_info=self.client_info,
+            body={},
+            approval_mode="manual",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        self.assertIsNotNone(res)
+        self.assertIs(res.get("available"), False)
+        self.assertIn("ya pasó", str(res.get("rejected_reason") or "").lower())
+        count_after = db.q("SELECT COUNT(*) AS c FROM citas WHERE mascota_id=%s", (self.pet_id,), one=True)["c"]
+        self.assertEqual(count_before, count_after, "No debe insertar ninguna cita cuando la hora ya pasó")
+
+    def test_04_anti_ghost_guardrail_filters_audit_and_converts_utc_to_vzla(self):
+        vzla_now = datetime.now(timezone(timedelta(hours=-4)))
+        past_utc_iso = (vzla_now - timedelta(hours=4)).astimezone(timezone.utc).isoformat()
+        future_utc_iso = (vzla_now + timedelta(days=2)).astimezone(timezone.utc).isoformat()
+
+        # Insertar una cita AUDIT-* real en BD para probar get_client_active_appointments
+        audit_id = db.execute(
+            """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, notas, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+            ("AUDIT-QA-999", self.pet_id, "grooming", future_utc_iso, 60, "pendiente", "Auditoría QA"),
+            returning=True,
+        )
+        self.created_cita_ids.append(audit_id)
+
+        fetched = rb.get_client_active_appointments(self.tutor_id)
+        fetched_codes = [str(r.get("codigo") or "") for r in fetched]
+        self.assertNotIn("AUDIT-QA-999", fetched_codes, "get_client_active_appointments debe excluir AUDIT-*")
+
+        # Verificar conversión ISO UTC -> Venezuela UTC-4 (14:00 UTC == 10:00 VZLA)
+        self.assertEqual(rb._format_vzla_datetime("2026-12-14T14:00:00+00:00"), "2026-12-14 10:00")
+        self.assertEqual(rb._format_vzla_datetime("2026-12-14T14:00:00Z"), "2026-12-14 10:00")
+
+        # Probar build_portal_live_data_block sin booking_result
+        c_info = dict(self.client_info)
+        c_info["active_appointments"] = [
+            {
+                "codigo": "PEND-G-005",
+                "mascota_nombre": "LunaQA",
+                "area": "grooming",
+                "fecha_hora": past_utc_iso,
+                "estado": "confirmada",
+            },
+            {
+                "codigo": "PEND-RES-1215-006",
+                "mascota_nombre": "LunaQA",
+                "area": "grooming",
+                "fecha_hora": future_utc_iso,
+                "estado": "pendiente",
+            },
+            {
+                "codigo": "AUDIT-TEST-001",
+                "mascota_nombre": "LunaQA",
+                "area": "grooming",
+                "fecha_hora": future_utc_iso,
+                "estado": "pendiente",
+            },
+        ]
+
+        block = rb.build_portal_live_data_block(
+            role="client",
+            user_message="Dame el número de confirmación de la reserva de las 2",
+            trusted_session=self.trusted_client_session,
+            client_info=c_info,
+            bcv_cfg=self.bcv_cfg,
+            booking_result=None,
+        )
+        self.assertIn("[ESTADO_RESERVA_TURNO: NO_REGISTRADA_AUN]", block)
+        self.assertIn("[RESERVAS_ACTIVAS_DEL_CLIENTE_VERIFICADO]:", block)
+        self.assertIn("Reloj actual Venezuela (UTC-4):", block)
+        self.assertIn("HORA YA PASADA (NO ES UNA NUEVA RESERVA)", block)
+        self.assertIn("VIGENTE/FUTURA", block)
+        self.assertNotIn("AUDIT-TEST-001", block, "Nunca debe inyectar registros AUDIT-* al cliente")
+
+    def test_05_anonymous_session_cannot_persist_multiturn_booking(self):
+        future_date = _next_business_day_vzla(2)
+        conv_mem = [
+            {"role": "user", "content": f"Deseo hacer una reserva de baño para el {future_date}"},
+        ]
+        res = rb.process_and_persist_booking(
+            msg="Ok a las 2",
+            client_info=self.client_info,
+            body={},
+            approval_mode="manual",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=None,
+            conversation_memory=conv_mem,
+        )
+        self.assertIsNone(res, "Sin sesión verificada nunca se debe persistir una reserva")
+
+    def test_06_sanitize_and_ddmm_date_extraction(self):
+        cleaned = rb.sanitize_visible_response(
+            "[ESTADO_RESERVA_TURNO: NO_REGISTRADA_AUN]\nPor favor confírmame fecha y hora."
+        )
+        self.assertNotIn("ESTADO_RESERVA_TURNO", cleaned)
+        self.assertIn("confírmame fecha y hora", cleaned)
+
+        d, t = rb._extract_requested_date_time("Quiero reservar el 18/12 a las 2")
+        vzla_yr = datetime.now(timezone(timedelta(hours=-4))).year
+        self.assertEqual(d, f"{vzla_yr}-12-18")
+        self.assertEqual(t, "14:00")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10087,7 +10087,8 @@ async def teamily_chat(
                     approval_mode=approval_mode,
                     bcv_cfg=bcv_cfg,
                     require_verified_session=True,
-                    trusted_session=trusted_session
+                    trusted_session=trusted_session,
+                    conversation_memory=conv_memory,
                 )
             except Exception as _e_book_pre:
                 log.warning("Error procesando reserva previa al turno: %s", _e_book_pre)
