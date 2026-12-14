@@ -182,6 +182,32 @@ class TestLiveNotificationsRoleIsolation(unittest.TestCase):
         self.assertEqual(d_staff.get("caller_role"), "staff")
         self.assertEqual(len(d_staff.get("events") or []), 2)
 
+    def test_03_voice_stt_endpoint_accepts_base64_and_rejects_empty(self):
+        import base64
+        from unittest.mock import patch
+
+        # Audio vacío/muy corto -> 400
+        r_empty = self.client.post("/api/v1/voice/stt", json={"audio_base64": "", "mime_type": "audio/webm"})
+        self.assertEqual(r_empty.status_code, 400)
+
+        # Audio válido en base64 (simula MediaRecorder iOS audio/mp4) -> 200 con texto transcrito
+        fake_audio = base64.b64encode(b"0" * 1024).decode("ascii")
+        with patch.object(
+            server,
+            "_transcribe_audio_bytes_sync",
+            return_value={"ok": True, "text": "Hola quiero reservar baño para Luna", "provider": "elevenlabs_scribe"},
+        ) as mock_stt:
+            r_ok = self.client.post(
+                "/api/v1/voice/stt",
+                json={"audio_base64": fake_audio, "mime_type": "audio/mp4"},
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            body = r_ok.json()
+            self.assertEqual(body.get("status"), "ok")
+            self.assertEqual(body.get("text"), "Hola quiero reservar baño para Luna")
+            self.assertEqual(body.get("provider"), "elevenlabs_scribe")
+            mock_stt.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

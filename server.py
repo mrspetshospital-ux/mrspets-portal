@@ -9366,6 +9366,190 @@ async def voice_tts(request: Request):
     return {"status": "success", "message": "Voice simulated"}
 
 
+def _transcribe_audio_bytes_sync(audio_bytes: bytes, mime_type: str = "audio/webm") -> Dict[str, Any]:
+    """
+    Transcribe una nota de voz real (audio/webm, audio/mp4, audio/ogg, audio/wav) en español:
+    1) ElevenLabs Scribe (scribe_v1) si ELEVENLABS_API_KEY está configurada.
+    2) Gemini Multimodal Audio (gemini-2.5-flash / gemini-2.0-flash) con GEMINI_API_KEY.
+    """
+    import base64
+    base_mime = str(mime_type or "audio/webm").split(";")[0].strip().lower()
+    if base_mime not in ("audio/webm", "audio/mp4", "audio/m4a", "audio/mpeg", "audio/mp3", "audio/ogg", "audio/wav", "audio/x-wav", "audio/aac"):
+        base_mime = "audio/webm"
+    ext_map = {
+        "audio/webm": "webm",
+        "audio/mp4": "m4a",
+        "audio/m4a": "m4a",
+        "audio/mpeg": "mp3",
+        "audio/mp3": "mp3",
+        "audio/ogg": "ogg",
+        "audio/wav": "wav",
+        "audio/x-wav": "wav",
+        "audio/aac": "aac",
+    }
+    ext = ext_map.get(base_mime, "webm")
+    errors = []
+
+    ctx_ssl = ssl.create_default_context()
+    ctx_ssl.check_hostname = False
+    ctx_ssl.verify_mode = ssl.CERT_NONE
+
+    # 1. ElevenLabs Speech-to-Text (Scribe v1)
+    el_key = ""
+    try:
+        if elevenlabs_engine and hasattr(elevenlabs_engine, "get_api_key"):
+            el_key = str(elevenlabs_engine.get_api_key() or "").strip()
+        if not el_key:
+            el_key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+    except Exception:
+        el_key = ""
+
+    if el_key and len(el_key) > 10:
+        try:
+            boundary = f"----MrsPetsSTT{secrets.token_hex(8)}"
+            parts = []
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="model_id"\r\n\r\n'
+                f"scribe_v1\r\n"
+            .encode("utf-8"))
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="language_code"\r\n\r\n'
+                f"spa\r\n"
+            .encode("utf-8"))
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="nota_voz.{ext}"\r\n'
+                f"Content-Type: {base_mime}\r\n\r\n"
+            .encode("utf-8"))
+            parts.append(audio_bytes)
+            parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+            body_mp = b"".join(parts)
+
+            req_el = urllib.request.Request(
+                "https://api.elevenlabs.io/v1/speech-to-text",
+                data=body_mp,
+                headers={
+                    "xi-api-key": el_key,
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Accept": "application/json",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req_el, context=ctx_ssl, timeout=20) as resp:
+                data_el = json.loads(resp.read().decode("utf-8"))
+                txt = str(data_el.get("text") or "").strip()
+                if txt:
+                    return {"ok": True, "text": txt, "provider": "elevenlabs_scribe"}
+        except Exception as e_el:
+            errors.append(f"elevenlabs:{type(e_el).__name__}")
+            log.warning("STT ElevenLabs fallback -> Gemini: %s", e_el)
+
+    # 2. Gemini Multimodal Audio (inline_data)
+    g_key = (
+        os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("GOOGLE_API_KEY", "").strip()
+        or _get_default_gemini_key()
+    )
+    if g_key and len(g_key) > 10:
+        b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+        g_mime = "audio/mp4" if base_mime == "audio/m4a" else ("audio/mpeg" if base_mime == "audio/mp3" else base_mime)
+        req_payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": (
+                                "Transcribe literalmente en español el siguiente audio de un cliente o miembro del equipo "
+                                "de la clínica veterinaria Mrs. Pets. Devuelve únicamente el texto hablado, sin comillas, "
+                                "sin prefijos y sin comentarios. Si no se escucha voz humana inteligible, responde exactamente VACIO."
+                            )
+                        },
+                        {
+                            "inline_data": {
+                                "mime_type": g_mime,
+                                "data": b64_audio,
+                            }
+                        },
+                    ],
+                }
+            ],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 400},
+        }
+        req_bytes = json.dumps(req_payload).encode("utf-8")
+        for model_name in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"):
+            try:
+                url_g = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={g_key}"
+                req_g = urllib.request.Request(
+                    url_g,
+                    data=req_bytes,
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_g, context=ctx_ssl, timeout=20) as resp_g:
+                    body_g = json.loads(resp_g.read().decode("utf-8"))
+                    txt_g = str(
+                        body_g.get("candidates", [{}])[0]
+                        .get("content", {})
+                        .get("parts", [{}])[0]
+                        .get("text", "")
+                    ).strip()
+                    if txt_g and txt_g.upper() not in ("VACIO", "VACÍO", "SILENCIO", "[SILENCIO]"):
+                        return {"ok": True, "text": txt_g, "provider": f"gemini:{model_name}"}
+                    return {"ok": True, "text": "", "provider": f"gemini:{model_name}"}
+            except Exception as e_g:
+                errors.append(f"{model_name}:{type(e_g).__name__}")
+                log.warning("STT Gemini (%s) error: %s", model_name, e_g)
+
+    return {"ok": False, "text": "", "error": ", ".join(errors) or "no_stt_provider"}
+
+
+@app.post("/api/v1/voice/stt")
+async def voice_stt_endpoint(request: Request):
+    """Transcribe audio grabado en el navegador (iOS/Android/Desktop) a texto en español."""
+    import base64
+    audio_bytes = b""
+    mime_type = "audio/webm"
+    ctype = str(request.headers.get("content-type") or "").lower()
+
+    try:
+        if "multipart/form-data" in ctype:
+            form = await request.form()
+            up = form.get("audio") or form.get("file")
+            if up is not None and hasattr(up, "read"):
+                audio_bytes = await up.read()
+                mime_type = getattr(up, "content_type", None) or str(form.get("mime_type") or "audio/webm")
+        else:
+            body = await request.json()
+            b64 = str(body.get("audio_base64") or body.get("audio") or "").strip()
+            if "," in b64 and b64.startswith("data:"):
+                header, b64 = b64.split(",", 1)
+                if ":" in header and ";" in header:
+                    mime_type = header.split(":", 1)[1].split(";", 1)[0]
+            mime_type = str(body.get("mime_type") or mime_type)
+            if b64:
+                audio_bytes = base64.b64decode(b64)
+    except Exception as e_parse:
+        return JSONResponse(status_code=400, content={"status": "error", "message": f"Audio inválido: {e_parse}"})
+
+    if not audio_bytes or len(audio_bytes) < 256:
+        return JSONResponse(status_code=400, content={"status": "empty", "text": "", "message": "Audio vacío o demasiado corto."})
+    if len(audio_bytes) > 10 * 1024 * 1024:
+        return JSONResponse(status_code=413, content={"status": "error", "message": "El audio excede el límite de 10 MB."})
+
+    loop = asyncio.get_running_loop()
+    res = await loop.run_in_executor(None, _transcribe_audio_bytes_sync, audio_bytes, mime_type)
+    if res.get("ok"):
+        txt = str(res.get("text") or "").strip()
+        return {"status": "ok" if txt else "empty", "text": txt, "provider": res.get("provider")}
+    return JSONResponse(
+        status_code=502,
+        content={"status": "error", "text": "", "message": "No se pudo transcribir el audio en este momento.", "detail": res.get("error")},
+    )
+
+
 # =====================================================================
 # TEAMILY & GOOGLE SHEETS
 # =====================================================================

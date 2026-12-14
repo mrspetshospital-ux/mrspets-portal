@@ -621,148 +621,286 @@
             });
         },
 
-        startVoiceInteraction() {
+        _pickRecorderMimeType() {
+            if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+                return '';
+            }
+            const candidates = [
+                'audio/webm;codecs=opus',
+                'audio/webm',
+                'audio/mp4',
+                'audio/ogg;codecs=opus',
+                'audio/ogg'
+            ];
+            for (let i = 0; i < candidates.length; i++) {
+                try {
+                    if (MediaRecorder.isTypeSupported(candidates[i])) return candidates[i];
+                } catch (e) {}
+            }
+            return '';
+        },
+
+        _blobToBase64(blob) {
+            return new Promise((resolve, reject) => {
+                try {
+                    const reader = new FileReader();
+                    reader.onloadend = () => {
+                        const res = String(reader.result || '');
+                        const idx = res.indexOf(',');
+                        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+                    };
+                    reader.onerror = reject;
+                    reader.readAsDataURL(blob);
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        },
+
+        async _transcribeAudioBlob(blob, mimeType) {
+            const b64 = await this._blobToBase64(blob);
+            const res = await fetch('/api/v1/voice/stt', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    audio_base64: b64,
+                    mime_type: mimeType || (blob && blob.type) || 'audio/webm'
+                })
+            });
+            if (!res.ok) return { ok: false, text: '' };
+            const data = await res.json();
+            return { ok: true, text: String((data && data.text) || '').trim(), provider: data && data.provider };
+        },
+
+        _cleanupVoiceResources() {
+            if (this._voiceTimerInterval) {
+                clearInterval(this._voiceTimerInterval);
+                this._voiceTimerInterval = null;
+            }
+            if (this._mediaStream) {
+                try {
+                    this._mediaStream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
+                } catch (e) {}
+                this._mediaStream = null;
+            }
+        },
+
+        async startVoiceInteraction() {
             const overlay = document.getElementById('drawer-voice-overlay');
             const statusEl = document.getElementById('drawer-voice-status');
 
             if (overlay) overlay.style.display = 'flex';
-            if (statusEl) statusEl.textContent = 'Escuchando de manera natural...';
+            if (statusEl) statusEl.textContent = 'Solicitando acceso al micrófono...';
 
             this._isListening = true;
             this._voiceStopping = false;
             this._voiceTranscript = '';
             this._voiceError = null;
+            this._audioChunks = [];
+            this._recorderMimeType = '';
+            this._mediaRecorder = null;
+            this._voiceStartedAt = Date.now();
+            this._cleanupVoiceResources();
 
-            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (!SpeechRecognition) {
-                this._voiceError = 'unsupported';
-                if (statusEl) {
-                    statusEl.textContent = '⚠️ Tu navegador no soporta dictado por voz. Prueba en Chrome o Safari, o escribe tu consulta.';
+            // 1. Grabación REAL de audio con MediaRecorder (funciona en iOS Safari, Chrome iOS, Android y Desktop)
+            const hasMediaRec = (
+                typeof navigator !== 'undefined' &&
+                navigator.mediaDevices &&
+                typeof navigator.mediaDevices.getUserMedia === 'function' &&
+                typeof MediaRecorder !== 'undefined'
+            );
+
+            if (hasMediaRec) {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    // Si el usuario ya presionó cancelar/finalizar mientras otorgaba permisos
+                    if (!this._isListening) {
+                        stream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
+                        return;
+                    }
+                    this._mediaStream = stream;
+                    const chosenMime = this._pickRecorderMimeType();
+                    this._recorderMimeType = chosenMime || 'audio/webm';
+                    const rec = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+                    rec.ondataavailable = (ev) => {
+                        if (ev && ev.data && ev.data.size > 0) {
+                            this._audioChunks.push(ev.data);
+                        }
+                    };
+                    this._mediaRecorder = rec;
+                    rec.start(250);
+
+                    const updateTimer = () => {
+                        if (!this._isListening || !statusEl) return;
+                        if (this._voiceTranscript) return;
+                        const secs = Math.max(0, Math.floor((Date.now() - this._voiceStartedAt) / 1000));
+                        const mm = String(Math.floor(secs / 60)).padStart(2, '0');
+                        const ss = String(secs % 60).padStart(2, '0');
+                        statusEl.textContent = `🔴 Grabando audio... ${mm}:${ss}`;
+                    };
+                    updateTimer();
+                    this._voiceTimerInterval = setInterval(updateTimer, 500);
+                } catch (errMic) {
+                    const errName = (errMic && errMic.name) ? errMic.name : '';
+                    console.warn('[Leia Voice] getUserMedia error:', errMic);
+                    if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+                        this._voiceError = 'permission';
+                        if (statusEl) statusEl.textContent = '⚠️ Permiso de micrófono denegado. Habilítalo en tu navegador.';
+                    } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+                        this._voiceError = 'no-mic';
+                        if (statusEl) statusEl.textContent = '⚠️ No se detectó micrófono disponible en tu dispositivo.';
+                    }
                 }
-                return;
             }
 
-            try {
-                if (this._recognition) {
-                    try { this._recognition.abort(); } catch (e) {}
-                    this._recognition = null;
+            // 2. Acelerador opcional: Web Speech API en paralelo (si existe en el navegador y no falló el permiso)
+            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+            if (SpeechRecognition && this._voiceError !== 'permission' && this._voiceError !== 'no-mic') {
+                try {
+                    if (this._recognition) {
+                        try { this._recognition.abort(); } catch (e) {}
+                        this._recognition = null;
+                    }
+                    const recognition = new SpeechRecognition();
+                    recognition.lang = 'es-VE';
+                    recognition.continuous = false;
+                    recognition.interimResults = true;
+
+                    recognition.onresult = (event) => {
+                        let finalPart = '';
+                        let interimPart = '';
+                        for (let i = 0; i < event.results.length; i++) {
+                            const res = event.results[i];
+                            const seg = (res && res[0] && res[0].transcript) ? res[0].transcript : '';
+                            if (res.isFinal) {
+                                finalPart += seg + ' ';
+                            } else {
+                                interimPart += seg;
+                            }
+                        }
+                        const transcript = (finalPart + interimPart).replace(/\s+/g, ' ').trim();
+                        if (transcript) {
+                            this._voiceTranscript = transcript;
+                            if (statusEl) statusEl.textContent = `"${transcript}"`;
+                        }
+                    };
+
+                    recognition.onerror = (e) => {
+                        const errCode = (e && e.error) ? e.error : 'unknown';
+                        console.warn('[Leia Voice SpeechRecognition]', errCode);
+                        if (!this._mediaRecorder && (errCode === 'not-allowed' || errCode === 'service-not-allowed')) {
+                            this._voiceError = 'permission';
+                            if (statusEl) statusEl.textContent = '⚠️ Permiso de micrófono denegado.';
+                        }
+                    };
+
+                    this._recognition = recognition;
+                    recognition.start();
+                    if (!this._mediaRecorder && statusEl) {
+                        statusEl.textContent = '🔴 Escuchando...';
+                    }
+                } catch (e) {
+                    console.warn('[Leia Voice] SpeechRecognition init error:', e);
                 }
-                const recognition = new SpeechRecognition();
-                recognition.lang = 'es-VE';
-                recognition.continuous = true;
-                recognition.interimResults = true;
-
-                recognition.onresult = (event) => {
-                    let finalPart = '';
-                    let interimPart = '';
-                    for (let i = 0; i < event.results.length; i++) {
-                        const res = event.results[i];
-                        const seg = (res && res[0] && res[0].transcript) ? res[0].transcript : '';
-                        if (res.isFinal) {
-                            finalPart += seg + ' ';
-                        } else {
-                            interimPart += seg;
-                        }
-                    }
-                    const transcript = (finalPart + interimPart).replace(/\s+/g, ' ').trim();
-                    this._voiceTranscript = transcript;
-                    if (statusEl && transcript) {
-                        statusEl.textContent = `"${transcript}"`;
-                    }
-                };
-
-                recognition.onerror = (e) => {
-                    const errCode = (e && e.error) ? e.error : 'unknown';
-                    console.warn('[Leia Voice]', errCode);
-                    if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
-                        this._voiceError = 'permission';
-                        if (statusEl) {
-                            statusEl.textContent = '⚠️ Permiso de micrófono denegado. Habilítalo en tu navegador para hablar con Leia.';
-                        }
-                    } else if (errCode === 'audio-capture') {
-                        this._voiceError = 'no-mic';
-                        if (statusEl) {
-                            statusEl.textContent = '⚠️ No se detectó micrófono disponible en el dispositivo.';
-                        }
-                    }
-                };
-
-                this._recognition = recognition;
-                recognition.start();
-            } catch (e) {
-                console.warn('[Leia Voice] Init error:', e);
-                this._voiceError = 'init';
+            } else if (!this._mediaRecorder && !this._voiceError) {
+                this._voiceError = 'unsupported';
                 if (statusEl) {
-                    statusEl.textContent = '⚠️ No se pudo iniciar el micrófono. Inténtalo de nuevo o escribe tu mensaje.';
+                    statusEl.textContent = '⚠️ Tu navegador no permite grabar audio en esta pestaña. Usa Chrome/Safari o escribe tu consulta.';
                 }
             }
         },
 
-        stopVoiceInteraction() {
+        async stopVoiceInteraction() {
             if (this._voiceStopping) return;
             this._voiceStopping = true;
+            this._isListening = false;
 
             const overlay = document.getElementById('drawer-voice-overlay');
             if (overlay) overlay.style.display = 'none';
 
+            // 1. Detener SpeechRecognition (con breve espera por si llega último resultado)
             const recognition = this._recognition;
             this._recognition = null;
-            this._isListening = false;
+            if (recognition) {
+                await new Promise((resolve) => {
+                    let done = false;
+                    const fin = () => { if (!done) { done = true; resolve(); } };
+                    recognition.onend = fin;
+                    try { recognition.stop(); } catch (e) { fin(); return; }
+                    setTimeout(fin, 250);
+                });
+            }
 
-            const finalizeVoiceTurn = () => {
-                this._voiceStopping = false;
-                const spoken = (this._voiceTranscript || '').trim();
-                const voiceErr = this._voiceError;
-                this._voiceTranscript = '';
-                this._voiceError = null;
+            // 2. Detener MediaRecorder y recolectar Blob real de audio
+            const recorder = this._mediaRecorder;
+            this._mediaRecorder = null;
+            let audioBlob = null;
+            const recMime = this._recorderMimeType || 'audio/webm';
 
-                if (spoken) {
-                    this.addMessage({
-                        sender: 'user',
-                        text: `🎙️ ${spoken}`,
-                        attachment: null,
-                        timestamp: new Date()
-                    });
-                    // Enviar la transcripción real al backend (/api/v1/leia/chat)
-                    this.generateAssistantReply(spoken);
-                    return;
+            if (recorder && recorder.state !== 'inactive') {
+                await new Promise((resolve) => {
+                    let done = false;
+                    const fin = () => { if (!done) { done = true; resolve(); } };
+                    recorder.onstop = fin;
+                    try { recorder.stop(); } catch (e) { fin(); return; }
+                    setTimeout(fin, 800);
+                });
+            }
+            if (this._audioChunks && this._audioChunks.length > 0) {
+                const blobMime = (recorder && recorder.mimeType) || recMime || 'audio/webm';
+                audioBlob = new Blob(this._audioChunks, { type: blobMime });
+            }
+            this._audioChunks = [];
+            this._cleanupVoiceResources();
+
+            let spoken = (this._voiceTranscript || '').trim();
+            const voiceErr = this._voiceError;
+            this._voiceTranscript = '';
+            this._voiceError = null;
+            this._voiceStopping = false;
+
+            // 3. Si SpeechRecognition no dio texto (ej. iPhone/Safari/móvil) pero SÍ grabamos audio real -> transcribir en servidor (/api/v1/voice/stt)
+            if (!spoken && audioBlob && audioBlob.size >= 256) {
+                this.showTypingIndicator(true);
+                try {
+                    const sttRes = await this._transcribeAudioBlob(audioBlob, audioBlob.type || recMime);
+                    if (sttRes && sttRes.text) {
+                        spoken = sttRes.text;
+                    }
+                } catch (errStt) {
+                    console.warn('[Leia Voice STT error]', errStt);
+                } finally {
+                    this.showTypingIndicator(false);
                 }
+            }
 
-                // Sin audio captado: aviso honesto sin simular respuesta del asistente
-                let notice = '🎙️ No se captó voz en la grabación. Inténtalo nuevamente hablando cerca del micrófono o escribe tu consulta.';
-                if (voiceErr === 'permission') {
-                    notice = '🎙️ El micrófono no tiene permiso en este navegador. Habilita el acceso al micrófono para hablar con Leia o escribe tu mensaje.';
-                } else if (voiceErr === 'unsupported') {
-                    notice = '🎙️ Este navegador no soporta dictado de voz en vivo. Usa Chrome/Safari o escribe tu consulta directamente.';
-                } else if (voiceErr === 'no-mic') {
-                    notice = '🎙️ No se detectó micrófono activo en tu dispositivo. Escribe tu consulta y te atiendo al instante.';
-                }
+            if (spoken) {
                 this.addMessage({
-                    sender: 'system',
-                    text: notice,
+                    sender: 'user',
+                    text: `🎙️ ${spoken}`,
+                    attachment: null,
                     timestamp: new Date()
                 });
-            };
-
-            if (recognition) {
-                let finished = false;
-                const doneOnce = () => {
-                    if (finished) return;
-                    finished = true;
-                    finalizeVoiceTurn();
-                };
-                recognition.onend = doneOnce;
-                try {
-                    recognition.stop();
-                } catch (e) {
-                    doneOnce();
-                    return;
-                }
-                // Tope de seguridad (350 ms) por si el navegador no dispara onend a tiempo
-                setTimeout(doneOnce, 350);
-            } else {
-                finalizeVoiceTurn();
+                // Enviar la transcripción real al backend (/api/v1/leia/chat)
+                this.generateAssistantReply(spoken);
+                return;
             }
+
+            // Sin audio inteligible: aviso honesto sin simular respuesta del asistente
+            let notice = '🎙️ No se captó voz audible en la grabación. Habla cerca del micrófono durante 2–3 segundos antes de pulsar Finalizar audio, o escribe tu consulta.';
+            if (voiceErr === 'permission') {
+                notice = '🎙️ El micrófono no tiene permiso en este navegador. Habilita el acceso al micrófono para hablar con Leia o escribe tu mensaje.';
+            } else if (voiceErr === 'unsupported') {
+                notice = '🎙️ Este navegador no permite grabación de audio en vivo. Usa Chrome/Safari o escribe tu consulta directamente.';
+            } else if (voiceErr === 'no-mic') {
+                notice = '🎙️ No se detectó micrófono activo en tu dispositivo. Escribe tu consulta y te atiendo al instante.';
+            }
+            this.addMessage({
+                sender: 'system',
+                text: notice,
+                timestamp: new Date()
+            });
         },
 
         /**
