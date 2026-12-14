@@ -98,6 +98,13 @@ def sanitize_visible_response(text: str) -> str:
         r'\[SISTEMA\b[^\]]*\]',
         r'\[AUDIT\b[^\]]*\]',
         r'\[INTERNAL\b[^\]]*\]',
+        r'\[PANEL_EJECUTIVO[^\]]*\]',
+        r'\[FIN_PANEL_EJECUTIVO\]',
+        r'\[REGLAS_DE_REPORTE[^\]]*\]',
+        r'\[LIMITE_PERFIL[^\]]*\]',
+        r'\[FIN_LIMITE_PERFIL\]',
+        r'\[DATOS_EN_VIVO_PORTAL[^\]]*\]',
+        r'\[FIN_DATOS_PORTAL\]',
     ]
     for pat in TECHNICAL_BRACKET_PATTERNS:
         s = re.sub(pat, '', s, flags=re.IGNORECASE)
@@ -277,6 +284,7 @@ def build_portal_live_data_block(
     bcv_cfg: Optional[Dict[str, Any]],
     booking_result: Optional[Dict[str, Any]] = None,
     unverified_spoof_detected: bool = False,
+    pet_status_snapshot: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Construye el bloque factual [DATOS_EN_VIVO_PORTAL] respetando estrictamente los roles:
@@ -388,7 +396,25 @@ def build_portal_live_data_block(
                 )
             sections.append("\n".join(c_lines))
 
-    # 5. Resumen real de la agenda del día SOLO para Staff verificado (harryt / dalybell)
+    # 5. Inteligencia Operativa Completa EXCLUSIVA para Dirección General (Dalybell / Harryt)
+    #    y restricción explícita de perfil para cualquier otro staff / cliente / anónimo.
+    try:
+        from executiveOperationalContext import build_executive_operational_block
+        exec_block = build_executive_operational_block(
+            trusted_session=trusted_session,
+            role=role,
+            user_message=msg_text,
+            bcv_cfg=cfg,
+            req_date=req_date,
+            pet_status_snapshot=pet_status_snapshot,
+            unverified_spoof_detected=unverified_spoof_detected,
+        )
+        if exec_block:
+            sections.append(exec_block)
+    except Exception as _e_exec:
+        log.warning("No se pudo construir bloque ejecutivo operativo: %s", _e_exec)
+
+    # 6. Resumen real de la agenda del día para Staff verificado
     if is_staff and any(k in lower for k in ["agenda", "citas", "cuánt", "cuant", "hoy", "mañana", "manana", "ocupación", "ocupacion", "turnos", "reporte", "clientes"]):
         vzla_today = datetime.now(timezone(timedelta(hours=-4))).strftime("%Y-%m-%d")
         target_d = req_date or vzla_today
@@ -415,7 +441,7 @@ def build_portal_live_data_block(
                 f"[RESUMEN_AGENDA_PORTAL_STAFF — FECHA {target_d} (POSTGRESQL EN VIVO)]\n"
                 f"• Total citas registradas para {target_d}: {len(day_rows)} (Confirmadas: {conf_cnt} | Pendientes: {pend_cnt})\n"
                 f"• Desglose por área: {desglose}\n"
-                "• INSTRUCCIÓN: Reporta exactamente estas cifras al directivo sin estimar ni inventar números; "
+                "• INSTRUCCIÓN: Reporta exactamente estas cifras al personal autorizado sin estimar ni inventar números; "
                 "NO digas que no tienes acceso a la agenda porque estos datos provienen en vivo de PostgreSQL."
             )
         except Exception as _e_ag:

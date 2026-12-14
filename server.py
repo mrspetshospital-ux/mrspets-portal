@@ -10093,6 +10093,14 @@ async def teamily_chat(
                 log.warning("Error procesando reserva previa al turno: %s", _e_book_pre)
 
         from receptionBridge import build_portal_live_data_block
+        try:
+            with _live_pet_status_lock:
+                _pet_status_snap = {
+                    "revision": _live_pet_status_revision,
+                    "pets": list(_live_pet_status_cache.values()),
+                }
+        except Exception:
+            _pet_status_snap = None
         portal_live_data_block = build_portal_live_data_block(
             role=role,
             user_message=msg,
@@ -10101,6 +10109,7 @@ async def teamily_chat(
             bcv_cfg=bcv_cfg,
             booking_result=booking_result_pre,
             unverified_spoof_detected=unverified_spoof_turn,
+            pet_status_snapshot=_pet_status_snap,
         )
 
         # Ensamblado estricto en servidor (cierra el portal, no el endpoint directo):
