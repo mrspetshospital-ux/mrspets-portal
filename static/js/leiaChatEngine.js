@@ -629,73 +629,140 @@
             if (statusEl) statusEl.textContent = 'Escuchando de manera natural...';
 
             this._isListening = true;
+            this._voiceStopping = false;
             this._voiceTranscript = '';
+            this._voiceError = null;
 
             const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (SpeechRecognition) {
-                try {
-                    this._recognition = new SpeechRecognition();
-                    this._recognition.lang = 'es-VE';
-                    this._recognition.continuous = true;
-                    this._recognition.interimResults = true;
+            if (!SpeechRecognition) {
+                this._voiceError = 'unsupported';
+                if (statusEl) {
+                    statusEl.textContent = '⚠️ Tu navegador no soporta dictado por voz. Prueba en Chrome o Safari, o escribe tu consulta.';
+                }
+                return;
+            }
 
-                    this._recognition.onresult = (event) => {
-                        let transcript = '';
-                        for (let i = 0; i < event.results.length; i++) {
-                            transcript += event.results[i][0].transcript;
+            try {
+                if (this._recognition) {
+                    try { this._recognition.abort(); } catch (e) {}
+                    this._recognition = null;
+                }
+                const recognition = new SpeechRecognition();
+                recognition.lang = 'es-VE';
+                recognition.continuous = true;
+                recognition.interimResults = true;
+
+                recognition.onresult = (event) => {
+                    let finalPart = '';
+                    let interimPart = '';
+                    for (let i = 0; i < event.results.length; i++) {
+                        const res = event.results[i];
+                        const seg = (res && res[0] && res[0].transcript) ? res[0].transcript : '';
+                        if (res.isFinal) {
+                            finalPart += seg + ' ';
+                        } else {
+                            interimPart += seg;
                         }
-                        this._voiceTranscript = transcript;
-                        if (statusEl && transcript) {
-                            statusEl.textContent = `"${transcript}"`;
+                    }
+                    const transcript = (finalPart + interimPart).replace(/\s+/g, ' ').trim();
+                    this._voiceTranscript = transcript;
+                    if (statusEl && transcript) {
+                        statusEl.textContent = `"${transcript}"`;
+                    }
+                };
+
+                recognition.onerror = (e) => {
+                    const errCode = (e && e.error) ? e.error : 'unknown';
+                    console.warn('[Leia Voice]', errCode);
+                    if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+                        this._voiceError = 'permission';
+                        if (statusEl) {
+                            statusEl.textContent = '⚠️ Permiso de micrófono denegado. Habilítalo en tu navegador para hablar con Leia.';
                         }
-                    };
+                    } else if (errCode === 'audio-capture') {
+                        this._voiceError = 'no-mic';
+                        if (statusEl) {
+                            statusEl.textContent = '⚠️ No se detectó micrófono disponible en el dispositivo.';
+                        }
+                    }
+                };
 
-                    this._recognition.onerror = (e) => {
-                        console.warn('[Leia Voice]', e.error);
-                    };
-
-                    this._recognition.start();
-                } catch (e) {
-                    console.warn('[Leia Voice] Init error:', e);
+                this._recognition = recognition;
+                recognition.start();
+            } catch (e) {
+                console.warn('[Leia Voice] Init error:', e);
+                this._voiceError = 'init';
+                if (statusEl) {
+                    statusEl.textContent = '⚠️ No se pudo iniciar el micrófono. Inténtalo de nuevo o escribe tu mensaje.';
                 }
             }
         },
 
         stopVoiceInteraction() {
+            if (this._voiceStopping) return;
+            this._voiceStopping = true;
+
             const overlay = document.getElementById('drawer-voice-overlay');
             if (overlay) overlay.style.display = 'none';
 
-            if (this._recognition) {
-                try { this._recognition.stop(); } catch (e) {}
-                this._recognition = null;
-            }
+            const recognition = this._recognition;
+            this._recognition = null;
             this._isListening = false;
 
-            const spoken = (this._voiceTranscript || '').trim();
-            const messageText = spoken ? `[🎙️ "${spoken}"]` : `[🎙️ Mensaje de voz enviado y procesado por Leia]`;
+            const finalizeVoiceTurn = () => {
+                this._voiceStopping = false;
+                const spoken = (this._voiceTranscript || '').trim();
+                const voiceErr = this._voiceError;
+                this._voiceTranscript = '';
+                this._voiceError = null;
 
-            this.addMessage({
-                sender: 'user',
-                text: messageText,
-                attachment: null,
-                timestamp: new Date()
-            });
-
-            this._voiceTranscript = '';
-
-            this.showTypingIndicator(true);
-            setTimeout(() => {
-                this.showTypingIndicator(false);
                 if (spoken) {
-                    this.simulateAiResponse(spoken);
-                } else {
                     this.addMessage({
-                        sender: 'leia',
-                        text: `✨ ¡Te escuché atentamente! He registrado tu solicitud de voz. En Mrs. Pets garantizamos el más alto estándar de Lujo Silencioso. ¿Deseas coordinar un turno de **Grooming Spa**, **Clínica Veterinaria** o consulta especial para tu consentido?`,
+                        sender: 'user',
+                        text: `🎙️ ${spoken}`,
+                        attachment: null,
                         timestamp: new Date()
                     });
+                    // Enviar la transcripción real al backend (/api/v1/leia/chat)
+                    this.generateAssistantReply(spoken);
+                    return;
                 }
-            }, 800);
+
+                // Sin audio captado: aviso honesto sin simular respuesta del asistente
+                let notice = '🎙️ No se captó voz en la grabación. Inténtalo nuevamente hablando cerca del micrófono o escribe tu consulta.';
+                if (voiceErr === 'permission') {
+                    notice = '🎙️ El micrófono no tiene permiso en este navegador. Habilita el acceso al micrófono para hablar con Leia o escribe tu mensaje.';
+                } else if (voiceErr === 'unsupported') {
+                    notice = '🎙️ Este navegador no soporta dictado de voz en vivo. Usa Chrome/Safari o escribe tu consulta directamente.';
+                } else if (voiceErr === 'no-mic') {
+                    notice = '🎙️ No se detectó micrófono activo en tu dispositivo. Escribe tu consulta y te atiendo al instante.';
+                }
+                this.addMessage({
+                    sender: 'system',
+                    text: notice,
+                    timestamp: new Date()
+                });
+            };
+
+            if (recognition) {
+                let finished = false;
+                const doneOnce = () => {
+                    if (finished) return;
+                    finished = true;
+                    finalizeVoiceTurn();
+                };
+                recognition.onend = doneOnce;
+                try {
+                    recognition.stop();
+                } catch (e) {
+                    doneOnce();
+                    return;
+                }
+                // Tope de seguridad (350 ms) por si el navegador no dispara onend a tiempo
+                setTimeout(doneOnce, 350);
+            } else {
+                finalizeVoiceTurn();
+            }
         },
 
         /**
