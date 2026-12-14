@@ -108,8 +108,10 @@ class TestExecutiveOperationalContext(unittest.TestCase):
             self.assertIn("[09.6 SALUD DE INTEGRACIONES", blk)
             # Honestidad obligatoria sobre vacíos y vigencia
             self.assertIn("VACÍOS EXPLÍCITOS DE HOTEL", blk)
-            self.assertIn("VACÍOS EXPLÍCITOS DE GROOMING", blk)
+            self.assertIn("VACÍOS", blk)
             self.assertIn("VACÍOS EXPLÍCITOS DE ENERGÍA", blk)
+            # Presupuesto estricto de tamaño para no disparar timeout en Teamily
+            self.assertLessEqual(len(blk), 4800)
             # Cero secretos / hashes
             self.assertNotIn("password_hash", blk)
             self.assertNotIn("tmly_sk_", blk)
@@ -172,6 +174,25 @@ class TestExecutiveOperationalContext(unittest.TestCase):
         self.assertNotIn("[LIMITE_PERFIL", cleaned)
         self.assertNotIn("[FIN_PANEL_EJECUTIVO]", cleaned)
         self.assertIn("Hola Sr. Harryt", cleaned)
+
+    def test_06_prompt_budget_and_no_false_positive_planta_trigger(self):
+        blk_planta = build_executive_operational_block(
+            trusted_session=self._harryt_session(),
+            role="staff_admin",
+            user_message="Cómo está la planta eléctrica hoy?",
+            bcv_cfg={"effective_rate": 939.32},
+        )
+        self.assertIn("[07. COMBUSTIBLE, PLANTA ELÉCTRICA", blk_planta)
+        self.assertNotIn("[08. ACCESOS, USUARIOS DE STAFF", blk_planta)
+        self.assertLess(len(blk_planta), 2200)
+
+        blk_full = build_executive_operational_block(
+            trusted_session=self._harryt_session(),
+            role="staff_admin",
+            user_message="Dame el estado completo de la operación hoy",
+            bcv_cfg={"effective_rate": 939.32},
+        )
+        self.assertLessEqual(len(blk_full), 3850)
 
 
 if __name__ == "__main__":

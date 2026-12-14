@@ -131,12 +131,12 @@ def is_executive_owner_session(
 # Palabras clave por dominio del inventario auditado
 _TOPIC_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "overview": (
-        "estado de la operación", "estado de la operacion", "estado general", "resumen general",
-        "resumen operativo", "condiciones de la operación", "condiciones de la operacion",
-        "condiciones de planta", "cómo estamos", "como estamos", "cómo está la planta",
-        "como esta la planta", "cómo está todo", "como esta todo", "reporte completo",
-        "reporte ejecutivo", "tablero", "novedades", "alertas", "semáforo", "semaforo",
-        "variables", "inventario de variables", "diagnóstico", "diagnostico", "misipet",
+        "estado de la operación", "estado de la operacion", "estado completo", "estado general",
+        "resumen general", "resumen operativo", "resumen ejecutivo",
+        "condiciones de la operación", "condiciones de la operacion",
+        "cómo estamos hoy", "como estamos hoy", "cómo está todo", "como esta todo",
+        "reporte completo", "reporte ejecutivo", "tablero ejecutivo",
+        "todas las variables", "inventario de variables", "alertas críticas", "alertas criticas",
     ),
     "tienda": (
         "tienda", "stock", "inventario", "producto", "productos", "kardex", "movimiento",
@@ -753,6 +753,154 @@ def _collect_salud() -> str:
     return "\n".join(lines)
 
 
+MAX_EXECUTIVE_BLOCK_CHARS = 3800
+
+
+def _collect_compact_overview(eff_rate: float, req_date: Optional[str], pet_status_snapshot: Optional[Dict[str, Any]]) -> str:
+    """
+    Resumen ejecutivo compacto de las 12 áreas (< 2.800 caracteres) para evitar latencia/timeout en Teamily
+    cuando Dirección General pide el panorama completo de la operación.
+    """
+    lines: List[str] = []
+
+    # 03. Tienda
+    try:
+        prods = db.q("SELECT codigo, nombre, precio_usd, stock, stock_minimo FROM productos WHERE activo=TRUE ORDER BY id ASC") or []
+        low = [p["nombre"] for p in prods if int(p.get("stock") or 0) <= int(p.get("stock_minimo") or 0)]
+        fac = db.q("SELECT COUNT(*) AS cnt, COALESCE(SUM(total_usd),0) AS tot FROM facturas", one=True) or {}
+        p_txt = "; ".join(f"{p.get('codigo')} {p.get('nombre')}: ${float(p.get('precio_usd') or 0):.2f} (stock {p.get('stock')}/min {p.get('stock_minimo')})" for p in prods[:6])
+        lines.append(
+            f"[03. TIENDA]: {len(prods)} prod ({p_txt}) | Stock bajo: {len(low)} | Facturas: {int(fac.get('cnt') or 0)} (${float(fac.get('tot') or 0):.2f}) | "
+            "VACÍOS: sin GET kardex, sin costos/márgenes/valorización."
+        )
+    except Exception:
+        lines.append("[03. TIENDA]: error leyendo productos.")
+
+    # 04. Grooming + Pet-Status + QC
+    try:
+        pets = (pet_status_snapshot or {}).get("pets") if isinstance(pet_status_snapshot, dict) else []
+        by_ar: Dict[str, int] = {}
+        for p in (pets or []):
+            if isinstance(p, dict):
+                ar = str(p.get("area") or "grooming").lower()
+                by_ar[ar] = by_ar.get(ar, 0) + 1
+        qce = _get_qc_engine()
+        qc_txt = ""
+        if qce:
+            gm = (qce.get_full_state() or {}).get("global_metrics") or {}
+            qc_txt = f" | QC: {gm.get('total_evaluations')} evals, {gm.get('accuracy_rate')}% precisión, modo {gm.get('autonomy_global_mode')}"
+        lines.append(
+            f"[04. GROOMING]: Tablero vivo={len(pets or [])} ({by_ar or 'sin datos'}){qc_txt} | "
+            "VACÍOS: sin duración real medida por estación (Analítica usa simulación), sin cola ni productividad por groomer."
+        )
+    except Exception:
+        lines.append("[04. GROOMING]: error leyendo grooming.")
+
+    # 05. Hotel
+    try:
+        pets = (pet_status_snapshot or {}).get("pets") if isinstance(pet_status_snapshot, dict) else []
+        h_cnt = sum(1 for p in (pets or []) if isinstance(p, dict) and str(p.get("area") or "").lower() == "hotel")
+        lines.append(
+            f"[05. HOTEL]: Huéspedes en tablero={h_cnt} | "
+            "VACÍOS EXPLÍCITOS DE HOTEL: sin módulo propio, sin ocupación de suites (total/ocupadas/%), sin check-in/out ni bitácora 24 h."
+        )
+    except Exception:
+        lines.append("[05. HOTEL]: sin módulo propio.")
+
+    # 06-07-09.1-09.2-09.3 MISIPET
+    me = _get_misipet_engine()
+    if me:
+        try:
+            ov = me.get_overview() or {}
+            wo = ov.get("water_overview") or {}
+            th = me.get_tuya_sensors_health() or {}
+            lines.append(
+                f"[06. SUMINISTRO DE AGUA]: Último conocido={wo.get('total_current_liters')}/{wo.get('total_capacity_liters')} L ({wo.get('total_pct')}%), "
+                f"CDT={wo.get('daily_consumption_liters')} L/día, autonomía={wo.get('autonomy_days')} d | "
+                f"ALERTA VIGENCIA: sensores sanos={th.get('healthy_count')}, timeout={th.get('timeout_count')} (telemetría detenida, NO lectura de hoy; contradicción con tanks='healthy')."
+            )
+        except Exception:
+            pass
+        try:
+            ov = me.get_overview() or {}
+            pp = ov.get("power_plant") or {}
+            lines.append(
+                f"[07. COMBUSTIBLE, PLANTA ELÉCTRICA]: {pp.get('fuel_liters')}/{pp.get('tank_capacity_liters')} L ({pp.get('fuel_pct')}%), "
+                f"autonomía={pp.get('autonomy_hours')} h (parámetro fijo {pp.get('burn_rate_lph')} L/h), estado={pp.get('status')}, "
+                f"próximo servicio menor={pp.get('next_minor_service')} | VACÍOS EXPLÍCITOS DE ENERGÍA: sin timestamp de combustible, sin estado de red/cortes ni carga UPS."
+            )
+        except Exception:
+            pass
+        try:
+            raw_t = me.get_thermostats()
+            tlist = raw_t.get("thermostats") if isinstance(raw_t, dict) else (raw_t if isinstance(raw_t, list) else [])
+            alerts = [
+                f"{t.get('id')}={t.get('temp_actual_c')}°C ({t.get('semaphore')}: {t.get('status')})"
+                for t in tlist if isinstance(t, dict) and str(t.get("semaphore") or "").lower() in ("red", "yellow", "critical", "warning")
+            ]
+            lines.append(
+                f"[09.1 CLIMATIZACIÓN (HVAC)]: {len(tlist)} termostatos | Alertas: {', '.join(alerts) or 'ninguna'} (lecturas sin timestamp)."
+            )
+        except Exception:
+            pass
+        try:
+            depts = (me.get_assets() or {}).get("departments") or {}
+            tot_a = sum(len(v) for v in depts.values() if isinstance(v, list))
+            orders_raw = me.get_maintenance_orders()
+            orders = orders_raw.get("orders") if isinstance(orders_raw, dict) else (orders_raw if isinstance(orders_raw, list) else [])
+            comp_o = sum(1 for o in orders if isinstance(o, dict) and ("complet" in str(o.get("status") or "").lower() or o.get("completed_at")))
+            lines.append(
+                f"[09.2 ACTIVOS Y MANTENIMIENTO]: {tot_a} activos en {len(depts)} depts | Órdenes={len(orders)} (completadas ISO={comp_o})."
+            )
+        except Exception:
+            pass
+        try:
+            ov = me.get_overview() or {}
+            bio = ov.get("biometric_attendance") or {}
+            sched = me.get_staff_schedule() or {}
+            s_data = sched.get("data") if isinstance(sched.get("data"), dict) else sched
+            lines.append(
+                f"[09.3 PERSONAL Y ASISTENCIA]: overview={bio.get('present_count')}/{bio.get('total_staff')} ({bio.get('attendance_rate_pct')}%), "
+                f"alertas almuerzo={len(ov.get('meal_alerts') or [])} | staff-schedule fecha={s_data.get('shift_date')} (desfasada vs hoy {_vzla_today_str()}) | Sin nómina."
+            )
+        except Exception:
+            pass
+
+    # 09.4 Agenda + 09.5 Clínica + 08 Accesos + 09.6 Salud
+    try:
+        today = req_date or _vzla_today_str()
+        all_c = db.q("SELECT codigo, area, fecha_hora, estado FROM citas WHERE activo=TRUE") or []
+        day_c = [c for c in all_c if str(c.get("fecha_hora") or "")[:10] == today]
+        lines.append(f"[09.4 AGENDA Y CALENDARIO]: {today}={len(day_c)} citas | Total activas={len(all_c)} | Horario 08:00-18:00 (domingo cerrado).")
+    except Exception:
+        pass
+    try:
+        t_n = (db.q("SELECT COUNT(*) AS n FROM tutores WHERE activo=TRUE", one=True) or {}).get("n", 0)
+        m_n = (db.q("SELECT COUNT(*) AS n FROM mascotas WHERE activo=TRUE", one=True) or {}).get("n", 0)
+        lines.append(f"[09.5 CLÍNICA, TUTORES]: {t_n} tutores activos, {m_n} mascotas activas.")
+    except Exception:
+        pass
+    try:
+        st_rows = db.q("SELECT username, rol, activo, ultimo_acceso FROM staff_users ORDER BY id ASC") or []
+        u_txt = ", ".join(f"{u.get('username')}({u.get('rol')})" for u in st_rows[:8])
+        rep_n = (db.q("SELECT COUNT(*) AS n FROM reportes_problema", one=True) or {}).get("n", 0)
+        lines.append(f"[08. ACCESOS, USUARIOS DE STAFF]: {len(st_rows)} staff ({u_txt}) | Reportes={rep_n} | Sin control físico ni lista de sesiones.")
+    except Exception:
+        pass
+    try:
+        from teamily_mirror import mirror_service
+        mh = mirror_service.health() or {}
+        mp = mh.get("persisted") or {}
+        lines.append(
+            f"[09.6 SALUD DE INTEGRACIONES]: BD={'PostgreSQL' if db.IS_POSTGRES else 'SQLite'} | "
+            f"Espejo enabled={(mh.get('config') or {}).get('enabled')}, persistidos={mp.get('total_records')} | 15 integraciones nominales (IoT last_ping 28 oct)."
+        )
+    except Exception:
+        pass
+
+    return "\n".join(lines)
+
+
 def build_executive_operational_block(
     *,
     trusted_session: Optional[Dict[str, Any]],
@@ -799,21 +947,11 @@ def build_executive_operational_block(
     cfg = bcv_cfg or {}
     eff_rate = float(cfg.get("effective_rate") or cfg.get("manual_rate") or 939.32)
     topics = detect_executive_topics(user_message)
+    specific_topics = topics - {"overview"}
 
-    # Si pide panorama general/alertas o no matchea un tema específico pero es consulta operativa, incluir todo el tablero
-    full_board = ("overview" in topics) or (len(topics) == 0 and any(
-        w in (user_message or "").lower()
-        for w in ("dime", "cómo", "como", "cuánto", "cuanto", "reporte", "operación", "operacion", "estado", "resumen", "hoy", "planta", "todo")
-    ))
+    full_board = ("overview" in topics) or (len(specific_topics) >= 4)
 
-    selected = set(topics)
-    if full_board:
-        selected.update({
-            "tienda", "grooming", "hotel", "agua", "energia", "hvac",
-            "activos", "personal", "agenda", "clinica", "accesos", "salud",
-        })
-
-    if not selected:
+    if not full_board and not specific_topics:
         return ""
 
     sections: List[str] = [
@@ -821,40 +959,48 @@ def build_executive_operational_block(
         f"• Fecha/hora actual Venezuela (UTC-4): {datetime.now(VZLA_TZ).strftime('%Y-%m-%d %H:%M')} | Tasa BCV vigente: {eff_rate:,.2f} Bs/USD",
     ]
 
-    if "agenda" in selected:
-        sections.append(_collect_agenda(req_date))
-    if "tienda" in selected:
-        sections.append(_collect_tienda(eff_rate))
-    if "grooming" in selected:
-        sections.append(_collect_grooming(eff_rate, pet_status_snapshot))
-    if "hotel" in selected:
-        sections.append(_collect_hotel(pet_status_snapshot))
-    if "agua" in selected:
-        sections.append(_collect_agua())
-    if "energia" in selected:
-        sections.append(_collect_energia())
-    if "hvac" in selected:
-        sections.append(_collect_hvac())
-    if "activos" in selected:
-        sections.append(_collect_activos())
-    if "personal" in selected:
-        sections.append(_collect_personal())
-    if "clinica" in selected:
-        sections.append(_collect_clinica())
-    if "accesos" in selected:
-        sections.append(_collect_accesos())
-    if "salud" in selected:
-        sections.append(_collect_salud())
+    if full_board:
+        sections.append(_collect_compact_overview(eff_rate, req_date, pet_status_snapshot))
+    else:
+        if "agenda" in specific_topics:
+            sections.append(_collect_agenda(req_date))
+        if "tienda" in specific_topics:
+            sections.append(_collect_tienda(eff_rate))
+        if "grooming" in specific_topics:
+            sections.append(_collect_grooming(eff_rate, pet_status_snapshot))
+        if "hotel" in specific_topics:
+            sections.append(_collect_hotel(pet_status_snapshot))
+        if "agua" in specific_topics:
+            sections.append(_collect_agua())
+        if "energia" in specific_topics:
+            sections.append(_collect_energia())
+        if "hvac" in specific_topics:
+            sections.append(_collect_hvac())
+        if "activos" in specific_topics:
+            sections.append(_collect_activos())
+        if "personal" in specific_topics:
+            sections.append(_collect_personal())
+        if "clinica" in specific_topics:
+            sections.append(_collect_clinica())
+        if "accesos" in specific_topics:
+            sections.append(_collect_accesos())
+        if "salud" in specific_topics:
+            sections.append(_collect_salud())
 
-    sections.append(
+    rules_footer = (
         "[REGLAS_DE_REPORTE_EJECUTIVO]\n"
         "• Estás hablando directamente con Dirección General verificada (Dalybell o Harryt): SÍ tienes acceso real "
-        "a todos los bloques anteriores del portal. Responde con las cifras exactas que figuran aquí.\n"
-        "• HONESTIDAD RADICAL: Cuando un dato tenga telemetría vencida (p. ej. tanques en timeout desde el 2 nov, "
-        "asistencia nominal desfasada, combustible/HVAC sin timestamp) o un módulo no exista (ocupación de hotel, "
-        "tiempos reales de grooming, kardex de lectura, nómina, control de acceso físico), indícalo explícitamente "
-        "y NUNCA inventes ni estimes cifras faltantes.\n"
+        "a los bloques anteriores del portal. Responde con las cifras exactas que figuran aquí.\n"
+        "• HONESTIDAD RADICAL: Cuando un dato tenga telemetría vencida (tanques en timeout, asistencia desfasada, "
+        "combustible/HVAC sin timestamp) o un módulo no exista (ocupación hotel, tiempos reales grooming, kardex, nómina, acceso físico), "
+        "indícalo explícitamente y NUNCA inventes cifras.\n"
         "• NUNCA menciones hashes, tokens, contraseñas ni claves técnicas.\n"
         "[FIN_PANEL_EJECUTIVO]"
     )
-    return "\n\n".join(sections)
+
+    body_txt = "\n\n".join(sections)
+    max_body = MAX_EXECUTIVE_BLOCK_CHARS - len(rules_footer) - 4
+    if len(body_txt) > max_body:
+        body_txt = body_txt[:max_body].rstrip() + "\n...(resumen acotado por límite de latencia)"
+
+    return body_txt + "\n\n" + rules_footer
