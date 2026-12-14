@@ -4334,7 +4334,97 @@ class AdminEngine {
     return `${String(h).padStart(2, '0')}:${String(safeMin).padStart(2, '0')}`;
   }
 
-  async loadLiveAgenda() {
+  syncConfirmedBookingsToStatusBoard(confirmedAppts) {
+    if (!Array.isArray(confirmedAppts) || confirmedAppts.length === 0) return;
+
+    const now = new Date();
+    const todayLocalStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    let changed = false;
+
+    const upsertIntoList = (list, card) => {
+      if (!Array.isArray(list)) return;
+      const idx = list.findIndex(p => p && (p.id === card.id || (card.codigo && p.codigo === card.codigo)));
+      if (idx >= 0) {
+        const prev = list[idx];
+        list[idx] = {
+          ...prev,
+          ...card,
+          // Preservar avance real si la mascota ya pasó de Reserva Confirmada (stepIndex > 0)
+          stepIndex: typeof prev.stepIndex === 'number' && prev.stepIndex > 0 ? prev.stepIndex : card.stepIndex,
+          turnNumber: prev.turnNumber || card.turnNumber,
+          turno: prev.turno || card.turno,
+        };
+      } else {
+        list.unshift(card);
+      }
+      changed = true;
+    };
+
+    for (const sa of confirmedAppts) {
+      if (!sa) continue;
+      const code = String(sa.codigo || sa.id || '').trim();
+      if (!code || code.toUpperCase().startsWith('AUDIT-')) continue;
+      const dStr = String(sa.date || '').split('T')[0].trim();
+      // Incluir citas confirmadas de hoy y futuras en el tablero de Estatus (Hoy + Próximas Reservas)
+      if (dStr && dStr < todayLocalStr) continue;
+
+      const normArea = this.normalizeService(sa.area || 'grooming');
+      const cardId = `APPT-${code}`;
+      const petName = sa.pet || 'Mascota VIP';
+      const tutorName = sa.tutor || 'Cliente VIP';
+      const cleanService = String(sa.service || `Servicio ${normArea}`).split('•')[0].trim();
+
+      const card = {
+        id: cardId,
+        codigo: code,
+        approved: true,
+        isApproved: true,
+        hasReservation: true,
+        reservationStatus: 'approved',
+        name: petName,
+        petName: petName,
+        species: petName.toLowerCase().includes('luna') ? 'Gato Persa VIP' : 'Canino VIP',
+        owner: tutorName,
+        ownerName: tutorName,
+        ownerPhone: sa.phone || '+58 414-6799510',
+        area: normArea,
+        service: cleanService,
+        reservationDate: dStr || todayLocalStr,
+        reservationTime: sa.time || '10:00',
+        date: dStr || todayLocalStr,
+        time: sa.time || '10:00',
+        stepIndex: 0,
+        turnTicket: code,
+        notes: `Cita confirmada (${code}) • ${cleanService} • ${dStr || todayLocalStr} ${sa.time || ''}`.trim(),
+        photo: 'assets/media__1787694901704.jpg',
+        image: 'assets/media__1787694901704.jpg',
+        ownerPhoto: 'assets/leia_avatar.jpg',
+        termsAccepted: true,
+        isVipRegistered: true,
+        fromServerAppointment: true,
+      };
+
+      upsertIntoList(this.patientsStatus, card);
+      if (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) {
+        upsertIntoList(window.petStatusEngine.pets, card);
+      }
+    }
+
+    if (changed) {
+      this.savePatientsToStorage();
+      if (window.petStatusEngine && typeof window.petStatusEngine.savePetsToStorage === 'function') {
+        window.petStatusEngine.savePetsToStorage();
+      }
+    }
+  }
+
+  async loadLiveAgenda(force = true) {
+    const nowMs = Date.now();
+    if (!force && this._lastLiveAgendaFetchAt && (nowMs - this._lastLiveAgendaFetchAt) < 2500) {
+      return;
+    }
+    this._lastLiveAgendaFetchAt = nowMs;
+    this._hasLoadedLiveAgenda = true;
     try {
       const res = await fetch('/api/v1/calendario/eventos', { credentials: 'same-origin' });
       if (res.ok) {
@@ -4428,10 +4518,23 @@ class AdminEngine {
           this.saveBlockedSlotsToStorage();
         }
 
-        // Fuente autoritativa de citas reales en PostgreSQL para el perfil del cliente autenticado
+        // Fuente autoritativa de citas reales en PostgreSQL para Staff y Cliente autenticado
         if (data.caller_role === 'client') {
           this.clientServerAppointments = serverAppts;
           this._clientAgendaLoaded = true;
+        } else if (data.caller_role === 'staff') {
+          // Sincronizar citas confirmadas de hoy y futuras hacia el tablero de Estatus (Grooming / Clínica / Hotel)
+          this.syncConfirmedBookingsToStatusBoard(liveBooked);
+          if (typeof this.renderPendingAppointmentsManager === 'function') this.renderPendingAppointmentsManager();
+          if (typeof this.renderAgendaManager === 'function') this.renderAgendaManager(true);
+          if (typeof this.renderStatusManager === 'function') this.renderStatusManager();
+          if (window.petStatusEngine && typeof window.petStatusEngine.render === 'function') {
+            window.petStatusEngine.render();
+          }
+          const largeCalModal = document.getElementById('modal-large-calendar');
+          if (largeCalModal && largeCalModal.classList.contains('active') && typeof this.renderLargeCalendarModalContent === 'function') {
+            this.renderLargeCalendarModalContent();
+          }
         } else if (data.caller_role === 'anonymous') {
           this.clientServerAppointments = null;
         }
@@ -4484,14 +4587,14 @@ class AdminEngine {
     }
   }
 
-  renderAgendaManager() {
+  renderAgendaManager(skipAutoFetch = false) {
     const container = document.getElementById('admin-agenda-manager-container');
     if (!container) return;
 
-    // Disparar carga de agenda en vivo si no se ha llamado recientemente
-    if (!this._hasLoadedLiveAgenda) {
-      this._hasLoadedLiveAgenda = true;
-      this.loadLiveAgenda().then(() => this.renderAgendaManager());
+    // Refrescar desde PostgreSQL si han pasado >10s desde la última sincronización
+    const stale = !this._lastLiveAgendaFetchAt || (Date.now() - this._lastLiveAgendaFetchAt) > 10000;
+    if (!skipAutoFetch && stale) {
+      this.loadLiveAgenda(false);
     }
 
     const isReadOnly = this.permissionMode === 'view';

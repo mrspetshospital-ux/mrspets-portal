@@ -445,9 +445,12 @@ class App {
       // Trigger Admin Renders if switching to admin
       if (tabName === 'admin') {
         if (typeof adminEngine !== 'undefined') {
+          if (typeof adminEngine.loadLiveAgenda === 'function') {
+            adminEngine.loadLiveAgenda(false);
+          }
           adminEngine.renderStatusManager();
           adminEngine.renderClientDatabaseManager();
-          adminEngine.renderAgendaManager();
+          adminEngine.renderAgendaManager(true);
           adminEngine.renderStaffProfilesManager();
           adminEngine.renderCatalogManager();
         }
@@ -460,6 +463,9 @@ class App {
       }
 
       if (tabName === 'pet-status' && window.petStatusEngine) {
+        if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
+          window.adminEngine.loadLiveAgenda(false);
+        }
         if (typeof window.petStatusEngine.pollServerUpdates === 'function') {
           window.petStatusEngine.pollServerUpdates();
         }

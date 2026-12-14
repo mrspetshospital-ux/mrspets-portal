@@ -522,21 +522,28 @@
           if (isStaff) {
             this.showStaffNewReservationBanner(data, eventObj.id);
             this.playChime('staff');
+            if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
+              window.adminEngine.loadLiveAgenda(false);
+            }
           }
           break;
         case 'RESERVATION_APPROVED':
           // SEPARACIÓN ESTRICTA POR ROL:
-          // - Staff administrativo ve UN SOLO banner operativo de confirmación de aprobación.
+          // - Staff administrativo ve UN SOLO banner operativo de confirmación de aprobación
+          //   y refresca Reservas + Estatus de Grooming desde PostgreSQL.
           // - Cliente (en su teléfono/navegador) ve el screen pop de celebración "¡Felicitaciones! Su reserva ha sido confirmada"
           //   y refresca automáticamente sus reservaciones reales desde PostgreSQL en su perfil.
           if (isStaff) {
             this.showStaffApprovalConfirmationBanner(data, eventObj.id);
             this.playChime('staff');
+            if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
+              window.adminEngine.loadLiveAgenda(false);
+            }
           } else {
             this.showClientConfirmedBanner(data, eventObj.id);
             this.playChime('celebration');
             if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
-              window.adminEngine.loadLiveAgenda();
+              window.adminEngine.loadLiveAgenda(true);
             }
           }
           break;
