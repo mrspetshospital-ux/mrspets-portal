@@ -21,6 +21,7 @@
       this.storageKey = 'mrspets_live_reservation_event';
       this.processedEvents = new Set();
       this.recentLogicalKeys = new Map();
+      this.pendingBannerPayloads = new Map();
       this.channel = null;
       this.pollInterval = null;
       // 0 = el servidor usa su propio reloj (now - 45s) y sincroniza current_time
@@ -684,6 +685,41 @@
       return banner;
     }
 
+    _ensurePendingAppointmentInAdminEngine(data) {
+      if (!data || !window.adminEngine) return;
+      const apptCode = String(data.codigo || data.id || '').trim();
+      if (!apptCode) return;
+      if (!Array.isArray(window.adminEngine.pendingAppointments)) {
+        window.adminEngine.pendingAppointments = [];
+      }
+      const alreadyThere = window.adminEngine.pendingAppointments.some(
+        (p) => p && (String(p.id || '') === apptCode || String(p.codigo || '') === apptCode)
+      );
+      if (!alreadyThere) {
+        window.adminEngine.pendingAppointments.unshift({
+          id: apptCode,
+          codigo: apptCode,
+          tutor_id: data.tutor_id || data.tutorId || null,
+          petId: data.petId || null,
+          area: data.area || 'grooming',
+          date: data.date || '',
+          time: data.time || '10:00',
+          pet: data.pet || data.petName || 'Consentido VIP',
+          tutor: data.tutor || data.owner || 'Tutor Registrado',
+          service: data.service || 'Servicio Integral',
+          phone: data.phone || data.ownerPhone || '',
+          status: data.status || 'Pendiente por Aprobación Staff',
+          createdAt: data.createdAt || new Date().toISOString()
+        });
+        if (typeof window.adminEngine.saveReservationsToStorage === 'function') {
+          try { window.adminEngine.saveReservationsToStorage(); } catch (e) {}
+        }
+        if (typeof window.adminEngine.refreshAllOperationalViews === 'function') {
+          try { window.adminEngine.refreshAllOperationalViews(); } catch (e) {}
+        }
+      }
+    }
+
     /**
      * 1. BANNER: Staff Nueva Reserva
      */
@@ -697,7 +733,11 @@
       const service = data.service || 'Servicio Integral';
       const date = data.date || 'Hoy';
       const time = data.time || '10:00 AM';
-      const apptId = data.id || '';
+      const apptId = data.codigo || data.id || '';
+
+      // Sincronizar al instante con la bandeja local del staff (reservas creadas desde otro dispositivo)
+      this.pendingBannerPayloads.set(bannerId, data);
+      this._ensurePendingAppointmentInAdminEngine(data);
 
       const banner = this.createBaseBanner(bannerId, '#D4AF37', 'linear-gradient(135deg, #0F172A 0%, #1E293B 100%)', 'rgba(212,175,55,0.35)');
 
@@ -1376,10 +1416,26 @@
     // ==========================================
 
     handleStaffApproveClick(apptId, bannerId) {
+      const bannerData = this.pendingBannerPayloads.get(bannerId) || null;
+      this.pendingBannerPayloads.delete(bannerId);
       this.dismiss(bannerId);
-      if (window.adminEngine && typeof window.adminEngine.approvePendingAppointment === 'function') {
-        window.adminEngine.approvePendingAppointment(apptId, false);
-      } else {
+
+      const resolvedId = String(apptId || (bannerData && (bannerData.codigo || bannerData.id)) || '').trim();
+      if (bannerData) {
+        this._ensurePendingAppointmentInAdminEngine(bannerData);
+      }
+
+      if (window.adminEngine && typeof window.adminEngine.approvePendingAppointment === 'function' && resolvedId) {
+        window.adminEngine.approvePendingAppointment(resolvedId, false);
+      } else if (resolvedId) {
+        // Fallback directo al servidor si adminEngine no está inicializado
+        fetch(`/api/v1/calendario/citas/${encodeURIComponent(resolvedId)}/aprobar`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' }
+        }).then(() => {
+          this.notifyReservationApproved(bannerData || { id: resolvedId, codigo: resolvedId });
+        }).catch(() => {});
         if (window.app && typeof window.app.showToast === 'function') {
           window.app.showToast('✅ Reservación confirmada por Staff.', 'success');
         }

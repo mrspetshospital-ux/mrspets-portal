@@ -2998,6 +2998,27 @@ class AdminEngine {
 
     const index = this.getPendingIndex(pendingId, explicitIndex);
     if (index === -1 || index >= this.pendingAppointments.length) {
+      // Si la cita fue creada desde otro dispositivo (ej. celular del cliente) y no estaba en el array local,
+      // aprobarla directamente en el servidor PostgreSQL para sincronizar Google Calendar y notificar al cliente.
+      const cleanRemoteId = String(pendingId || '').trim();
+      if (cleanRemoteId && (cleanRemoteId.startsWith('PEND-') || cleanRemoteId.startsWith('RES-') || /^\d+$/.test(cleanRemoteId))) {
+        fetch(`/api/v1/calendario/citas/${encodeURIComponent(cleanRemoteId)}/aprobar`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' }
+        }).then(r => r.ok ? r.json() : null).then(resData => {
+          if (resData && resData.status === 'approved') {
+            if (window.app && typeof window.app.showToast === 'function') {
+              window.app.showToast(`✅ Cita ${cleanRemoteId} confirmada en servidor y notificada al cliente.`, 'success');
+            }
+            if (typeof this.syncPendingAppointmentsFromBackend === 'function') {
+              this.syncPendingAppointmentsFromBackend();
+            }
+          }
+          this.refreshAllOperationalViews();
+        }).catch(() => this.refreshAllOperationalViews());
+        return;
+      }
       this.refreshAllOperationalViews();
       return;
     }
