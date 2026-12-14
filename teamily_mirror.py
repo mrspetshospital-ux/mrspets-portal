@@ -106,6 +106,26 @@ _SECRET_PATTERNS = (
     re.compile(r"Bearer\s+[A-Za-z0-9_\-\.=]+", re.IGNORECASE),
 )
 
+_TERMINAL_RUN_STATUSES = frozenset({
+    "completed",
+    "succeeded",
+    "done",
+    "failed",
+    "error",
+    "cancelled",
+    "canceled",
+})
+
+_NON_TERMINAL_RUN_STATUSES = frozenset({
+    "",
+    "running",
+    "queued",
+    "pending",
+    "in_progress",
+    "started",
+    "processing",
+})
+
 
 def _sanitize_value(obj: Any) -> Any:
     """Elimina cualquier patrón de secreto o token antes de exponer payloads de diagnóstico."""
@@ -126,6 +146,470 @@ def _sanitize_value(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_sanitize_value(x) for x in obj]
     return copy.deepcopy(obj)
+
+
+def _extract_run_id(data: Any) -> Optional[str]:
+    if not isinstance(data, dict):
+        return None
+    for k in ("run_id", "runId"):
+        v = data.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    for container in ("data", "result"):
+        inner = data.get(container)
+        if isinstance(inner, dict):
+            for k in ("run_id", "runId"):
+                v = inner.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    return None
+
+
+def _extract_poll_url(data: Any, run_id: Optional[str] = None) -> Optional[str]:
+    if isinstance(data, dict):
+        for k in ("poll_url", "pollUrl"):
+            v = data.get(k)
+            if isinstance(v, str) and v.strip().startswith(("http://", "https://")):
+                return v.strip()
+        for container in ("data", "result"):
+            inner = data.get(container)
+            if isinstance(inner, dict):
+                for k in ("poll_url", "pollUrl"):
+                    v = inner.get(k)
+                    if isinstance(v, str) and v.strip().startswith(("http://", "https://")):
+                        return v.strip()
+    if run_id:
+        return f"https://teamily.ai/v1/runs/{run_id}"
+    return None
+
+
+def _extract_run_status(data: Any) -> Optional[str]:
+    if not isinstance(data, dict):
+        return None
+    v = data.get("status")
+    if isinstance(v, str) and v.strip():
+        return v.strip().lower()
+    for container in ("data", "result"):
+        inner = data.get(container)
+        if isinstance(inner, dict) and isinstance(inner.get("status"), str) and inner["status"].strip():
+            return inner["status"].strip().lower()
+    return None
+
+
+def _extract_server_msg_id(data: Any, run_id: Optional[str] = None) -> Optional[str]:
+    """Extrae el serverMsgID real devuelto por Teamily sin confundirlo con run_id."""
+    if not isinstance(data, dict):
+        return None
+    explicit_keys = ("serverMsgID", "server_msg_id", "serverMsgId", "msg_id", "message_id")
+    for k in explicit_keys:
+        v = data.get(k)
+        if isinstance(v, str) and v.strip() and v.strip() != run_id:
+            return v.strip()
+    for container in ("output", "data", "result", "message", "delivery", "group_message"):
+        inner = data.get(container)
+        if isinstance(inner, dict):
+            for k in explicit_keys + ("id",):
+                v = inner.get(k)
+                if isinstance(v, str) and v.strip() and v.strip() != run_id:
+                    return v.strip()
+    msgs = data.get("messages")
+    if isinstance(msgs, list):
+        for m in reversed(msgs):
+            if isinstance(m, dict):
+                for k in explicit_keys + ("id",):
+                    v = m.get(k)
+                    if isinstance(v, str) and v.strip() and v.strip() != run_id:
+                        return v.strip()
+    top_id = data.get("id")
+    if isinstance(top_id, str) and top_id.strip() and top_id.strip() != run_id:
+        return top_id.strip()
+    return None
+
+
+def _extract_output_text(data: Any) -> Optional[str]:
+    """Extrae el output.text final publicado por el agente en Teamily."""
+    if not isinstance(data, dict):
+        return None
+    output_val = data.get("output")
+    if isinstance(output_val, dict):
+        for k in ("text", "content", "message", "reply"):
+            v = output_val.get(k)
+            if isinstance(v, str) and v.strip():
+                return _sanitize_value(v.strip())
+    elif isinstance(output_val, str) and output_val.strip():
+        return _sanitize_value(output_val.strip())
+
+    for container in ("data", "result"):
+        inner = data.get(container)
+        if isinstance(inner, dict):
+            nested = _extract_output_text(inner)
+            if nested:
+                return nested
+
+    for k in ("output_text", "response", "reply", "content", "text", "answer"):
+        v = data.get(k)
+        if isinstance(v, str) and v.strip():
+            return _sanitize_value(v.strip())
+        if isinstance(v, dict):
+            for sub in ("text", "content", "message"):
+                sv = v.get(sub)
+                if isinstance(sv, str) and sv.strip():
+                    return _sanitize_value(sv.strip())
+
+    msgs = data.get("messages")
+    if isinstance(msgs, list):
+        for m in reversed(msgs):
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("role") or "").lower() in ("user", "human"):
+                continue
+            for sub in ("text", "content"):
+                sv = m.get(sub)
+                if isinstance(sv, str) and sv.strip():
+                    return _sanitize_value(sv.strip())
+    return None
+
+
+# =====================================================================
+# PERSISTENCIA ADITIVA EN BASE DE DATOS (Hueco A: teamily_mirror_log)
+# Soporta PostgreSQL (Render staging) y SQLite (local/tests) vía db.py.
+# =====================================================================
+_db_lock = threading.Lock()
+_mirror_table_ready = False
+_db_override_path: Optional[str] = None
+
+
+def configure_mirror_db_path_for_tests(sqlite_path: Optional[str]) -> None:
+    """Permite aislar SQLite en pruebas unitarias sin afectar la BD real."""
+    global _db_override_path, _mirror_table_ready
+    with _db_lock:
+        _db_override_path = sqlite_path
+        _mirror_table_ready = False
+
+
+def _open_mirror_db_conn():
+    """Devuelve tupla (conn, is_postgres, should_close_manual)."""
+    if _db_override_path:
+        import sqlite3
+        conn = sqlite3.connect(_db_override_path, timeout=10, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn, False, True
+    import db as _app_db
+    return _app_db, bool(getattr(_app_db, "IS_POSTGRES", False)), False
+
+
+def _ensure_mirror_log_table() -> bool:
+    """Crea la tabla aditiva teamily_mirror_log si no existe (Postgres y SQLite)."""
+    global _mirror_table_ready
+    with _db_lock:
+        if _mirror_table_ready:
+            return True
+        try:
+            conn_or_mod, is_pg, is_raw = _open_mirror_db_conn()
+            pk_def = "BIGSERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+            ddl = f"""
+            CREATE TABLE IF NOT EXISTS teamily_mirror_log (
+                id {pk_def},
+                message_id TEXT,
+                mode TEXT NOT NULL,
+                endpoint TEXT,
+                group_id TEXT,
+                agent_id TEXT,
+                recipient_user_id TEXT,
+                role TEXT,
+                thread_id TEXT,
+                session_id TEXT,
+                texto_sanitizado TEXT,
+                http_status INTEGER,
+                run_id TEXT,
+                server_msg_id TEXT,
+                run_status TEXT,
+                output_text TEXT,
+                response_body TEXT,
+                payload_json TEXT,
+                recorded_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+            if is_raw:
+                try:
+                    conn_or_mod.execute(ddl)
+                finally:
+                    conn_or_mod.close()
+            else:
+                with conn_or_mod.get_conn() as conn:
+                    cur = conn.cursor()
+                    cur.execute(ddl)
+                    cur.close()
+            _mirror_table_ready = True
+            return True
+        except Exception as e:
+            log.warning("[teamily_mirror] No se pudo inicializar tabla teamily_mirror_log: %s", e)
+            return False
+
+
+def _db_insert_log_entry(entry: Dict[str, Any]) -> Optional[int]:
+    if not _ensure_mirror_log_table():
+        return None
+    try:
+        conn_or_mod, is_pg, is_raw = _open_mirror_db_conn()
+        resp_body_val = entry.get("response_body")
+        resp_body_json = (
+            json.dumps(resp_body_val, ensure_ascii=False)
+            if resp_body_val is not None
+            else None
+        )
+        payload_json = json.dumps(entry.get("payload") or {}, ensure_ascii=False)
+        params = (
+            entry.get("message_id"),
+            entry.get("mode") or "live",
+            entry.get("endpoint"),
+            entry.get("group_id"),
+            entry.get("agent_id"),
+            entry.get("recipient_user_id"),
+            entry.get("role"),
+            entry.get("thread_id"),
+            entry.get("session_id"),
+            entry.get("texto_sanitizado"),
+            entry.get("http_status"),
+            entry.get("run_id"),
+            entry.get("server_msg_id"),
+            entry.get("run_status"),
+            entry.get("output_text"),
+            resp_body_json,
+            payload_json,
+            entry.get("recorded_at"),
+            entry.get("updated_at") or entry.get("recorded_at"),
+        )
+        cols = (
+            "message_id, mode, endpoint, group_id, agent_id, recipient_user_id, role, "
+            "thread_id, session_id, texto_sanitizado, http_status, run_id, server_msg_id, "
+            "run_status, output_text, response_body, payload_json, recorded_at, updated_at"
+        )
+        if is_pg:
+            sql = f"INSERT INTO teamily_mirror_log ({cols}) VALUES ({','.join(['%s'] * 19)}) RETURNING id"
+            with conn_or_mod.get_conn() as conn:
+                cur = conn.cursor()
+                cur.execute(sql, params)
+                row = cur.fetchone()
+                cur.close()
+                if row:
+                    return int(row["id"] if isinstance(row, dict) else row[0])
+                return None
+        else:
+            sql = f"INSERT INTO teamily_mirror_log ({cols}) VALUES ({','.join(['?'] * 19)})"
+            if is_raw:
+                try:
+                    cur = conn_or_mod.execute(sql, params)
+                    return int(cur.lastrowid) if cur.lastrowid is not None else None
+                finally:
+                    conn_or_mod.close()
+            else:
+                with conn_or_mod.get_conn() as conn:
+                    cur = conn.cursor()
+                    cur.execute(sql, params)
+                    rid = cur.lastrowid
+                    cur.close()
+                    return int(rid) if rid is not None else None
+    except Exception as e:
+        log.warning("[teamily_mirror] Error persistiendo turno en teamily_mirror_log: %s", e)
+        return None
+
+
+def _db_update_log_entry(
+    row_id: Optional[int],
+    *,
+    run_status: Optional[str] = None,
+    server_msg_id: Optional[str] = None,
+    output_text: Optional[str] = None,
+    response_body: Optional[Any] = None,
+    http_status: Optional[int] = None,
+    updated_at: Optional[str] = None,
+) -> bool:
+    if row_id is None or not _ensure_mirror_log_table():
+        return False
+    try:
+        conn_or_mod, is_pg, is_raw = _open_mirror_db_conn()
+        ph = "%s" if is_pg else "?"
+        ts_upd = updated_at or datetime.now(timezone.utc).isoformat()
+        resp_body_json = (
+            json.dumps(_sanitize_value(response_body), ensure_ascii=False)
+            if response_body is not None
+            else None
+        )
+        sets = ["updated_at = " + ph]
+        vals: List[Any] = [ts_upd]
+        if run_status is not None:
+            sets.append("run_status = " + ph)
+            vals.append(run_status)
+        if server_msg_id is not None:
+            sets.append("server_msg_id = " + ph)
+            vals.append(_sanitize_value(server_msg_id))
+        if output_text is not None:
+            sets.append("output_text = " + ph)
+            vals.append(_sanitize_value(output_text))
+        if resp_body_json is not None:
+            sets.append("response_body = " + ph)
+            vals.append(resp_body_json)
+        if http_status is not None:
+            sets.append("http_status = " + ph)
+            vals.append(int(http_status))
+        vals.append(int(row_id))
+        sql = f"UPDATE teamily_mirror_log SET {', '.join(sets)} WHERE id = {ph}"
+        if is_raw:
+            try:
+                conn_or_mod.execute(sql, tuple(vals))
+            finally:
+                conn_or_mod.close()
+        else:
+            with conn_or_mod.get_conn() as conn:
+                cur = conn.cursor()
+                cur.execute(sql, tuple(vals))
+                cur.close()
+        return True
+    except Exception as e:
+        log.warning("[teamily_mirror] Error actualizando fila %s en teamily_mirror_log: %s", row_id, e)
+        return False
+
+
+def _row_to_sanitized_entry(r: Dict[str, Any]) -> Dict[str, Any]:
+    resp_parsed: Any = None
+    raw_rb = r.get("response_body")
+    if isinstance(raw_rb, str) and raw_rb.strip():
+        try:
+            resp_parsed = _sanitize_value(json.loads(raw_rb))
+        except Exception:
+            resp_parsed = _sanitize_value(raw_rb)
+    elif raw_rb is not None:
+        resp_parsed = _sanitize_value(raw_rb)
+
+    payload_parsed: Dict[str, Any] = {}
+    raw_pl = r.get("payload_json")
+    if isinstance(raw_pl, str) and raw_pl.strip():
+        try:
+            parsed_pl = json.loads(raw_pl)
+            if isinstance(parsed_pl, dict):
+                payload_parsed = _sanitize_value(parsed_pl)
+        except Exception:
+            payload_parsed = {}
+
+    server_msg_id = r.get("server_msg_id")
+    entry: Dict[str, Any] = {
+        "id": r.get("id"),
+        "mode": r.get("mode"),
+        "recorded_at": r.get("recorded_at"),
+        "updated_at": r.get("updated_at"),
+        "endpoint": r.get("endpoint"),
+        "headers": "<omitidas por seguridad>",
+        "group_id": r.get("group_id"),
+        "agent_id": r.get("agent_id"),
+        "recipient_user_id": r.get("recipient_user_id"),
+        "message_id": r.get("message_id"),
+        "role": r.get("role"),
+        "thread_id": r.get("thread_id"),
+        "session_id": r.get("session_id"),
+        "texto_sanitizado": _sanitize_value(r.get("texto_sanitizado") or ""),
+        "http_status": r.get("http_status"),
+        "run_id": r.get("run_id"),
+        "server_msg_id": server_msg_id,
+        "serverMsgID": server_msg_id,
+        "run_status": r.get("run_status"),
+        "output_text": _sanitize_value(r.get("output_text")) if r.get("output_text") is not None else None,
+        "response_body": resp_parsed,
+        "payload": payload_parsed,
+    }
+    return entry
+
+
+def _db_fetch_recent_entries(limit: int = 10) -> Optional[List[Dict[str, Any]]]:
+    if not _ensure_mirror_log_table():
+        return None
+    lim = max(1, min(int(limit or 10), 100))
+    try:
+        conn_or_mod, is_pg, is_raw = _open_mirror_db_conn()
+        ph = "%s" if is_pg else "?"
+        sql = f"SELECT * FROM teamily_mirror_log ORDER BY id DESC LIMIT {ph}"
+        rows: List[Dict[str, Any]] = []
+        if is_raw:
+            try:
+                cur = conn_or_mod.execute(sql, (lim,))
+                rows = [dict(x) for x in cur.fetchall()]
+            finally:
+                conn_or_mod.close()
+        else:
+            with conn_or_mod.get_conn() as conn:
+                cur = conn.cursor()
+                cur.execute(sql, (lim,))
+                rows = [dict(x) for x in cur.fetchall()]
+                cur.close()
+        rows.reverse()
+        return [_row_to_sanitized_entry(r) for r in rows]
+    except Exception as e:
+        log.warning("[teamily_mirror] Error leyendo teamily_mirror_log: %s", e)
+        return None
+
+
+def _db_fetch_summary() -> Optional[Dict[str, Any]]:
+    if not _ensure_mirror_log_table():
+        return None
+    try:
+        conn_or_mod, is_pg, is_raw = _open_mirror_db_conn()
+        sql = (
+            "SELECT COUNT(*) AS total_records, "
+            "SUM(CASE WHEN mode = 'live' THEN 1 ELSE 0 END) AS live_count, "
+            "SUM(CASE WHEN mode = 'live_failed' THEN 1 ELSE 0 END) AS live_failed_count, "
+            "SUM(CASE WHEN mode = 'dry_run' THEN 1 ELSE 0 END) AS dry_run_count, "
+            "MAX(recorded_at) AS last_recorded_at "
+            "FROM teamily_mirror_log"
+        )
+        row: Optional[Dict[str, Any]] = None
+        if is_raw:
+            try:
+                cur = conn_or_mod.execute(sql)
+                r = cur.fetchone()
+                row = dict(r) if r else None
+            finally:
+                conn_or_mod.close()
+        else:
+            with conn_or_mod.get_conn() as conn:
+                cur = conn.cursor()
+                cur.execute(sql)
+                r = cur.fetchone()
+                row = dict(r) if r else None
+                cur.close()
+        if not row:
+            return {"total_records": 0, "live_count": 0, "live_failed_count": 0, "dry_run_count": 0, "last_recorded_at": None}
+        return {
+            "total_records": int(row.get("total_records") or 0),
+            "live_count": int(row.get("live_count") or 0),
+            "live_failed_count": int(row.get("live_failed_count") or 0),
+            "dry_run_count": int(row.get("dry_run_count") or 0),
+            "last_recorded_at": row.get("last_recorded_at"),
+        }
+    except Exception as e:
+        log.warning("[teamily_mirror] Error leyendo resumen de teamily_mirror_log: %s", e)
+        return None
+
+
+def _db_clear_for_tests() -> None:
+    if not _ensure_mirror_log_table():
+        return
+    try:
+        conn_or_mod, _, is_raw = _open_mirror_db_conn()
+        if is_raw:
+            try:
+                conn_or_mod.execute("DELETE FROM teamily_mirror_log")
+            finally:
+                conn_or_mod.close()
+        else:
+            with conn_or_mod.get_conn() as conn:
+                cur = conn.cursor()
+                cur.execute("DELETE FROM teamily_mirror_log")
+                cur.close()
+    except Exception:
+        pass
 
 
 class TeamilyMirrorService:
@@ -151,6 +635,7 @@ class TeamilyMirrorService:
             "last_dry_run_at": None,
         }
         self._worker: Optional[threading.Thread] = None
+        self._pollers: List[threading.Thread] = []
         self._ensure_worker()
 
     def _ensure_worker(self) -> None:
@@ -163,11 +648,13 @@ class TeamilyMirrorService:
                 )
                 self._worker.start()
 
-    def reset_for_tests(self) -> None:
+    def reset_for_tests(self, clear_db: bool = True) -> None:
         """Limpia cola, caché de dedupe y contadores (solo para pruebas unitarias)."""
+        self.wait_drained(timeout=2.0)
         with self._lock:
             self._dedupe.clear()
             self._last_records.clear()
+            self._pollers = [t for t in self._pollers if t.is_alive()]
             for k in (
                 "enqueued",
                 "sent",
@@ -189,6 +676,8 @@ class TeamilyMirrorService:
                 self._queue.task_done()
             except queue.Empty:
                 break
+        if clear_db:
+            _db_clear_for_tests()
 
     def _is_duplicate(self, message_id: str, role: str, ttl: int) -> bool:
         now = time.time()
@@ -326,14 +815,29 @@ class TeamilyMirrorService:
         payload: Dict[str, Any],
         http_status: Optional[int] = None,
         response_body: Optional[Any] = None,
-    ) -> None:
+    ) -> Tuple[Optional[int], Dict[str, Any]]:
         ts_now = datetime.now(timezone.utc).isoformat()
         sanitized_payload = _sanitize_value(payload)
+        sanitized_resp = _sanitize_value(response_body) if response_body is not None else None
         meta = sanitized_payload.get("metadata") if isinstance(sanitized_payload.get("metadata"), dict) else {}
         cfg_now = get_mirror_config()
+
+        raw_text_sent = (
+            sanitized_payload.get("input")
+            or sanitized_payload.get("content")
+            or sanitized_payload.get("text")
+            or sanitized_payload.get("message")
+            or ""
+        )
+        run_id = _extract_run_id(sanitized_resp)
+        server_msg_id = _extract_server_msg_id(sanitized_resp, run_id=run_id)
+        run_status = _extract_run_status(sanitized_resp)
+        output_text = _extract_output_text(sanitized_resp)
+
         entry: Dict[str, Any] = {
             "mode": mode,
             "recorded_at": ts_now,
+            "updated_at": ts_now,
             "endpoint": endpoint,
             "headers": "<omitidas por seguridad>",
             "group_id": sanitized_payload.get("group_id"),
@@ -341,25 +845,222 @@ class TeamilyMirrorService:
             "recipient_user_id": meta.get("recipient_user_id") or cfg_now.get("recipient_id"),
             "message_id": item.get("message_id"),
             "role": item.get("role"),
+            "thread_id": item.get("thread_id"),
+            "session_id": item.get("session_id"),
+            "texto_sanitizado": _sanitize_value(str(raw_text_sent)),
+            "run_id": run_id,
+            "server_msg_id": server_msg_id,
+            "serverMsgID": server_msg_id,
+            "run_status": run_status,
+            "output_text": output_text,
             "payload": sanitized_payload,
         }
         if http_status is not None:
             entry["http_status"] = int(http_status)
-        if response_body is not None:
-            entry["response_body"] = _sanitize_value(response_body)
+        if sanitized_resp is not None:
+            entry["response_body"] = sanitized_resp
+
+        row_id = _db_insert_log_entry(entry)
+        if row_id is not None:
+            entry["id"] = row_id
+
         with self._lock:
             self._last_records.append(entry)
+        return row_id, entry
+
+    def _update_recorded_entry(
+        self,
+        *,
+        row_id: Optional[int],
+        message_id: Optional[str],
+        run_id: Optional[str],
+        run_status: Optional[str],
+        server_msg_id: Optional[str],
+        output_text: Optional[str],
+        response_body: Optional[Any],
+        http_status: Optional[int] = None,
+    ) -> None:
+        ts_upd = datetime.now(timezone.utc).isoformat()
+        sanitized_resp = _sanitize_value(response_body) if response_body is not None else None
+        sanitized_out = _sanitize_value(output_text) if output_text is not None else None
+        sanitized_mid = _sanitize_value(server_msg_id) if server_msg_id is not None else None
+
+        _db_update_log_entry(
+            row_id,
+            run_status=run_status,
+            server_msg_id=sanitized_mid,
+            output_text=sanitized_out,
+            response_body=sanitized_resp,
+            http_status=http_status,
+            updated_at=ts_upd,
+        )
+
+        with self._lock:
+            for rec in reversed(self._last_records):
+                match = (
+                    (row_id is not None and rec.get("id") == row_id)
+                    or (run_id and rec.get("run_id") == run_id)
+                    or (message_id and rec.get("message_id") == message_id)
+                )
+                if match:
+                    rec["updated_at"] = ts_upd
+                    if run_status is not None:
+                        rec["run_status"] = run_status
+                    if sanitized_mid is not None:
+                        rec["server_msg_id"] = sanitized_mid
+                        rec["serverMsgID"] = sanitized_mid
+                    if sanitized_out is not None:
+                        rec["output_text"] = sanitized_out
+                    if sanitized_resp is not None:
+                        rec["response_body"] = sanitized_resp
+                    if http_status is not None:
+                        rec["http_status"] = int(http_status)
+                    break
+
+    def _spawn_run_poller(
+        self,
+        *,
+        row_id: Optional[int],
+        message_id: Optional[str],
+        run_id: str,
+        poll_url: str,
+        key_val: str,
+    ) -> None:
+        t = threading.Thread(
+            target=self._poll_run_completion,
+            kwargs={
+                "row_id": row_id,
+                "message_id": message_id,
+                "run_id": run_id,
+                "poll_url": poll_url,
+                "key_val": key_val,
+            },
+            name=f"teamily-mirror-poll-{run_id[:8]}",
+            daemon=True,
+        )
+        with self._lock:
+            self._pollers = [p for p in self._pollers if p.is_alive()]
+            self._pollers.append(t)
+        t.start()
+
+    def _poll_run_completion(
+        self,
+        *,
+        row_id: Optional[int],
+        message_id: Optional[str],
+        run_id: str,
+        poll_url: str,
+        key_val: str,
+    ) -> None:
+        """
+        Hueco B: sondea poll_url en segundo plano hasta que el run termine,
+        capturando serverMsgID real, output.text completo y estado final del run.
+        """
+        poll_interval = _env_float("TEAMILY_MIRROR_POLL_INTERVAL", 2.0, minimum=0.01)
+        poll_timeout = _env_float("TEAMILY_MIRROR_POLL_TIMEOUT", 90.0, minimum=0.5)
+        req_timeout = _env_float("TEAMILY_MIRROR_TIMEOUT", 12.0, minimum=0.5)
+        deadline = time.time() + poll_timeout
+        headers = {
+            "Authorization": f"Bearer {key_val}",
+            "Accept": "application/json",
+            "X-MP-Mirror": "1",
+        }
+        ctx = ssl.create_default_context()
+
+        last_status: Optional[str] = "running"
+        last_server_msg_id: Optional[str] = None
+        last_output_text: Optional[str] = None
+        last_body: Optional[Any] = None
+        last_http: Optional[int] = None
+
+        while time.time() < deadline:
+            time.sleep(min(poll_interval, max(0.01, deadline - time.time())))
+            try:
+                p_req = urllib.request.Request(poll_url, headers=headers, method="GET")
+                with urllib.request.urlopen(p_req, timeout=min(req_timeout, 15.0), context=ctx) as p_resp:
+                    p_raw = p_resp.read()
+                    last_http = getattr(p_resp, "status", 200)
+                    p_parsed = self._parse_body_snippet(p_raw, limit=16384)
+            except urllib.error.HTTPError as he:
+                err_raw = b""
+                try:
+                    err_raw = he.read() or b""
+                except Exception:
+                    pass
+                err_parsed = self._parse_body_snippet(err_raw)
+                log.warning("[teamily_mirror] Error HTTP %s sondeando %s: %s", he.code, poll_url, err_parsed)
+                self._update_recorded_entry(
+                    row_id=row_id,
+                    message_id=message_id,
+                    run_id=run_id,
+                    run_status="poll_error",
+                    server_msg_id=last_server_msg_id,
+                    output_text=last_output_text,
+                    response_body=err_parsed if err_parsed else {"poll_error": f"HTTP {he.code}"},
+                    http_status=he.code,
+                )
+                return
+            except Exception as e:
+                log.warning("[teamily_mirror] Error sondeando %s: %s", poll_url, e)
+                self._update_recorded_entry(
+                    row_id=row_id,
+                    message_id=message_id,
+                    run_id=run_id,
+                    run_status="poll_error",
+                    server_msg_id=last_server_msg_id,
+                    output_text=last_output_text,
+                    response_body={"poll_error": _sanitize_value(f"{type(e).__name__}: {str(e)[:200]}")},
+                )
+                return
+
+            last_body = p_parsed
+            st = _extract_run_status(p_parsed)
+            if st:
+                last_status = st
+            smid = _extract_server_msg_id(p_parsed, run_id=run_id)
+            if smid:
+                last_server_msg_id = smid
+            otxt = _extract_output_text(p_parsed)
+            if otxt:
+                last_output_text = otxt
+
+            if (last_status in _TERMINAL_RUN_STATUSES) or (
+                last_output_text and last_server_msg_id and last_status not in _NON_TERMINAL_RUN_STATUSES
+            ):
+                self._update_recorded_entry(
+                    row_id=row_id,
+                    message_id=message_id,
+                    run_id=run_id,
+                    run_status=last_status or "completed",
+                    server_msg_id=last_server_msg_id,
+                    output_text=last_output_text,
+                    response_body=last_body,
+                    http_status=last_http,
+                )
+                return
+
+        self._update_recorded_entry(
+            row_id=row_id,
+            message_id=message_id,
+            run_id=run_id,
+            run_status=last_status if last_status in _TERMINAL_RUN_STATUSES else "timeout",
+            server_msg_id=last_server_msg_id,
+            output_text=last_output_text,
+            response_body=last_body,
+            http_status=last_http,
+        )
 
     @staticmethod
-    def _parse_body_snippet(raw_bytes: bytes, limit: int = 800) -> Any:
+    def _parse_body_snippet(raw_bytes: bytes, limit: int = 8000) -> Any:
         txt = (raw_bytes or b"").decode("utf-8", errors="replace").strip()
         if not txt:
             return ""
-        if len(txt) > limit:
-            txt = txt[:limit] + "...[truncado]"
         try:
-            return _sanitize_value(json.loads(txt))
+            parsed = json.loads(txt)
+            return _sanitize_value(parsed)
         except Exception:
+            if len(txt) > limit:
+                txt = txt[:limit] + "...[truncado]"
             return _sanitize_value(txt)
 
     def _send(self, item: Dict[str, Any]) -> None:
@@ -401,7 +1102,7 @@ class TeamilyMirrorService:
                 resp_raw = resp.read()
                 resp_code = getattr(resp, "status", 200)
                 resp_parsed = self._parse_body_snippet(resp_raw)
-                self._record_sanitized_entry(
+                row_id, recorded = self._record_sanitized_entry(
                     mode="live",
                     endpoint=url,
                     item=item,
@@ -412,6 +1113,20 @@ class TeamilyMirrorService:
                 with self._lock:
                     self._stats["sent"] += 1
                     self._stats["last_sent_at"] = datetime.now(timezone.utc).isoformat()
+
+                # Hueco B: si Teamily devuelve run_id en ejecución (HTTP 202 / running),
+                # sondear poll_url en segundo plano para capturar serverMsgID real y output.text final.
+                run_id = recorded.get("run_id")
+                run_status = str(recorded.get("run_status") or "").strip().lower()
+                poll_url = _extract_poll_url(resp_parsed, run_id=run_id)
+                if run_id and poll_url and (resp_code == 202 or run_status in _NON_TERMINAL_RUN_STATUSES):
+                    self._spawn_run_poller(
+                        row_id=row_id,
+                        message_id=item.get("message_id"),
+                        run_id=run_id,
+                        poll_url=poll_url,
+                        key_val=key_val,
+                    )
         except urllib.error.HTTPError as he:
             err_body_raw = b""
             try:
@@ -458,36 +1173,64 @@ class TeamilyMirrorService:
                 self._queue.task_done()
 
     def wait_drained(self, timeout: float = 3.0) -> None:
-        """Espera a que la cola se vacíe (útil en tests locales)."""
+        """Espera a que la cola y los sondeadores de poll_url terminen (útil en tests locales)."""
         deadline = time.time() + timeout
         while self._queue.unfinished_tasks > 0 and time.time() < deadline:
+            time.sleep(0.02)
+        while time.time() < deadline:
+            with self._lock:
+                alive = [t for t in self._pollers if t.is_alive()]
+                self._pollers = alive
+            if not alive:
+                break
             time.sleep(0.02)
 
     def health(self) -> Dict[str, Any]:
         cfg = get_mirror_config()
         with self._lock:
             stats_copy = dict(self._stats)
-        return {
+        out: Dict[str, Any] = {
             "status": "ok",
             "config": cfg,
             "queue_size": self._queue.qsize(),
             "worker_alive": bool(self._worker and self._worker.is_alive()),
             "stats": stats_copy,
         }
+        persisted_summary = _db_fetch_summary()
+        if persisted_summary is not None:
+            out["persisted"] = persisted_summary
+        return out
 
-    def get_last_payload(self) -> Dict[str, Any]:
-        """Devuelve el último payload sanitizado (sin cabeceras ni secretos) y el historial reciente."""
+    def get_last_payload(self, limit: int = 10) -> Dict[str, Any]:
+        """
+        Devuelve el último payload sanitizado (sin cabeceras ni secretos) y el historial reciente.
+        Lee desde teamily_mirror_log (persistido en BD, sobrevive reinicios de Render) y cae a memoria
+        únicamente si la BD no estuviera disponible.
+        """
         cfg = get_mirror_config()
+        lim = max(1, min(int(limit or 10), 100))
+        db_records = _db_fetch_recent_entries(limit=lim)
         with self._lock:
-            records = copy.deepcopy(list(self._last_records))
+            mem_records = copy.deepcopy(list(self._last_records))
             stats_copy = dict(self._stats)
+
+        if db_records is not None and (len(db_records) > 0 or len(mem_records) == 0):
+            records = db_records
+            source_used = "database"
+        else:
+            records = mem_records[-lim:]
+            source_used = "memory"
+
+        persisted_summary = _db_fetch_summary()
         return {
             "status": "ok",
             "enabled": cfg["enabled"],
             "dry_run": cfg["dry_run"],
+            "source": source_used,
             "count": len(records),
             "last": records[-1] if records else None,
             "recent": records,
+            "persisted": persisted_summary,
             "stats": {
                 "enqueued": stats_copy["enqueued"],
                 "dry_run": stats_copy["dry_run"],
@@ -661,14 +1404,26 @@ def teamily_mirror_health():
 
 
 @mirror_router.get("/api/v1/teamily/mirror/last")
-def teamily_mirror_last(request: Request, _staff=Depends(_require_mirror_staff)):
+def teamily_mirror_last(request: Request, limit: int = 10, _staff=Depends(_require_mirror_staff)):
     """
     Devuelve el último payload sanitizado registrado por el espejo (solo personal de staff autenticado).
+    Persiste en teamily_mirror_log y sobrevive reinicios de Render.
     - Sin cookie válida -> 401
     - Sesión de cliente (no staff) -> 403
     - Sesión de staff válida -> 200 con headers: "<omitidas por seguridad>" y cero secretos.
     """
-    return mirror_service.get_last_payload()
+    return mirror_service.get_last_payload(limit=limit)
+
+
+@mirror_router.get("/api/v1/teamily/mirror/history")
+def teamily_mirror_history(request: Request, limit: int = 25, _staff=Depends(_require_mirror_staff)):
+    """
+    Devuelve el histórico persistido en teamily_mirror_log (solo personal de staff autenticado).
+    - Sin cookie válida -> 401
+    - Sesión de cliente (no staff) -> 403
+    - Sesión de staff válida -> 200 con registros sanitizados (headers omitidas, cero secretos).
+    """
+    return mirror_service.get_last_payload(limit=limit)
 
 
 @mirror_router.post("/api/v1/teamily/mirror/turn")

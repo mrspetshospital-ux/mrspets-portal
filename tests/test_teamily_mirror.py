@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -11,6 +12,8 @@ from fastapi.testclient import TestClient
 
 from teamily_mirror import (
     TeamilyMirrorMiddleware,
+    TeamilyMirrorService,
+    configure_mirror_db_path_for_tests,
     configure_staff_auth,
     mirror_router,
     mirror_service,
@@ -29,12 +32,19 @@ class TestTeamilyMirror(unittest.TestCase):
                 "TEAMILY_MIRROR_GROUP_ID",
                 "TEAMILY_MIRROR_PATHS",
                 "TEAMILY_MIRROR_TIMEOUT",
+                "TEAMILY_MIRROR_POLL_INTERVAL",
+                "TEAMILY_MIRROR_POLL_TIMEOUT",
                 "TEAMILY_MIRROR_AGENT_ID",
                 "TEAMILY_MIRROR_RECIPIENT_ID",
                 "TEAMILY_SERVER_KEY",
                 "TEAMILY_MIRROR_SERVER_KEY",
             )
         }
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._test_db_path = os.path.join(self._tmpdir.name, "mirror_test.db")
+        configure_mirror_db_path_for_tests(self._test_db_path)
+        os.environ["TEAMILY_MIRROR_POLL_INTERVAL"] = "0.01"
+        os.environ["TEAMILY_MIRROR_POLL_TIMEOUT"] = "2.0"
         mirror_service.reset_for_tests()
 
         self.app = FastAPI()
@@ -71,6 +81,8 @@ class TestTeamilyMirror(unittest.TestCase):
                 os.environ[k] = v
         configure_staff_auth(None)
         mirror_service.reset_for_tests()
+        configure_mirror_db_path_for_tests(None)
+        self._tmpdir.cleanup()
 
     def test_01_disabled_by_default_zero_activity_and_no_hardcoded_group(self):
         os.environ.pop("TEAMILY_MIRROR_ENABLED", None)
@@ -369,6 +381,171 @@ class TestTeamilyMirror(unittest.TestCase):
         self.assertIn("Prueba Opcion A", body["input"])
         self.assertIn("Hola desde Leia.", body["input"])
         self.assertNotIn("user_id", body)
+
+    def test_10_hueco_a_db_persistence_survives_simulated_restart(self):
+        """Hueco A: persistencia en teamily_mirror_log y supervivencia tras reinicio del proceso."""
+        def _fake_require_staff(request: Request):
+            role = request.cookies.get("mrspets_session")
+            if not role:
+                raise HTTPException(401, "Sesión requerida.")
+            if role == "client_cookie":
+                raise HTTPException(403, "Solo personal autorizado.")
+            if role == "staff_cookie":
+                return {"tipo": "staff", "username": "margarette", "rol": "recepcion"}
+            raise HTTPException(401, "Sesión inválida.")
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "status": "completed",
+                    "serverMsgID": "srv_persist_001",
+                    "output": {"text": "Acuse inmediato en grupo Mirrow Avatar"},
+                }).encode("utf-8")
+
+        os.environ["TEAMILY_MIRROR_ENABLED"] = "1"
+        os.environ["TEAMILY_MIRROR_DRY_RUN"] = "0"
+        os.environ["TEAMILY_MIRROR_GROUP_ID"] = "1596849411"
+        os.environ["TEAMILY_SERVER_KEY"] = "tmly_sk_live_SECRET_PERSIST_CHECK"
+        configure_staff_auth(_fake_require_staff)
+
+        with patch("teamily_mirror.urllib.request.urlopen", return_value=_FakeResp()):
+            r = self.client.post("/api/v1/leia/chat", json={"message": "marca pandora", "message_id": "MSG-PERSIST-1"})
+            self.assertEqual(r.status_code, 200)
+            mirror_service.wait_drained()
+
+        # Simular reinicio completo del servicio (memoria a cero, BD intacta)
+        mirror_service.reset_for_tests(clear_db=False)
+        fresh_service = TeamilyMirrorService()
+        fresh_payload = fresh_service.get_last_payload()
+        self.assertEqual(fresh_payload["source"], "database")
+        self.assertEqual(fresh_payload["count"], 1)
+        self.assertEqual(fresh_payload["last"]["group_id"], "1596849411")
+        self.assertIn("marca pandora", fresh_payload["last"]["texto_sanitizado"])
+        self.assertEqual(fresh_payload["last"]["http_status"], 200)
+        self.assertEqual(fresh_payload["last"]["serverMsgID"], "srv_persist_001")
+        self.assertEqual(fresh_payload["last"]["output_text"], "Acuse inmediato en grupo Mirrow Avatar")
+        self.assertEqual(fresh_payload["last"]["headers"], "<omitidas por seguridad>")
+
+        # Verificar endpoints /last, /history y /health tras el reinicio simulado
+        self.assertEqual(self.client.get("/api/v1/teamily/mirror/history").status_code, 401)
+        self.assertEqual(
+            self.client.get("/api/v1/teamily/mirror/history", cookies={"mrspets_session": "client_cookie"}).status_code,
+            403,
+        )
+        r_last = self.client.get("/api/v1/teamily/mirror/last", cookies={"mrspets_session": "staff_cookie"})
+        self.assertEqual(r_last.status_code, 200)
+        b_last = r_last.json()
+        raw_last = json.dumps(b_last, ensure_ascii=False)
+        self.assertEqual(b_last["count"], 1)
+        self.assertEqual(b_last["source"], "database")
+        self.assertEqual(b_last["last"]["message_id"], "MSG-PERSIST-1")
+        self.assertIn("marca pandora", b_last["last"]["texto_sanitizado"])
+        self.assertNotIn("tmly_sk_live_SECRET_PERSIST_CHECK", raw_last)
+
+        r_hist = self.client.get("/api/v1/teamily/mirror/history?limit=5", cookies={"mrspets_session": "staff_cookie"})
+        self.assertEqual(r_hist.status_code, 200)
+        self.assertEqual(r_hist.json()["count"], 1)
+
+        r_health = self.client.get("/api/v1/teamily/mirror/health").json()
+        self.assertEqual(r_health["stats"]["sent"], 0)
+        self.assertEqual(r_health["persisted"]["total_records"], 1)
+        self.assertEqual(r_health["persisted"]["live_count"], 1)
+
+    def test_11_hueco_b_polls_run_url_and_persists_server_msg_id_and_output_text(self):
+        """Hueco B: tras HTTP 202 running, sondea poll_url y persiste serverMsgID + output.text + estado final."""
+        def _fake_require_staff(request: Request):
+            if request.cookies.get("mrspets_session") == "staff_cookie":
+                return {"tipo": "staff", "username": "margarette", "rol": "recepcion"}
+            raise HTTPException(401, "Sesión requerida.")
+
+        poll_calls = []
+
+        class _MockHttpResp:
+            def __init__(self, status: int, body: dict):
+                self.status = status
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return self._raw
+
+        def _fake_urlopen(req, timeout=None, context=None):
+            if req.get_method() == "POST":
+                return _MockHttpResp(202, {
+                    "run_id": "e417af2b-39a8-40e8-acd6-0906762799ee",
+                    "thread_id": "aabb9b2d-3136-4bde-bbdf-43ee867c79fc",
+                    "session_id": "5676be7b-168a-447f-8329-ba259cc28107",
+                    "status": "running",
+                    "poll_url": "https://teamily.ai/v1/runs/e417af2b-39a8-40e8-acd6-0906762799ee",
+                    "events_url": "https://teamily.ai/v1/runs/e417af2b-39a8-40e8-acd6-0906762799ee/events",
+                })
+            # GET poll_url
+            poll_calls.append(req.full_url)
+            if len(poll_calls) == 1:
+                return _MockHttpResp(200, {
+                    "run_id": "e417af2b-39a8-40e8-acd6-0906762799ee",
+                    "status": "running",
+                })
+            return _MockHttpResp(200, {
+                "run_id": "e417af2b-39a8-40e8-acd6-0906762799ee",
+                "status": "completed",
+                "serverMsgID": "srv_real_teamily_778899",
+                "output": {
+                    "text": "Constancia registrada en Mirrow Avatar: marca pandora recibida íntegra.",
+                },
+                "debug_token": "tmly_sk_live_SHOULD_BE_REDACTED",
+            })
+
+        os.environ["TEAMILY_MIRROR_ENABLED"] = "1"
+        os.environ["TEAMILY_MIRROR_DRY_RUN"] = "0"
+        os.environ["TEAMILY_MIRROR_GROUP_ID"] = "1596849411"
+        os.environ.pop("TEAMILY_MIRROR_ENDPOINT", None)
+        os.environ["TEAMILY_SERVER_KEY"] = "tmly_sk_live_SHOULD_BE_REDACTED"
+        configure_staff_auth(_fake_require_staff)
+
+        with patch("teamily_mirror.urllib.request.urlopen", side_effect=_fake_urlopen):
+            r = self.client.post("/api/v1/leia/chat", json={"message": "marca pandora", "message_id": "MSG-POLL-1"})
+            self.assertEqual(r.status_code, 200)
+            mirror_service.wait_drained(timeout=3.0)
+
+        self.assertEqual(len(poll_calls), 2)
+        self.assertEqual(poll_calls[0], "https://teamily.ai/v1/runs/e417af2b-39a8-40e8-acd6-0906762799ee")
+
+        # Verificar supervivencia en BD tras limpiar memoria
+        mirror_service.reset_for_tests(clear_db=False)
+        r_last = self.client.get("/api/v1/teamily/mirror/last", cookies={"mrspets_session": "staff_cookie"})
+        self.assertEqual(r_last.status_code, 200)
+        b = r_last.json()
+        raw = json.dumps(b, ensure_ascii=False)
+        last = b["last"]
+
+        self.assertEqual(b["count"], 1)
+        self.assertEqual(b["source"], "database")
+        self.assertEqual(last["group_id"], "1596849411")
+        self.assertEqual(last["run_id"], "e417af2b-39a8-40e8-acd6-0906762799ee")
+        self.assertEqual(last["server_msg_id"], "srv_real_teamily_778899")
+        self.assertEqual(last["serverMsgID"], "srv_real_teamily_778899")
+        self.assertEqual(last["run_status"], "completed")
+        self.assertEqual(
+            last["output_text"],
+            "Constancia registrada en Mirrow Avatar: marca pandora recibida íntegra.",
+        )
+        self.assertEqual(last["http_status"], 200)
+        self.assertEqual(last["headers"], "<omitidas por seguridad>")
+        self.assertNotIn("tmly_sk_live_SHOULD_BE_REDACTED", raw)
 
 
 if __name__ == "__main__":
