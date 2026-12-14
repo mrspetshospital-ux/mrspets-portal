@@ -4873,7 +4873,7 @@ async def approve_calendar_appointment_endpoint(code_or_id: str, request: Reques
                 (str(code_or_id), int(code_or_id))
             )
             c = db.q(
-                """SELECT c.*, m.nombre AS mascota_nombre, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
+                """SELECT c.*, m.nombre AS mascota_nombre, t.id AS tutor_id, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
                    FROM citas c
                    JOIN mascotas m ON m.id = c.mascota_id
                    JOIN tutores t ON t.id = m.tutor_id
@@ -4886,7 +4886,7 @@ async def approve_calendar_appointment_endpoint(code_or_id: str, request: Reques
                 (str(code_or_id),)
             )
             c = db.q(
-                """SELECT c.*, m.nombre AS mascota_nombre, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
+                """SELECT c.*, m.nombre AS mascota_nombre, t.id AS tutor_id, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
                    FROM citas c
                    JOIN mascotas m ON m.id = c.mascota_id
                    JOIN tutores t ON t.id = m.tutor_id
@@ -4899,26 +4899,48 @@ async def approve_calendar_appointment_endpoint(code_or_id: str, request: Reques
                     m_appt["estado"] = "confirmada"
                     m_appt["status"] = "Aprobado por Staff"
         gcal_direct = None
-        if c and calendar_engine:
+        if c:
             c_norm = _normalize_cita_vzla(c)
             appt_dict = {
                 "id": c_norm["codigo"],
                 "codigo": c_norm["codigo"],
+                "tutor_id": c.get("tutor_id"),
                 "pet": c_norm.get("mascota_nombre", "Mascota VIP"),
                 "tutor": c_norm.get("tutor_nombre", "Cliente VIP"),
                 "phone": c_norm.get("tutor_telefono", ""),
                 "area": c_norm.get("area", "grooming"),
                 "service": c_norm.get("notas", "Servicio"),
-                "date": c_norm.get("date") or calendar_engine.local_venezuela_date_iso(),
+                "date": c_norm.get("date") or (calendar_engine.local_venezuela_date_iso() if calendar_engine else ""),
                 "time": c_norm.get("time") or "10:00",
                 "estado": "confirmada",
                 "status": "Aprobado por Staff",
                 "account_email": TARGET_GCAL_ACCOUNT
             }
-            gcal_direct = calendar_engine.sync_appointment_to_google_calendar(appt_dict, event_type="appointment_approved")
-            if os.environ.get("MAKE_WEBHOOK_URL_LEIA"):
-                gcal_payload = calendar_engine.build_make_gcal_payload("appointment_approved", appt_dict)
-                calendar_engine.dispatch_to_make(gcal_payload)
+            # Publicar evento canónico RESERVATION_APPROVED con tutor_id para entrega en tiempo real al dispositivo del cliente
+            try:
+                _push_live_reservation_event(
+                    event_type="RESERVATION_APPROVED",
+                    payload={
+                        "id": appt_dict["codigo"],
+                        "codigo": appt_dict["codigo"],
+                        "tutor_id": appt_dict["tutor_id"],
+                        "pet": appt_dict["pet"],
+                        "tutor": appt_dict["tutor"],
+                        "phone": appt_dict["phone"],
+                        "area": appt_dict["area"],
+                        "service": appt_dict["service"],
+                        "date": appt_dict["date"],
+                        "time": appt_dict["time"],
+                    },
+                    source="server_approve",
+                )
+            except Exception:
+                pass
+            if calendar_engine:
+                gcal_direct = calendar_engine.sync_appointment_to_google_calendar(appt_dict, event_type="appointment_approved")
+                if os.environ.get("MAKE_WEBHOOK_URL_LEIA"):
+                    gcal_payload = calendar_engine.build_make_gcal_payload("appointment_approved", appt_dict)
+                    calendar_engine.dispatch_to_make(gcal_payload)
         return ok(status="approved", codigo=code_or_id, google_calendar=gcal_direct)
     except Exception as e:
         return ok(status="error", message=str(e))
@@ -5260,6 +5282,93 @@ def ical_feed_endpoint(request: Request):
 # =====================================================================
 _LIVE_RESERVATIONS_EVENTS = []
 _MAX_LIVE_EVENTS = 60
+_CLIENT_VISIBLE_LIVE_TYPES = {
+    "RESERVATION_APPROVED",
+    "RESERVATION_CANCELLED",
+    "RESERVATION_REJECTED",
+    "PAYMENT_CONFIRMED",
+    "PET_RECEIVED",
+    "PET_READY",
+    "PET_DELIVERED",
+    "STORE_ORDER_READY",
+    "HOTEL_PET_RECEIVED",
+    "HOTEL_PET_READY_HOME",
+    "HOTEL_PAYMENT_CONFIRMED",
+}
+
+
+def _norm_live_str(val: Any) -> str:
+    import unicodedata
+    raw = str(val or "").strip().lower()
+    raw = unicodedata.normalize("NFD", raw)
+    raw = "".join(ch for ch in raw if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _norm_live_phone(val: Any) -> str:
+    digits = re.sub(r"\D", "", str(val or ""))
+    return digits[-10:] if len(digits) >= 10 else digits
+
+
+def _push_live_reservation_event(
+    event_type: str,
+    payload: Dict[str, Any],
+    evt_id: Optional[str] = None,
+    source: str = "client_ui",
+) -> Dict[str, Any]:
+    """Inserta un evento en la cola en vivo deduplicando por (type, codigo/id/tutor+pet+date+time) en 15s."""
+    now_ts = time.time()
+    p = payload if isinstance(payload, dict) else {}
+    ref_code = str(p.get("codigo") or p.get("id") or "").strip().upper()
+    dedupe_sig = (
+        f"{event_type}|{ref_code}"
+        if ref_code
+        else f"{event_type}|{_norm_live_str(p.get('tutor') or p.get('owner'))}|{_norm_live_str(p.get('pet') or p.get('petName'))}|{p.get('date') or ''}|{p.get('time') or ''}"
+    )
+
+    for existing in reversed(_LIVE_RESERVATIONS_EVENTS):
+        if (now_ts - float(existing.get("timestamp") or 0)) <= 15.0 and existing.get("_dedupe_sig") == dedupe_sig:
+            # Enriquecer tutor_id / waUrl si el nuevo payload aporta campos faltantes
+            ex_p = existing.get("payload") or {}
+            for k in ("tutor_id", "codigo", "waUrl", "waPhone", "turnNumber"):
+                if p.get(k) and not ex_p.get(k):
+                    ex_p[k] = p[k]
+            existing["payload"] = ex_p
+            return existing
+
+    new_evt = {
+        "id": evt_id or f"EVT-{int(now_ts*1000)}-{secrets.token_hex(3)}",
+        "type": event_type,
+        "payload": dict(p),
+        "timestamp": now_ts,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source": source,
+        "_dedupe_sig": dedupe_sig,
+    }
+    _LIVE_RESERVATIONS_EVENTS.append(new_evt)
+    if len(_LIVE_RESERVATIONS_EVENTS) > _MAX_LIVE_EVENTS:
+        _LIVE_RESERVATIONS_EVENTS.pop(0)
+    return new_evt
+
+
+def _live_event_matches_client(evt: Dict[str, Any], tutor_id: Optional[int], tutor_name: str, tutor_phone: str) -> bool:
+    if evt.get("type") not in _CLIENT_VISIBLE_LIVE_TYPES:
+        return False
+    p = evt.get("payload") or {}
+    ev_tid = p.get("tutor_id") or p.get("tutorId")
+    if tutor_id and ev_tid and str(ev_tid).strip() == str(tutor_id).strip():
+        return True
+    ev_phone = _norm_live_phone(p.get("phone") or p.get("ownerPhone") or p.get("customerPhone") or p.get("waPhone"))
+    my_phone = _norm_live_phone(tutor_phone)
+    if my_phone and ev_phone and my_phone == ev_phone:
+        return True
+    ev_tutor = _norm_live_str(p.get("tutor") or p.get("ownerName") or p.get("owner") or p.get("customerName"))
+    my_tutor = _norm_live_str(tutor_name)
+    if my_tutor and ev_tutor:
+        if my_tutor == ev_tutor or my_tutor in ev_tutor or ev_tutor in my_tutor:
+            return True
+    return False
+
 
 @app.post("/api/v1/notificaciones/reservacion")
 async def broadcast_reservation_event_endpoint(request: Request):
@@ -5271,18 +5380,27 @@ async def broadcast_reservation_event_endpoint(request: Request):
     event_type = data.get("type", "RESERVATION_CREATED")
     payload = data.get("payload", {})
     evt_id = data.get("id") or f"EVT-{int(time.time()*1000)}-{secrets.token_hex(3)}"
+    channel = str(data.get("channel") or "").strip().lower()
+    notify_ui = data.get("notify_ui", True)
 
-    new_evt = {
-        "id": evt_id,
-        "type": event_type,
-        "payload": payload,
-        "timestamp": time.time(),
-        "created_at": datetime.now(timezone.utc).isoformat()
-    }
-
-    _LIVE_RESERVATIONS_EVENTS.append(new_evt)
-    if len(_LIVE_RESERVATIONS_EVENTS) > _MAX_LIVE_EVENTS:
-        _LIVE_RESERVATIONS_EVENTS.pop(0)
+    # Los despachos dedicados de WhatsApp NO se insertan en la cola de screen pops de UI
+    # (evita que una misma confirmación dispare 2 screen pops).
+    if notify_ui is False or channel == "whatsapp":
+        new_evt = {
+            "id": evt_id,
+            "type": event_type,
+            "payload": payload,
+            "timestamp": time.time(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "ui_queued": False,
+        }
+    else:
+        new_evt = _push_live_reservation_event(
+            event_type=event_type,
+            payload=payload if isinstance(payload, dict) else {},
+            evt_id=evt_id,
+            source=str(data.get("source") or "client_ui"),
+        )
 
     # Disparo asíncrono a Make.com Webhook para orquestación y trazabilidad multicanal
     try:
@@ -5304,14 +5422,50 @@ async def broadcast_reservation_event_endpoint(request: Request):
     except Exception as _err_make:
         pass
 
-    return ok(broadcasted=True, event=new_evt)
+    return ok(broadcasted=True, event={k: v for k, v in new_evt.items() if not k.startswith("_")})
 
 
 @app.get("/api/v1/notificaciones/recientes")
-def get_recent_reservation_notifications_endpoint(since: Optional[float] = Query(0.0)):
-    cutoff = since or (time.time() - 300)
-    events = [e for e in _LIVE_RESERVATIONS_EVENTS if e.get("timestamp", 0) > cutoff]
-    return ok(events=events, current_time=time.time())
+def get_recent_reservation_notifications_endpoint(request: Request, since: Optional[float] = Query(0.0)):
+    now_ts = time.time()
+    cutoff = float(since) if (since and float(since) > 0) else (now_ts - 45.0)
+    caller = _resolve_calendar_caller_role(request)
+    role = caller.get("role") or "anonymous"
+
+    if role == "anonymous":
+        return ok(events=[], current_time=now_ts, caller_role="anonymous")
+
+    raw_events = [e for e in _LIVE_RESERVATIONS_EVENTS if float(e.get("timestamp") or 0) > cutoff]
+
+    if role == "staff":
+        safe_events = [{k: v for k, v in e.items() if not k.startswith("_")} for e in raw_events]
+        return ok(events=safe_events, current_time=now_ts, caller_role="staff")
+
+    # Cliente autenticado: devolver ÚNICAMENTE sus propios eventos (aislamiento Zero-Trust)
+    u_cur = current_user(request) or {}
+    tutor_id = u_cur.get("id")
+    if not tutor_id and caller.get("subject_id"):
+        subj = str(caller["subject_id"]).replace("client_", "").strip()
+        if subj.isdigit():
+            tutor_id = int(subj)
+    tutor_name = str(u_cur.get("nombre") or "").strip()
+    tutor_phone = str(u_cur.get("telefono") or "").strip()
+    if tutor_id and (not tutor_name or not tutor_phone):
+        try:
+            t_row = db.q("SELECT nombre, telefono FROM tutores WHERE id=%s LIMIT 1", (int(tutor_id),), one=True)
+            if t_row:
+                tutor_name = tutor_name or str(t_row.get("nombre") or "").strip()
+                tutor_phone = tutor_phone or str(t_row.get("telefono") or "").strip()
+        except Exception:
+            pass
+
+    scoped = []
+    for e in raw_events:
+        if _live_event_matches_client(e, tutor_id, tutor_name, tutor_phone):
+            clean = {k: v for k, v in e.items() if not k.startswith("_")}
+            clean["_server_scoped"] = True
+            scoped.append(clean)
+    return ok(events=scoped, current_time=now_ts, caller_role="client")
 
 
 @app.post("/api/reservations/dispatch-notifications")

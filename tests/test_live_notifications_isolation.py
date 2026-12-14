@@ -1,0 +1,187 @@
+import os
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from fastapi.testclient import TestClient
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import db  # noqa: E402
+import server  # noqa: E402
+import sessionSecurity  # noqa: E402
+
+
+class TestLiveNotificationsRoleIsolation(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(server.app)
+        server._LIVE_RESERVATIONS_EVENTS.clear()
+        self.created_tutor_ids = []
+
+        self.sofia_id = db.execute(
+            """INSERT INTO tutores (nombre, telefono, telefono_norm, sector, activo)
+               VALUES (%s, %s, %s, %s, TRUE) RETURNING id""",
+            ("Sofía QA Notif", "+58 414-9988111", "584149988111", "El Milagro"),
+            returning=True,
+        )
+        self.created_tutor_ids.append(self.sofia_id)
+
+        self.carlos_id = db.execute(
+            """INSERT INTO tutores (nombre, telefono, telefono_norm, sector, activo)
+               VALUES (%s, %s, %s, %s, TRUE) RETURNING id""",
+            ("Carlos QA Notif", "+58 412-5559999", "584125559999", "Bella Vista"),
+            returning=True,
+        )
+        self.created_tutor_ids.append(self.carlos_id)
+
+        self.staff_jwt = sessionSecurity.create_avatar_jwt(subject_id="staff_dalybell", role="staff_admin")
+        self.sofia_jwt = sessionSecurity.create_avatar_jwt(subject_id=str(self.sofia_id), role="tutor")
+        self.carlos_jwt = sessionSecurity.create_avatar_jwt(subject_id=str(self.carlos_id), role="tutor")
+
+        # También probar cookie real de sesión de cliente (create_session -> mp_session)
+        self.sofia_session = sessionSecurity.create_session(
+            subject_id=str(self.sofia_id),
+            role="client",
+            auth_level="client_verified",
+            ip="127.0.0.1",
+        )
+        self.sofia_cookie = (
+            self.sofia_session.get("raw_token")
+            or self.sofia_session.get("token")
+            if isinstance(self.sofia_session, dict)
+            else None
+        )
+
+    def tearDown(self):
+        server._LIVE_RESERVATIONS_EVENTS.clear()
+        for tid in self.created_tutor_ids:
+            try:
+                db.execute("DELETE FROM tutores WHERE id=%s", (tid,))
+            except Exception:
+                pass
+
+    def test_01_whatsapp_dispatch_does_not_queue_duplicate_ui_event(self):
+        # 1. WhatsApp dispatch with notify_ui=False / channel='whatsapp' must NOT queue in UI list
+        r1 = self.client.post(
+            "/api/v1/notificaciones/reservacion",
+            json={
+                "type": "RESERVATION_APPROVED",
+                "channel": "whatsapp",
+                "notify_ui": False,
+                "payload": {
+                    "codigo": "PEND-RES-1215-777",
+                    "tutor": "Sofía QA Notif",
+                    "pet": "Luna",
+                    "phone": "+58 414-9988111",
+                },
+            },
+        )
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(len(server._LIVE_RESERVATIONS_EVENTS), 0)
+
+        # 2. Two UI broadcasts for the same codigo within 15s deduplicate to 1 event
+        r2 = self.client.post(
+            "/api/v1/notificaciones/reservacion",
+            json={
+                "id": "EVT-UI-1",
+                "type": "RESERVATION_APPROVED",
+                "payload": {
+                    "id": "PEND-RES-1215-777",
+                    "codigo": "PEND-RES-1215-777",
+                    "tutor_id": self.sofia_id,
+                    "tutor": "Sofía QA Notif",
+                    "pet": "Luna",
+                    "phone": "+58 414-9988111",
+                },
+            },
+        )
+        r3 = self.client.post(
+            "/api/v1/notificaciones/reservacion",
+            json={
+                "id": "EVT-UI-2",
+                "type": "RESERVATION_APPROVED",
+                "payload": {
+                    "id": "PEND-RES-1215-777",
+                    "codigo": "PEND-RES-1215-777",
+                    "tutor": "Sofía QA Notif",
+                    "pet": "Luna",
+                },
+            },
+        )
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r3.status_code, 200)
+        self.assertEqual(len(server._LIVE_RESERVATIONS_EVENTS), 1)
+
+    def test_02_recent_notifications_scoped_by_role_and_client(self):
+        # Emit RESERVATION_CREATED (staff-only) and RESERVATION_APPROVED (Sofia)
+        server._push_live_reservation_event(
+            "RESERVATION_CREATED",
+            {"codigo": "PEND-RES-1215-888", "tutor": "Sofía QA Notif", "pet": "Luna"},
+        )
+        server._push_live_reservation_event(
+            "RESERVATION_APPROVED",
+            {
+                "id": "PEND-RES-1215-888",
+                "codigo": "PEND-RES-1215-888",
+                "tutor_id": self.sofia_id,
+                "tutor": "Sofía QA Notif",
+                "pet": "Luna",
+                "phone": "+58 414-9988111",
+            },
+        )
+
+        # Anónimo: 0 eventos (cero fuga de PII)
+        r_anon = self.client.get("/api/v1/notificaciones/recientes?since=0")
+        self.assertEqual(r_anon.status_code, 200)
+        d_anon = r_anon.json()
+        self.assertEqual(d_anon.get("caller_role"), "anonymous")
+        self.assertEqual(len(d_anon.get("events") or []), 0)
+
+        # Sofía (cliente dueño, vía Bearer JWT): recibe SOLO RESERVATION_APPROVED (con _server_scoped=True)
+        r_sofia = self.client.get(
+            "/api/v1/notificaciones/recientes?since=0",
+            headers={"Authorization": f"Bearer {self.sofia_jwt}"},
+        )
+        self.assertEqual(r_sofia.status_code, 200)
+        d_sofia = r_sofia.json()
+        self.assertEqual(d_sofia.get("caller_role"), "client")
+        evs_sofia = d_sofia.get("events") or []
+        self.assertEqual(len(evs_sofia), 1)
+        self.assertEqual(evs_sofia[0]["type"], "RESERVATION_APPROVED")
+        self.assertTrue(evs_sofia[0].get("_server_scoped"))
+
+        # Sofía (cliente dueño, vía cookie real mp_session del navegador): igual recibe su confirmación
+        if self.sofia_cookie:
+            c_sofia = TestClient(server.app)
+            c_sofia.cookies.set("mp_session", self.sofia_cookie)
+            r_sofia_ck = c_sofia.get("/api/v1/notificaciones/recientes?since=0")
+            self.assertEqual(r_sofia_ck.status_code, 200)
+            d_sofia_ck = r_sofia_ck.json()
+            self.assertEqual(d_sofia_ck.get("caller_role"), "client")
+            self.assertEqual(len(d_sofia_ck.get("events") or []), 1)
+            self.assertEqual(d_sofia_ck["events"][0]["type"], "RESERVATION_APPROVED")
+
+        # Carlos (otro cliente): 0 eventos (aislamiento estricto)
+        r_carlos = self.client.get(
+            "/api/v1/notificaciones/recientes?since=0",
+            headers={"Authorization": f"Bearer {self.carlos_jwt}"},
+        )
+        self.assertEqual(r_carlos.status_code, 200)
+        d_carlos = r_carlos.json()
+        self.assertEqual(d_carlos.get("caller_role"), "client")
+        self.assertEqual(len(d_carlos.get("events") or []), 0)
+
+        # Dalybell (staff): recibe ambos eventos (sin duplicados)
+        r_staff = self.client.get(
+            "/api/v1/notificaciones/recientes?since=0",
+            headers={"Authorization": f"Bearer {self.staff_jwt}"},
+        )
+        self.assertEqual(r_staff.status_code, 200)
+        d_staff = r_staff.json()
+        self.assertEqual(d_staff.get("caller_role"), "staff")
+        self.assertEqual(len(d_staff.get("events") or []), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

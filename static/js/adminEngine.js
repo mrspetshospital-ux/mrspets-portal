@@ -3381,7 +3381,9 @@ class AdminEngine {
     // 🎉 DISPARAR ALERTA EN VIVO DE CELEBRACIÓN AL CLIENTE: "¡Felicitaciones! Su reserva ha sido confirmada"
     if (window.liveNotificationEngine && typeof window.liveNotificationEngine.notifyReservationApproved === 'function') {
       window.liveNotificationEngine.notifyReservationApproved({
-        id: appt.id,
+        id: appt.codigo || appt.id,
+        codigo: appt.codigo || appt.id,
+        tutor_id: appt.tutor_id || appt.tutorId || null,
         pet: appt.pet || (existingPatient ? (existingPatient.name || existingPatient.petName) : 'Mascota VIP'),
         tutor: appt.tutor || (existingPatient ? (existingPatient.owner || existingPatient.ownerName) : 'Tutor VIP'),
         phone: appt.phone || appt.ownerPhone || (existingPatient ? (existingPatient.ownerPhone || existingPatient.phone) : null),

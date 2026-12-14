@@ -20,9 +20,12 @@
       this.channelName = 'mrspets_live_reservation_channel';
       this.storageKey = 'mrspets_live_reservation_event';
       this.processedEvents = new Set();
+      this.recentLogicalKeys = new Map();
       this.channel = null;
       this.pollInterval = null;
-      this.lastPollTimestamp = Date.now() / 1000 - 30; // Últimos 30 segundos
+      // 0 = el servidor usa su propio reloj (now - 45s) y sincroniza current_time
+      // evitando perder eventos por desfase horario entre el celular y Render.
+      this.lastPollTimestamp = 0;
       this.activeBanners = new Map();
       this.audioContext = null;
       this.defaultPhone = '+584146799510';
@@ -64,14 +67,17 @@
 
     startBackendPolling() {
       if (this.pollInterval) clearInterval(this.pollInterval);
+      // Primera lectura inmediata + sondeo cada 4 s para entrega ágil en móvil
+      this.fetchBackendNotifications();
       this.pollInterval = setInterval(() => {
         this.fetchBackendNotifications();
-      }, 5000);
+      }, 4000);
     }
 
     async fetchBackendNotifications() {
       try {
-        const res = await fetch(`/api/v1/notificaciones/recientes?since=${this.lastPollTimestamp}`, {
+        const res = await fetch(`/api/v1/notificaciones/recientes?since=${encodeURIComponent(this.lastPollTimestamp)}`, {
+          credentials: 'same-origin',
           headers: { 'Accept': 'application/json' }
         });
         if (res.ok) {
@@ -115,6 +121,7 @@
       try {
         fetch('/api/v1/notificaciones/reservacion', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(eventObj)
         }).catch(() => {});
@@ -129,7 +136,7 @@
     /**
      * Envía y registra la notificación de WhatsApp para el cliente:
      * - Dispara al simulador de WhatsApp en pantalla
-     * - Dispara al webhook de Make.com mediante el backend
+     * - Dispara al webhook de Make.com mediante el backend (notify_ui: false para NO duplicar screen pops)
      * - Genera el link directo wa.me para interacción inmediata
      */
     sendWhatsAppNotification({ phone, tutor, pet, message, eventType }) {
@@ -148,14 +155,16 @@
         } catch(e) {}
       }
 
-      // 2. Despachar al backend para envío automatizado por Make.com
+      // 2. Despachar al backend para envío automatizado por Make.com sin encolar segundo screen pop en UI
       try {
         fetch('/api/v1/notificaciones/reservacion', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             type: eventType || 'WHATSAPP_NOTIFICATION',
             channel: 'whatsapp',
+            notify_ui: false,
             payload: {
               phone: cleanPhone,
               tutor: tutor || 'Cliente VIP',
@@ -408,6 +417,32 @@
     // EVALUACIÓN Y DESPLIEGUE VISUAL EN PANTALLA
     // ==========================================
 
+    _buildLogicalDedupeKey(eventObj) {
+      const type = String((eventObj && eventObj.type) || '').toUpperCase();
+      const p = (eventObj && eventObj.payload) || {};
+      const code = String(p.codigo || p.id || '').trim().toUpperCase();
+      if (code) return `${type}|${code}`;
+      const tutor = String(p.tutor || p.ownerName || p.owner || p.customerName || '').trim().toLowerCase();
+      const pet = String(p.pet || p.petName || p.name || '').trim().toLowerCase();
+      return `${type}|${tutor}|${pet}|${p.date || ''}|${p.time || ''}`;
+    }
+
+    _isDuplicateLogicalEvent(eventObj) {
+      const key = this._buildLogicalDedupeKey(eventObj);
+      const now = Date.now();
+      const prevTs = this.recentLogicalKeys.get(key);
+      if (prevTs && (now - prevTs) < 30000) {
+        return true;
+      }
+      this.recentLogicalKeys.set(key, now);
+      if (this.recentLogicalKeys.size > 150) {
+        for (const [k, ts] of this.recentLogicalKeys.entries()) {
+          if ((now - ts) >= 30000) this.recentLogicalKeys.delete(k);
+        }
+      }
+      return false;
+    }
+
     handleIncomingEvent(eventObj) {
       if (!eventObj || !eventObj.id || this.processedEvents.has(eventObj.id)) {
         return;
@@ -423,41 +458,61 @@
     }
 
     evaluateForLocalView(eventObj) {
+      if (!eventObj || !eventObj.type) return;
+      if (this._isDuplicateLogicalEvent(eventObj)) return;
+
       const isStaff = this.isCurrentUserStaff();
       const type = eventObj.type;
       const data = eventObj.payload || {};
 
       // AISLAMIENTO MULTI-TENANT: En vista cliente, filtrar estrictamente eventos ajenos
       if (!isStaff) {
-        let clientTutor = '';
-        let clientPetId = '';
-        if (window.petStatusEngine && typeof window.petStatusEngine.getActiveCustomerInfo === 'function') {
-          const info = window.petStatusEngine.getActiveCustomerInfo();
-          clientTutor = info.activeCustomerName;
-          clientPetId = info.activePetId;
-        } else if (window.authEngine) {
-          clientTutor = window.authEngine.userName ? window.authEngine.userName.split('(')[0].trim() : '';
-          clientPetId = window.authEngine.currentVipPetId;
-        }
+        // Si el evento ya vino filtrado y autorizado por el servidor para esta sesión de cliente, confiar en él
+        if (!eventObj._server_scoped) {
+          let clientTutor = '';
+          let clientPetId = '';
+          let clientPhone = '';
+          if (window.authEngine && window.authEngine.userRole === 'client') {
+            clientTutor = window.authEngine.userName ? window.authEngine.userName.split('(')[0].trim() : '';
+            clientPetId = window.authEngine.currentVipPetId || '';
+            clientPhone = window.authEngine.currentUserPhone || '';
+          }
+          if (!clientTutor && window.petStatusEngine && typeof window.petStatusEngine.getActiveCustomerInfo === 'function') {
+            const info = window.petStatusEngine.getActiveCustomerInfo();
+            clientTutor = info.activeCustomerName || '';
+            clientPetId = clientPetId || info.activePetId || '';
+            clientPhone = clientPhone || info.activeCustomerPhone || '';
+          }
 
-        const eventPetId = data.id || data.petId;
-        const eventTutor = data.ownerName || data.owner || data.tutor || data.customerName || '';
+          const norm = (s) => String(s || '')
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const normPhone = (s) => {
+            const d = String(s || '').replace(/\D/g, '');
+            return d.length >= 10 ? d.slice(-10) : d;
+          };
 
-        // Solo permitir si coincide el ID de mascota o hay coincidencia con el cliente activo
-        let isMatch = false;
-        if (clientPetId && eventPetId && String(clientPetId).trim() === String(eventPetId).trim()) {
-          isMatch = true;
-        } else if (window.petStatusEngine && typeof window.petStatusEngine.isClientMatch === 'function' && clientTutor) {
-          isMatch = window.petStatusEngine.isClientMatch(data, clientTutor, '', clientPetId);
-        } else if (clientTutor && eventTutor) {
-          const normA = clientTutor.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
-          const normB = eventTutor.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
-          isMatch = normA.includes(normB) || normB.includes(normA);
-        }
+          const eventPetId = data.petId || data.id || '';
+          const eventTutor = data.tutor || data.ownerName || data.owner || data.customerName || '';
+          const eventPhone = data.phone || data.ownerPhone || data.customerPhone || data.waPhone || '';
 
-        // Si el evento pertenece a otro cliente y esta pantalla es de un cliente específico, suprimir
-        if (!isMatch && (clientPetId || clientTutor)) {
-          return;
+          let isMatch = false;
+          if (clientPetId && eventPetId && String(clientPetId).trim() === String(eventPetId).trim()) {
+            isMatch = true;
+          } else if (normPhone(clientPhone) && normPhone(eventPhone) && normPhone(clientPhone) === normPhone(eventPhone)) {
+            isMatch = true;
+          } else if (norm(clientTutor) && norm(eventTutor)) {
+            const a = norm(clientTutor);
+            const b = norm(eventTutor);
+            isMatch = a === b || a.includes(b) || b.includes(a);
+          }
+
+          if (!isMatch) {
+            return;
+          }
         }
       }
 
@@ -469,49 +524,129 @@
           }
           break;
         case 'RESERVATION_APPROVED':
-          this.showClientConfirmedBanner(data, eventObj.id);
-          this.playChime('celebration');
+          // SEPARACIÓN ESTRICTA POR ROL:
+          // - Staff administrativo ve UN SOLO banner operativo de confirmación de aprobación.
+          // - Cliente (en su teléfono/navegador) ve el screen pop de celebración "¡Felicitaciones! Su reserva ha sido confirmada".
+          if (isStaff) {
+            this.showStaffApprovalConfirmationBanner(data, eventObj.id);
+            this.playChime('staff');
+          } else {
+            this.showClientConfirmedBanner(data, eventObj.id);
+            this.playChime('celebration');
+          }
           break;
         case 'RESERVATION_CANCELLED':
         case 'RESERVATION_REJECTED':
-          this.showClientCancelledBanner(data, eventObj.id);
-          this.playChime('warning');
+          if (!isStaff) {
+            this.showClientCancelledBanner(data, eventObj.id);
+            this.playChime('warning');
+          }
           break;
         case 'PAYMENT_CONFIRMED':
-          this.showPaymentConfirmedBanner(data, eventObj.id);
-          this.playChime('payment');
+          if (!isStaff) {
+            this.showPaymentConfirmedBanner(data, eventObj.id);
+            this.playChime('payment');
+          }
           break;
         case 'PET_RECEIVED':
-          this.showPetReceivedBanner(data, eventObj.id);
-          this.playChime('staff');
+          if (!isStaff) {
+            this.showPetReceivedBanner(data, eventObj.id);
+            this.playChime('staff');
+          }
           break;
         case 'PET_READY':
-          this.showPetReadyBanner(data, eventObj.id);
-          this.playChime('celebration');
+          if (!isStaff) {
+            this.showPetReadyBanner(data, eventObj.id);
+            this.playChime('celebration');
+          }
           break;
         case 'PET_DELIVERED':
-          this.showPetDeliveredBanner(data, eventObj.id);
-          this.playChime('celebration');
+          if (!isStaff) {
+            this.showPetDeliveredBanner(data, eventObj.id);
+            this.playChime('celebration');
+          }
           break;
         case 'STORE_ORDER_READY':
-          this.showStoreOrderReadyBanner(data, eventObj.id);
-          this.playChime('celebration');
+          if (!isStaff) {
+            this.showStoreOrderReadyBanner(data, eventObj.id);
+            this.playChime('celebration');
+          }
           break;
         case 'HOTEL_PET_RECEIVED':
-          this.showHotelPetReceivedBanner(data, eventObj.id);
-          this.playChime('hotel');
+          if (!isStaff) {
+            this.showHotelPetReceivedBanner(data, eventObj.id);
+            this.playChime('hotel');
+          }
           break;
         case 'HOTEL_PET_READY_HOME':
-          this.showHotelPetReadyHomeBanner(data, eventObj.id);
-          this.playChime('celebration');
+          if (!isStaff) {
+            this.showHotelPetReadyHomeBanner(data, eventObj.id);
+            this.playChime('celebration');
+          }
           break;
         case 'HOTEL_PAYMENT_CONFIRMED':
-          this.showHotelPaymentConfirmedBanner(data, eventObj.id);
-          this.playChime('payment');
+          if (!isStaff) {
+            this.showHotelPaymentConfirmedBanner(data, eventObj.id);
+            this.playChime('payment');
+          }
           break;
         default:
           break;
       }
+    }
+
+    /**
+     * 1B. BANNER ADMINISTRATIVO (Solo Staff): Confirmación de Aprobación + Envío al Cliente
+     */
+    showStaffApprovalConfirmationBanner(data, eventId) {
+      const bannerId = `banner-staff-approved-${eventId || Date.now()}`;
+      if (document.getElementById(bannerId)) return;
+
+      const pet = data.pet || data.petName || 'Consentido VIP';
+      const tutor = data.tutor || data.owner || 'Tutor Registrado';
+      const area = (data.area || 'Grooming').toUpperCase();
+      const date = data.date || 'Fecha confirmada';
+      const time = data.time || 'Horario confirmado';
+      const codigo = data.codigo || data.id || '';
+      const waUrl = data.waUrl || '';
+
+      const banner = this.createBaseBanner(bannerId, '#38BDF8', 'linear-gradient(135deg, #0F172A 0%, #1E293B 100%)', 'rgba(56,189,248,0.35)');
+
+      banner.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:10px;">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <div style="width:40px; height:40px; border-radius:50%; background:linear-gradient(135deg, #0284C7, #10B981); display:flex; align-items:center; justify-content:center; font-size:1.3rem; box-shadow:0 0 12px rgba(56,189,248,0.45);">
+              ✅
+            </div>
+            <div>
+              <div style="font-weight:900; font-size:0.98rem; color:#7DD3FC;">
+                Reservación Confirmada · Panel Staff
+              </div>
+              <div style="font-size:0.74rem; color:#94A3B8; font-weight:700;">
+                Notificación enviada en vivo al perfil de ${tutor}
+              </div>
+            </div>
+          </div>
+          <button type="button" onclick="liveNotify.dismiss('${bannerId}')" style="background:none; border:none; color:#94A3B8; font-size:1.2rem; cursor:pointer; padding:2px 6px;">✕</button>
+        </div>
+
+        <div style="background:rgba(255,255,255,0.06); border-radius:12px; padding:12px; margin-bottom:12px; border:1px solid rgba(56,189,248,0.25); font-size:0.84rem; line-height:1.45;">
+          ${codigo ? `<div style="margin-bottom:4px;">🎫 <strong style="color:#FFFFFF;">Código:</strong> <span style="color:#38BDF8; font-weight:800;">${codigo}</span></div>` : ''}
+          <div style="margin-bottom:4px;">🐾 <strong style="color:#FFFFFF;">Consentido:</strong> <span style="color:#FDE047; font-weight:800;">${pet}</span> · 👤 ${tutor}</div>
+          <div>📅 <strong style="color:#FFFFFF;">Agenda (${area}):</strong> <span style="color:#34D399; font-weight:800;">${date} • ${time}</span></div>
+        </div>
+
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button type="button" onclick="liveNotify.dismiss('${bannerId}')" style="flex:1; background:rgba(255,255,255,0.12); color:#FFFFFF; font-weight:800; border:1px solid rgba(255,255,255,0.2); border-radius:10px; padding:8px 12px; font-size:0.8rem; cursor:pointer;">
+            Entendido
+          </button>
+          ${waUrl ? `<a href="${waUrl}" target="_blank" style="flex:1; background:#25D366; color:#FFFFFF; font-weight:900; border-radius:10px; padding:8px 12px; font-size:0.8rem; text-decoration:none; display:flex; align-items:center; justify-content:center; gap:4px;">💬 Abrir WhatsApp</a>` : ''}
+        </div>
+      `;
+
+      document.body.appendChild(banner);
+      this.activeBanners.set(bannerId, banner);
+      setTimeout(() => this.dismiss(bannerId), 15000);
     }
 
     isCurrentUserStaff() {
