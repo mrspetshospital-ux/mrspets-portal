@@ -2859,9 +2859,20 @@ class AdminEngine {
     const cNorm = norm(currentCustomer);
 
     // 1. Fuente autoritativa desde PostgreSQL (/api/v1/calendario/eventos con cookie del cliente)
+    const isVisibleForClient = (a) => {
+      if (!a) return false;
+      const codeU = String(a.codigo || a.id || '').toUpperCase();
+      if (codeU.startsWith('AUDIT-')) return false;
+      const estLow = String(a.estado || '').toLowerCase();
+      const stepVal = Number(a.step_index != null ? a.step_index : (a.stepIndex != null ? a.stepIndex : 0));
+      // Regla operativa: si la cita fue cancelada, desaparece de Mis Reservaciones A MENOS que la mascota ya haya sido recibida (step >= 1)
+      if (estLow === 'cancelada' && stepVal < 1) return false;
+      return true;
+    };
+
     let rawList = [];
     if (Array.isArray(this.clientServerAppointments)) {
-      rawList = this.clientServerAppointments.filter(a => a && !String(a.codigo || a.id || '').toUpperCase().startsWith('AUDIT-'));
+      rawList = this.clientServerAppointments.filter(isVisibleForClient);
     } else {
       // Respaldo defensivo SOLO filtrado estrictamente por el cliente activo (NUNCA hardcodeando Dalybell ni terceros)
       const combined = [
@@ -2870,9 +2881,7 @@ class AdminEngine {
       ];
       if (cNorm && cNorm !== 'visitante vip') {
         rawList = combined.filter(a => {
-          if (!a) return false;
-          const codeU = String(a.codigo || a.id || '').toUpperCase();
-          if (codeU.startsWith('AUDIT-')) return false;
+          if (!isVisibleForClient(a)) return false;
           const tNorm = norm(a.tutor || a.ownerName || a.owner || '');
           return tNorm && (tNorm === cNorm || tNorm.includes(cNorm) || cNorm.includes(tNorm));
         });
@@ -2902,7 +2911,8 @@ class AdminEngine {
     const pendingCount = reservations.length - confirmedCount;
 
     const rowsHtml = reservations.slice(0, 8).map(r => {
-      const isApproved = String(r.estado || '').toLowerCase() === 'confirmada' || String(r.status || '').toLowerCase().includes('aprobado');
+      const isReceived = Number(r.step_index != null ? r.step_index : (r.stepIndex != null ? r.stepIndex : 0)) >= 1;
+      const isApproved = isReceived || String(r.estado || '').toLowerCase() === 'confirmada' || String(r.status || '').toLowerCase().includes('aprobado');
       const areaKey = String(r.area || 'grooming').toLowerCase();
       const areaLabel = areaKey === 'clinica' ? '🩺 Clínica Veterinaria' : (areaKey === 'hotel' ? '🏨 Hotel 5★' : '✂️ Grooming & Spa');
       const code = r.codigo || r.id || 'RES';
@@ -2910,8 +2920,8 @@ class AdminEngine {
       const serviceName = String(r.service || r.notas || `Servicio ${areaKey}`).split('•')[0].trim();
       const dateVal = r.date || 'Fecha pautada';
       const timeVal = r.time || '';
-      const badgeBg = isApproved ? '#10B981' : '#F59E0B';
-      const badgeText = isApproved ? '✅ Confirmada' : '⏳ Pendiente';
+      const badgeBg = isReceived ? '#0284C7' : (isApproved ? '#10B981' : '#F59E0B');
+      const badgeText = isReceived ? '🐾 Mascota Recibida' : (isApproved ? '✅ Confirmada' : '⏳ Pendiente');
 
       return `
         <div style="background:rgba(255,255,255,0.06); border:1px solid ${isApproved ? 'rgba(16,185,129,0.45)' : 'rgba(245,158,11,0.45)'}; border-radius:14px; padding:12px 14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
@@ -4471,6 +4481,7 @@ class AdminEngine {
                 phone: c.tutor_telefono || c.phone || '+58 414-6799510',
                 service: c.notas || c.service || `Servicio ${c.area}`,
                 estado: c.estado || 'pendiente',
+                step_index: Number(c.step_index != null ? c.step_index : (c.stepIndex != null ? c.stepIndex : 0)),
                 status: c.estado === 'confirmada' ? 'Aprobado por IA / Staff' : (c.status || 'Pendiente por Aprobación Staff'),
                 gcal_url: c.gcal_url || ''
               };
@@ -4499,18 +4510,39 @@ class AdminEngine {
         this.deduplicatePendingAppointments();
         this.saveReservationsToStorage();
 
-        // 2. Combinar Citas Confirmadas para el Cronograma y Agenda (actualizando hora/fecha desde servidor para auto-corregir caché UTC previa)
-        const liveBooked = serverAppts.filter(c => c.estado === 'confirmada' || (c.status && c.status.toLowerCase().includes('aprobado')));
-        const merged = Array.isArray(this.bookedAppointments) ? [...this.bookedAppointments] : [];
-        for (const sa of (liveBooked.length > 0 ? liveBooked : serverAppts)) {
-          const idx = merged.findIndex(m => m.id === sa.id || (m.codigo && m.codigo === sa.codigo));
-          if (idx >= 0) {
-            merged[idx] = { ...merged[idx], ...sa };
-          } else if (!merged.some(m => m.pet === sa.pet && m.date === sa.date && m.time === sa.time)) {
-            merged.push(sa);
+        // 2. Sincronizar Citas Confirmadas desde PostgreSQL (en staff reemplaza autoritativamente para reflejar cancelaciones reales)
+        const liveBooked = serverAppts.filter(
+          c => String(c.estado || '').toLowerCase() !== 'cancelada' &&
+               (c.estado === 'confirmada' || (c.status && c.status.toLowerCase().includes('aprobado')))
+        );
+        if (data.caller_role === 'staff') {
+          this.bookedAppointments = [...liveBooked];
+          // Purgar tarjetas APPT-* de citas ya canceladas/eliminadas en BD (salvo si la mascota ya fue recibida, stepIndex >= 1)
+          const activeCodeSet = new Set(liveBooked.map(sa => String(sa.codigo || sa.id || '').trim()));
+          const keepIfActiveOrReceived = (p) => {
+            if (!p || !String(p.id || '').startsWith('APPT-')) return true;
+            const code = String(p.codigo || String(p.id).slice(5)).trim();
+            if (activeCodeSet.has(code)) return true;
+            return Number(p.stepIndex || 0) >= 1;
+          };
+          if (Array.isArray(this.patientsStatus)) {
+            this.patientsStatus = this.patientsStatus.filter(keepIfActiveOrReceived);
           }
+          if (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) {
+            window.petStatusEngine.pets = window.petStatusEngine.pets.filter(keepIfActiveOrReceived);
+          }
+        } else {
+          const merged = Array.isArray(this.bookedAppointments) ? [...this.bookedAppointments] : [];
+          for (const sa of (liveBooked.length > 0 ? liveBooked : serverAppts)) {
+            const idx = merged.findIndex(m => m.id === sa.id || (m.codigo && m.codigo === sa.codigo));
+            if (idx >= 0) {
+              merged[idx] = { ...merged[idx], ...sa };
+            } else if (!merged.some(m => m.pet === sa.pet && m.date === sa.date && m.time === sa.time)) {
+              merged.push(sa);
+            }
+          }
+          this.bookedAppointments = merged;
         }
-        this.bookedAppointments = merged;
         this.saveBookedAppointmentsToStorage();
 
         if (Array.isArray(data.bloqueos)) {
@@ -4939,18 +4971,73 @@ class AdminEngine {
       app.showToast('⚠️ Permiso denegado: Estás en Modo Solo Lectura.', 'error');
       return;
     }
-    const cancelledAppt = this.bookedAppointments.find(a => a.id === aptId);
-    this.bookedAppointments = this.bookedAppointments.filter(a => a.id !== aptId);
+    const cancelledAppt = this.bookedAppointments.find(a => a && (a.id === aptId || a.codigo === aptId));
+    const code = String((cancelledAppt && (cancelledAppt.codigo || cancelledAppt.id)) || aptId || '').trim();
+    const cardId = `APPT-${code}`;
+
+    // Verificar si la mascota ya fue recibida en instalaciones (stepIndex >= 1)
+    const statusCard = (
+      (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)
+        ? window.petStatusEngine.pets.find(p => p && (p.id === cardId || p.codigo === code))
+        : null)
+      || (Array.isArray(this.patientsStatus)
+        ? this.patientsStatus.find(p => p && (p.id === cardId || p.codigo === code))
+        : null)
+    );
+    const cardStep = Number((statusCard && statusCard.stepIndex) || (cancelledAppt && cancelledAppt.step_index) || 0);
+    const isPetReceived = cardStep >= 1;
+
+    // 1. Retirar del calendario del staff
+    this.bookedAppointments = this.bookedAppointments.filter(a => a && a.id !== aptId && a.codigo !== code);
+    this.pendingAppointments = (this.pendingAppointments || []).filter(p => p && p.id !== aptId && p.codigo !== code);
+    this.saveBookedAppointmentsToStorage();
     this.saveReservationsToStorage();
+
+    // Si la mascota NO ha sido recibida aún, retirarla también del tablero de Estatus
+    if (!isPetReceived && code) {
+      if (Array.isArray(this.patientsStatus)) {
+        this.patientsStatus = this.patientsStatus.filter(p => p && p.id !== cardId && p.codigo !== code);
+        this.savePatientsToStorage();
+      }
+      if (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) {
+        window.petStatusEngine.pets = window.petStatusEngine.pets.filter(p => p && p.id !== cardId && p.codigo !== code);
+        if (typeof window.petStatusEngine.savePetsToStorage === 'function') {
+          window.petStatusEngine.savePetsToStorage();
+        }
+      }
+    }
+
+    // 2. Persistir cancelación real en PostgreSQL + Google Calendar + evento al cliente
+    if (code) {
+      fetch(`/api/v1/calendario/citas/${encodeURIComponent(code)}/cancelar`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ received: isPetReceived })
+      }).then(r => r.ok ? r.json() : null).then(resData => {
+        if (resData && resData.kept_in_client_reservations) {
+          app.showToast('🐾 Cita liberada en calendario. Se conserva en Mis Reservaciones del cliente porque la mascota ya fue recibida.', 'info');
+        }
+      }).catch(err => console.warn('[Cancel Calendar API Warning]', err));
+    }
+
     this.refreshAllOperationalViews();
+    if (window.petStatusEngine && typeof window.petStatusEngine.render === 'function') {
+      window.petStatusEngine.render();
+    }
     if (document.getElementById('modal-large-calendar')?.style.display === 'flex') {
       this.renderLargeCalendarModalContent();
     }
-    app.showToast('Cita cancelada y horario liberado en agenda.', 'info');
+    app.showToast(
+      isPetReceived
+        ? '🐾 Horario liberado en calendario (mascota ya recibida: permanece visible en Mis Reservaciones del cliente).'
+        : '✅ Cita cancelada en el servidor, horario liberado y retirada de Mis Reservaciones del cliente.',
+      'info'
+    );
 
     if (cancelledAppt && window.liveNotificationEngine && typeof window.liveNotificationEngine.notifyReservationCancelled === 'function') {
       try {
-        window.liveNotificationEngine.notifyReservationCancelled(cancelledAppt);
+        window.liveNotificationEngine.notifyReservationCancelled({ ...cancelledAppt, codigo: code });
       } catch (errCancel) {
         console.warn('[LiveNotification] Error al notificar cancelación:', errCancel);
       }

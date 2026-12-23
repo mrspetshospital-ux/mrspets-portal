@@ -4683,7 +4683,11 @@ def get_calendar_events_endpoint(
         params = []
         if caller_role == "client":
             if caller_sub and str(caller_sub).isdigit():
-                sql += " AND m.tutor_id = %s AND UPPER(COALESCE(c.codigo, '')) NOT LIKE %s"
+                sql += (
+                    " AND m.tutor_id = %s"
+                    " AND UPPER(COALESCE(c.codigo, '')) NOT LIKE %s"
+                    " AND (LOWER(COALESCE(c.estado, '')) <> 'cancelada' OR COALESCE(c.step_index, 0) >= 1)"
+                )
                 params.append(int(caller_sub))
                 params.append("AUDIT-%")
                 pet_rows = db.q("SELECT id, codigo FROM mascotas WHERE tutor_id=%s AND activo=TRUE", (int(caller_sub),)) or []
@@ -4693,6 +4697,8 @@ def get_calendar_events_endpoint(
                         client_pet_codes.add(str(pr.get("codigo")).strip().upper())
             else:
                 sql += " AND 1=0"
+        else:
+            sql += " AND LOWER(COALESCE(c.estado, '')) <> 'cancelada'"
         if desde:
             d_clean = str(desde).strip()
             if re.match(r"^\d{4}-\d{2}-\d{2}$", d_clean):
@@ -4943,6 +4949,134 @@ async def approve_calendar_appointment_endpoint(code_or_id: str, request: Reques
                     gcal_payload = calendar_engine.build_make_gcal_payload("appointment_approved", appt_dict)
                     calendar_engine.dispatch_to_make(gcal_payload)
         return ok(status="approved", codigo=code_or_id, google_calendar=gcal_direct)
+    except Exception as e:
+        return ok(status="error", message=str(e))
+
+
+@app.post("/api/v1/calendario/citas/{code_or_id}/cancelar")
+async def cancel_calendar_appointment_endpoint(code_or_id: str, request: Request):
+    """
+    Cancela una cita desde el calendario EXCLUSIVAMENTE para Staff autenticado.
+    Regla operativa:
+    - Si la mascota NO ha sido recibida aún (step_index < 1): se cancela (estado='cancelada', activo=FALSE),
+      se retira de agenda/Google Calendar/tablero y DESAPARECE de 'Mis Reservaciones' del cliente.
+    - Si la mascota YA fue recibida (step_index >= 1): se marca estado='cancelada' en calendario pero
+      permanece activa (activo=TRUE, step_index>=1) para que siga visible en 'Mis Reservaciones' del cliente.
+    """
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] != "staff":
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    try:
+        if str(code_or_id).isdigit():
+            c = db.q(
+                """SELECT c.*, m.nombre AS mascota_nombre, t.id AS tutor_id, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
+                   FROM citas c
+                   JOIN mascotas m ON m.id = c.mascota_id
+                   JOIN tutores t ON t.id = m.tutor_id
+                   WHERE (c.codigo=%s OR c.id=%s) AND c.activo=TRUE LIMIT 1""",
+                (str(code_or_id), int(code_or_id)), one=True
+            )
+        else:
+            c = db.q(
+                """SELECT c.*, m.nombre AS mascota_nombre, t.id AS tutor_id, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
+                   FROM citas c
+                   JOIN mascotas m ON m.id = c.mascota_id
+                   JOIN tutores t ON t.id = m.tutor_id
+                   WHERE c.codigo=%s AND c.activo=TRUE LIMIT 1""",
+                (str(code_or_id),), one=True
+            )
+
+        if not c:
+            return JSONResponse(
+                status_code=404,
+                content={"ok": False, "status": "not_found", "codigo": code_or_id, "message": "Cita no encontrada o ya cancelada."}
+            )
+
+        codigo_real = str(c.get("codigo") or code_or_id)
+        db_step = int(c.get("step_index") or 0)
+        db_estado = str(c.get("estado") or "").strip().lower()
+        cache_step = 0
+        with _live_pet_status_lock:
+            cached_card = _live_pet_status_cache.get(f"APPT-{codigo_real}")
+            if isinstance(cached_card, dict):
+                try:
+                    cache_step = int(cached_card.get("stepIndex") or cached_card.get("step_index") or 0)
+                except Exception:
+                    cache_step = 0
+
+        body_received = bool(body.get("received") is True) if isinstance(body, dict) else False
+        eff_step = max(db_step, cache_step, 1 if body_received else 0)
+        pet_received = (
+            eff_step >= 1
+            or db_estado in ("recibida", "en_proceso", "en_atencion", "completada", "entregada")
+        )
+
+        if pet_received:
+            # Mascota ya recibida: marcar cancelada en agenda pero conservar activo=TRUE y step_index>=1
+            # para que continúe visible en 'Mis Reservaciones' del cliente.
+            db.execute(
+                "UPDATE citas SET estado='cancelada', step_index=%s WHERE id=%s",
+                (max(eff_step, 1), int(c["id"]))
+            )
+        else:
+            # Mascota NO recibida: desactivar y cancelar completamente para que desaparezca de Mis Reservaciones
+            db.execute(
+                "UPDATE citas SET estado='cancelada', activo=FALSE WHERE id=%s",
+                (int(c["id"]),)
+            )
+            with _live_pet_status_lock:
+                if f"APPT-{codigo_real}" in _live_pet_status_cache:
+                    _live_pet_status_cache.pop(f"APPT-{codigo_real}", None)
+                    global _live_pet_status_revision
+                    _live_pet_status_revision += 1
+                    _save_live_pet_status_to_disk()
+
+        if calendar_engine:
+            calendar_engine._memory_appointments = [
+                m_appt for m_appt in (calendar_engine._memory_appointments or [])
+                if str(m_appt.get("codigo") or m_appt.get("id")) != codigo_real
+            ]
+            if not pet_received and hasattr(calendar_engine, "delete_from_google_calendar"):
+                try:
+                    calendar_engine.delete_from_google_calendar(codigo_real)
+                except Exception:
+                    pass
+
+        c_norm = _normalize_cita_vzla(c)
+        try:
+            _push_live_reservation_event(
+                event_type="RESERVATION_CANCELLED",
+                payload={
+                    "id": codigo_real,
+                    "codigo": codigo_real,
+                    "tutor_id": c.get("tutor_id"),
+                    "pet": c_norm.get("mascota_nombre", "Mascota VIP"),
+                    "tutor": c_norm.get("tutor_nombre", "Cliente VIP"),
+                    "phone": c_norm.get("tutor_telefono", ""),
+                    "area": c_norm.get("area", "grooming"),
+                    "date": c_norm.get("date") or "",
+                    "time": c_norm.get("time") or "",
+                    "pet_received": pet_received,
+                },
+                source="server_cancel",
+            )
+        except Exception:
+            pass
+
+        return ok(
+            status="cancelled",
+            codigo=codigo_real,
+            pet_received=pet_received,
+            kept_in_client_reservations=pet_received,
+        )
     except Exception as e:
         return ok(status="error", message=str(e))
 
@@ -8051,6 +8185,23 @@ async def update_pet_status(request: Request):
         if updated_ids:
             _live_pet_status_revision += 1
             _save_live_pet_status_to_disk()
+            # Sincronizar step_index en tabla citas cuando se actualiza una tarjeta vinculada a cita (APPT-<codigo>)
+            for pid in updated_ids:
+                item = _live_pet_status_cache.get(pid)
+                if not isinstance(item, dict):
+                    continue
+                raw_step = item.get("stepIndex") if item.get("stepIndex") is not None else item.get("step_index")
+                if raw_step is None:
+                    continue
+                code_cand = str(item.get("codigo") or (pid[5:] if pid.startswith("APPT-") else "")).strip()
+                if code_cand:
+                    try:
+                        db.execute(
+                            "UPDATE citas SET step_index=%s WHERE codigo=%s AND activo=TRUE",
+                            (int(raw_step), code_cand),
+                        )
+                    except Exception:
+                        pass
 
         return {
             "status": "success",

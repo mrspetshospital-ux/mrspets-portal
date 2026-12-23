@@ -262,6 +262,90 @@ class TestLiveNotificationsRoleIsolation(unittest.TestCase):
                 except Exception:
                     pass
 
+    def test_05_cancel_calendar_appointment_hides_unreceived_but_keeps_received(self):
+        sofia_pet_id = db.execute(
+            "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES (%s, %s, %s, %s, TRUE) RETURNING id",
+            ("PET-QA-CAN", self.sofia_id, "LunaCancel", "Perro"),
+            returning=True,
+        )
+        c_unrec = db.execute(
+            """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, step_index, notas, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+            ("PEND-RES-1216-951", sofia_pet_id, "grooming", "2026-12-16 10:00:00-04:00", 60, "confirmada", 0, "Baño no recibido"),
+            returning=True,
+        )
+        c_rec = db.execute(
+            """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, step_index, notas, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+            ("PEND-RES-1216-952", sofia_pet_id, "grooming", "2026-12-16 11:00:00-04:00", 60, "confirmada", 0, "Baño recibido"),
+            returning=True,
+        )
+        try:
+            # 0. Cliente o anónimo NO pueden cancelar -> 401
+            r_unauth = self.client.post("/api/v1/calendario/citas/PEND-RES-1216-951/cancelar", json={})
+            self.assertEqual(r_unauth.status_code, 401)
+            r_cli_forb = self.client.post(
+                "/api/v1/calendario/citas/PEND-RES-1216-951/cancelar",
+                headers={"Authorization": f"Bearer {self.sofia_jwt}"},
+                json={},
+            )
+            self.assertEqual(r_cli_forb.status_code, 401)
+
+            # 1. Marcar la segunda cita como mascota recibida vía /api/v1/pet-status/update (stepIndex=1)
+            r_upd = self.client.post(
+                "/api/v1/pet-status/update",
+                json={"id": "APPT-PEND-RES-1216-952", "codigo": "PEND-RES-1216-952", "stepIndex": 1, "area": "grooming"},
+            )
+            self.assertEqual(r_upd.status_code, 200)
+
+            # 2. Staff cancela la cita NO recibida (951) -> debe DESAPARECER de Mis Reservaciones de Sofía
+            r_c1 = self.client.post(
+                "/api/v1/calendario/citas/PEND-RES-1216-951/cancelar",
+                headers={"Authorization": f"Bearer {self.staff_jwt}"},
+                json={"received": False},
+            )
+            self.assertEqual(r_c1.status_code, 200)
+            b1 = r_c1.json()
+            self.assertEqual(b1.get("status"), "cancelled")
+            self.assertFalse(b1.get("pet_received"))
+            self.assertFalse(b1.get("kept_in_client_reservations"))
+
+            # 3. Staff cancela la cita YA recibida (952) -> debe PERMANECER en Mis Reservaciones de Sofía
+            staff_jwt_2 = sessionSecurity.create_avatar_jwt(subject_id="staff_dalybell", role="staff_admin")
+            r_c2 = self.client.post(
+                "/api/v1/calendario/citas/PEND-RES-1216-952/cancelar",
+                headers={"Authorization": f"Bearer {staff_jwt_2}"},
+                json={},
+            )
+            self.assertEqual(r_c2.status_code, 200)
+            b2 = r_c2.json()
+            self.assertEqual(b2.get("status"), "cancelled")
+            self.assertTrue(b2.get("pet_received"))
+            self.assertTrue(b2.get("kept_in_client_reservations"))
+
+            # 4. Consultar Mis Reservaciones de Sofía (/api/v1/calendario/eventos): 951 ausente, 952 presente
+            sofia_jwt_2 = sessionSecurity.create_avatar_jwt(subject_id=str(self.sofia_id), role="tutor")
+            r_sof = self.client.get(
+                "/api/v1/calendario/eventos",
+                headers={"Authorization": f"Bearer {sofia_jwt_2}"},
+            )
+            self.assertEqual(r_sof.status_code, 200)
+            codes = [str(x.get("codigo") or "") for x in (r_sof.json().get("citas") or [])]
+            self.assertNotIn("PEND-RES-1216-951", codes, "Cita cancelada sin recibir debe desaparecer de Mis Reservaciones")
+            self.assertIn("PEND-RES-1216-952", codes, "Cita cuya mascota ya fue recibida debe permanecer en Mis Reservaciones")
+        finally:
+            with server._live_pet_status_lock:
+                server._live_pet_status_cache.pop("APPT-PEND-RES-1216-952", None)
+            for cid in (c_unrec, c_rec):
+                try:
+                    db.execute("DELETE FROM citas WHERE id=%s", (cid,))
+                except Exception:
+                    pass
+            try:
+                db.execute("DELETE FROM mascotas WHERE id=%s", (sofia_pet_id,))
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()
