@@ -132,7 +132,12 @@ def sanitize_visible_response(text: str) -> str:
     s = re.sub(r'⚠️\s*No se pudo registrar en el histórico[^\n]*', '', s, flags=re.IGNORECASE)
     s = re.sub(r'⚠️\s*Sin confirmación de registro en el histórico', '', s, flags=re.IGNORECASE)
 
-    # 7. Normalizar saltos de línea repetidos
+    # 7. Eliminar enlaces internos de Google Calendar y correo corporativo interno en respuestas de chat
+    s = re.sub(r'[^\n]*calendar\.google\.com[^\n]*', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'[^\n]*Google\s+Calendar[^\n]*mrspetshospital@gmail\.com[^\n]*', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\(?mrspetshospital@gmail\.com\)?', '', s, flags=re.IGNORECASE)
+
+    # 8. Normalizar saltos de línea repetidos
     s = re.sub(r'\n{3,}', '\n\n', s)
     return s.strip()
 
@@ -1677,18 +1682,16 @@ def process_and_persist_booking(
     except Exception as _e_cal:
         log.warning("Error registrando cita en calendario/Make: %s", _e_cal)
 
-    # 6. Mensaje de confirmación acorde a la directiva
+    # 6. Mensaje de confirmación acorde a la directiva (SIN enlace interno de Google Calendar ni correo corporativo)
     if is_auto:
         conf_msg = (
-            f"✅ **¡Reserva Confirmada!** Hemos agendado formalmente a **{pet_name}** para el **{target_date}** a las **{target_time}** en **{service_name}** (Turno `{appt_code}`).\n\n"
-            f"📅 **Google Calendar:** [Haz clic aquí para agregar o verificar en Google Calendar ({TARGET_GCAL_ACCOUNT})]({gcal_url})\n\n"
+            f"✅ **¡Reserva Confirmada!** Hemos agendado formalmente a **{pet_name}** para el **{target_date}** a las **{target_time}** en **{service_name}** (Código `{appt_code}`).\n\n"
             f"¡Te esperamos con amor en Av. 2 El Milagro!"
         )
     else:
         conf_msg = (
-            f"📋 **Solicitud de Cita Registrada:** Hemos recibido la solicitud para **{pet_name}** ({target_date} a las {target_time} en {service_name} • Turno `{appt_code}`).\n\n"
-            f"Mañana a primera hora (8:00 - 8:30 a.m.) nuestro equipo de recepción estará validando la disponibilidad de sala y confirmándote formalmente para que lo traigas.\n\n"
-            f"📅 **Google Calendar:** [Enlace directo de Google Calendar ({TARGET_GCAL_ACCOUNT})]({gcal_url})"
+            f"📋 **Solicitud de Cita Registrada:** Hemos recibido la solicitud para **{pet_name}** ({target_date} a las {target_time} en {service_name} • Código `{appt_code}`).\n\n"
+            f"Nuestro equipo de recepción estará validando la disponibilidad de sala y te confirmará formalmente en breve."
         )
 
     appt_data["confirmation_text"] = conf_msg

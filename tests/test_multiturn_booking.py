@@ -327,6 +327,38 @@ class TestMultiturnBookingAndAntiGhost(unittest.TestCase):
         if res2.get("cita_id"):
             self.created_cita_ids.append(res2["cita_id"])
 
+    def test_08_no_internal_google_calendar_link_in_client_chat(self):
+        future_date = _next_business_day_vzla(4)
+        res = rb.process_and_persist_booking(
+            msg=f"Quiero reservar baño para el {future_date} a las 10 am",
+            client_info=self.client_info,
+            body={},
+            approval_mode="manual",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        self.assertIsNotNone(res)
+        if res.get("cita_id"):
+            self.created_cita_ids.append(res["cita_id"])
+        conf = str(res.get("confirmation_text") or "")
+        self.assertNotIn("calendar.google.com", conf.lower())
+        self.assertNotIn("google calendar", conf.lower())
+        self.assertNotIn("mrspetshospital@gmail.com", conf.lower())
+
+        dirty_reply = (
+            "¡Reserva registrada con código PEND-RES-1226-941!\n\n"
+            "📅 Google Calendar: [Enlace directo de Google Calendar (mrspetshospital@gmail.com)]"
+            "(https://calendar.google.com/calendar/render?action=TEMPLATE&add=mrspetshospital@gmail.com)\n\n"
+            "Te esperamos pronto."
+        )
+        cleaned = rb.sanitize_visible_response(dirty_reply)
+        self.assertIn("PEND-RES-1226-941", cleaned)
+        self.assertIn("Te esperamos pronto.", cleaned)
+        self.assertNotIn("calendar.google.com", cleaned.lower())
+        self.assertNotIn("mrspetshospital@gmail.com", cleaned.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

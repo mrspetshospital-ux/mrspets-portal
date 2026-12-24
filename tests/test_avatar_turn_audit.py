@@ -870,7 +870,11 @@ class TestAvatarTurnAudit(unittest.TestCase):
                 self.assertEqual(bk.get("time"), "16:00")
                 self.assertGreater(float(bk.get("price_usd") or 0), 0)
                 self.assertGreater(float(bk.get("price_bs") or 0), 0)
-                self.assertIn("calendar.google.com/calendar/render", bk.get("gcal_url", ""))
+                # Google Calendar y correo corporativo son internos: nunca deben exponerse al cliente
+                self.assertNotIn("gcal_url", bk)
+                self.assertNotIn("account_email", bk)
+                self.assertNotIn("calendar.google.com", str(body_book.get("reply") or "").lower())
+                self.assertNotIn("mrspetshospital@gmail.com", str(body_book.get("reply") or "").lower())
 
                 inp_cli = captured[-1]
                 self.assertIn("[DATOS_EN_VIVO_PORTAL_MRSPETS]", inp_cli)

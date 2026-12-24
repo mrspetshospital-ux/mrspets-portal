@@ -10859,11 +10859,24 @@ async def teamily_chat(
             out_response["human_handoff"] = human_handoff_obj
 
         if booking_data:
-            out_response["booking"] = booking_data
-            # Si se generó la cita, anexar el mensaje oficial de confirmación solo si la cita está cerrada y no es pregunta
-            if booking_data.get("confirmation_text") and not ("Reserva Confirmada" in res_text or "Solicitud de Cita Registrada" in res_text):
+            if is_staff_auth:
+                out_response["booking"] = booking_data
+            else:
+                # Nunca exponer enlaces ni correo interno de Google Calendar al cliente
+                out_response["booking"] = {
+                    k: v for k, v in booking_data.items()
+                    if k not in ("gcal_url", "account_email")
+                }
+            # Si se generó la cita, anexar confirmación solo si Leia aún no incluyó el código ni la confirmación
+            _appt_code = str(booking_data.get("codigo") or "").strip()
+            _already_confirmed_in_reply = (
+                "Reserva Confirmada" in res_text
+                or "Solicitud de Cita Registrada" in res_text
+                or (bool(_appt_code) and _appt_code in res_text)
+            )
+            if booking_data.get("confirmation_text") and not _already_confirmed_in_reply:
                 if not res_text.strip().endswith("?"):
-                    out_response["reply"] = f"{res_text}\n\n{booking_data['confirmation_text']}"
+                    out_response["reply"] = sanitize_visible_response(f"{res_text}\n\n{booking_data['confirmation_text']}")
                     out_response["response_text"] = out_response["reply"]
 
         if orch.get("failover_triggered") and war_room_engine:
