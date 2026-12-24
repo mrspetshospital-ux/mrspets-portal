@@ -2859,6 +2859,8 @@ class AdminEngine {
     const cNorm = norm(currentCustomer);
 
     // 1. Fuente autoritativa desde PostgreSQL (/api/v1/calendario/eventos con cookie del cliente)
+    // Fecha vigente de hoy en Venezuela (UTC-4) para no mostrar citas pasadas de semanas anteriores
+    const vzlaTodayStr = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const isVisibleForClient = (a) => {
       if (!a) return false;
       const codeU = String(a.codigo || a.id || '').toUpperCase();
@@ -2867,6 +2869,9 @@ class AdminEngine {
       const stepVal = Number(a.step_index != null ? a.step_index : (a.stepIndex != null ? a.stepIndex : 0));
       // Regla operativa: si la cita fue cancelada, desaparece de Mis Reservaciones A MENOS que la mascota ya haya sido recibida (step >= 1)
       if (estLow === 'cancelada' && stepVal < 1) return false;
+      // Regla de vigencia: solo mostrar citas de hoy en adelante (hora Venezuela)
+      const dateStr = String(a.date || a.fecha_dia || '').trim().slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr) && dateStr < vzlaTodayStr) return false;
       return true;
     };
 
@@ -4494,23 +4499,27 @@ class AdminEngine {
             .flatMap(c => [String(c.id), String(c.codigo)])
         );
 
-        // 1. Sincronizar Citas Pendientes hacia el Espacio de Confirmación (y limpiar las ya confirmadas en BD)
+        // 1. Sincronizar Citas Pendientes desde PostgreSQL (autoritativo para staff y cliente para purgar restos viejos de localStorage)
         const livePending = serverAppts.filter(c => c.estado === 'pendiente' || (c.status && c.status.toLowerCase().includes('pendiente')));
-        const mergedPending = (Array.isArray(this.pendingAppointments) ? [...this.pendingAppointments] : [])
-          .filter(m => !confirmedIds.has(String(m.id)) && !confirmedIds.has(String(m.codigo || m.id)));
-        for (const lp of livePending) {
-          const idx = mergedPending.findIndex(m => m.id === lp.id || m.codigo === lp.codigo);
-          if (idx >= 0) {
-            mergedPending[idx] = { ...mergedPending[idx], ...lp };
-          } else if (!mergedPending.some(m => m.pet === lp.pet && m.date === lp.date && m.time === lp.time)) {
-            mergedPending.unshift(lp);
+        if (data.caller_role === 'staff' || data.caller_role === 'client') {
+          this.pendingAppointments = [...livePending];
+        } else {
+          const mergedPending = (Array.isArray(this.pendingAppointments) ? [...this.pendingAppointments] : [])
+            .filter(m => !confirmedIds.has(String(m.id)) && !confirmedIds.has(String(m.codigo || m.id)));
+          for (const lp of livePending) {
+            const idx = mergedPending.findIndex(m => m.id === lp.id || m.codigo === lp.codigo);
+            if (idx >= 0) {
+              mergedPending[idx] = { ...mergedPending[idx], ...lp };
+            } else if (!mergedPending.some(m => m.pet === lp.pet && m.date === lp.date && m.time === lp.time)) {
+              mergedPending.unshift(lp);
+            }
           }
+          this.pendingAppointments = mergedPending;
         }
-        this.pendingAppointments = mergedPending;
         this.deduplicatePendingAppointments();
         this.saveReservationsToStorage();
 
-        // 2. Sincronizar Citas Confirmadas desde PostgreSQL (en staff reemplaza autoritativamente para reflejar cancelaciones reales)
+        // 2. Sincronizar Citas Confirmadas desde PostgreSQL (en staff y client reemplaza autoritativamente para reflejar cancelaciones reales)
         const liveBooked = serverAppts.filter(
           c => String(c.estado || '').toLowerCase() !== 'cancelada' &&
                (c.estado === 'confirmada' || (c.status && c.status.toLowerCase().includes('aprobado')))
@@ -4531,6 +4540,8 @@ class AdminEngine {
           if (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) {
             window.petStatusEngine.pets = window.petStatusEngine.pets.filter(keepIfActiveOrReceived);
           }
+        } else if (data.caller_role === 'client') {
+          this.bookedAppointments = [...liveBooked];
         } else {
           const merged = Array.isArray(this.bookedAppointments) ? [...this.bookedAppointments] : [];
           for (const sa of (liveBooked.length > 0 ? liveBooked : serverAppts)) {
