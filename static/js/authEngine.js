@@ -169,7 +169,12 @@ class AuthEngine {
       this.isAuthenticated = true;
       this.userRole = 'staff';
       this.userName = storedName || 'Staff Administrativo';
+      this.currentVipPetId = null;
       localStorage.setItem('mrs_pets_skip_splash', 'true');
+      // Purgar cualquier rastro residual de un cliente anterior en este navegador
+      sessionStorage.removeItem('mrs_pets_client_authenticated');
+      localStorage.removeItem('mrs_pets_active_customer_name');
+      localStorage.removeItem('mrs_pets_active_vip_patient_id');
       if (document.body) {
         document.body.classList.add('enterprise-view-mode');
         document.body.classList.remove('customer-view-mode');
@@ -179,6 +184,11 @@ class AuthEngine {
         window.adminEngine.permissionMode = 'edit';
         window.adminEngine.activeRole = sessionStorage.getItem('mrs_pets_staff_role') || 'admin';
         window.adminEngine.viewEnvironment = 'enterprise';
+        window.adminEngine.clientServerAppointments = null;
+        window.adminEngine._clientAgendaLoaded = false;
+        if (typeof window.adminEngine.renderCustomerActiveReservationBanner === 'function') {
+          window.adminEngine.renderCustomerActiveReservationBanner();
+        }
         if (typeof window.adminEngine.renderStaffProfilesManager === 'function') {
           window.adminEngine.renderStaffProfilesManager();
         }
@@ -2163,22 +2173,40 @@ class AuthEngine {
 
     if (role === 'staff') {
       sessionStorage.setItem('mrs_pets_enterprise_authenticated', 'true');
+      // Aislamiento estricto de perfiles: al entrar como Staff, purgar cualquier sesión/nombre de Cliente anterior
+      sessionStorage.removeItem('mrs_pets_client_authenticated');
+      localStorage.removeItem('mrs_pets_active_customer_name');
+      localStorage.removeItem('mrs_pets_active_customer_rif');
+      localStorage.removeItem('mrs_pets_active_customer_phone');
+      localStorage.removeItem('mrs_pets_active_customer_email');
+      localStorage.removeItem('mrs_pets_active_vip_patient_id');
+      this.currentVipPetId = null;
       if (window.adminEngine) {
         window.adminEngine.isEnterpriseAuthenticated = true;
         window.adminEngine.permissionMode = 'edit';
         window.adminEngine.activeRole = sessionStorage.getItem('mrs_pets_staff_role') || 'admin';
-        window.adminEngine._hasLoadedLiveAgenda = false;
-        if (typeof window.adminEngine.loadLiveAgenda === 'function') {
-          window.adminEngine.loadLiveAgenda().then(() => {
-            if (typeof window.adminEngine.renderPendingAppointmentsManager === 'function') window.adminEngine.renderPendingAppointmentsManager();
-            if (typeof window.adminEngine.renderAgendaManager === 'function') window.adminEngine.renderAgendaManager();
-          });
+        window.adminEngine.viewEnvironment = 'enterprise';
+        window.adminEngine.clientServerAppointments = null;
+        window.adminEngine._clientAgendaLoaded = false;
+        if (typeof window.adminEngine.renderCustomerActiveReservationBanner === 'function') {
+          window.adminEngine.renderCustomerActiveReservationBanner();
         }
       }
     } else {
       sessionStorage.setItem('mrs_pets_client_authenticated', 'true');
+      // Aislamiento estricto de perfiles: al entrar como Cliente, purgar cualquier sesión de Staff anterior
+      sessionStorage.removeItem('mrs_pets_enterprise_authenticated');
+      sessionStorage.removeItem('mrs_pets_staff_role');
+      const cleanClientName = (userName || '').split(' (Tutor')[0].replace(/\(.*?\)/g, '').trim();
+      if (cleanClientName) {
+        localStorage.setItem('mrs_pets_active_customer_name', cleanClientName);
+      }
       if (window.adminEngine) {
         window.adminEngine.isEnterpriseAuthenticated = false;
+        window.adminEngine.currentStaffUser = null;
+        window.adminEngine.viewEnvironment = 'customer';
+        window.adminEngine.clientServerAppointments = null;
+        window.adminEngine._clientAgendaLoaded = false;
       }
     }
 
@@ -2187,6 +2215,13 @@ class AuthEngine {
         window.adminEngine.setEnvironment(role === 'staff' ? 'enterprise' : 'customer');
       } catch (_eEnv) {
         console.warn('[AuthEngine] setEnvironment warning (no bloquea cierre del portal):', _eEnv);
+      }
+      if (role === 'staff' && typeof window.adminEngine.loadLiveAgenda === 'function') {
+        window.adminEngine._hasLoadedLiveAgenda = false;
+        window.adminEngine.loadLiveAgenda().then(() => {
+          if (typeof window.adminEngine.renderPendingAppointmentsManager === 'function') window.adminEngine.renderPendingAppointmentsManager();
+          if (typeof window.adminEngine.renderAgendaManager === 'function') window.adminEngine.renderAgendaManager();
+        });
       }
       if (typeof window.adminEngine.updateHeaderAccountDisplay === 'function') {
         try {
@@ -2265,10 +2300,21 @@ class AuthEngine {
 
     localStorage.removeItem('mrs_pets_active_customer_name');
     localStorage.removeItem('mrs_pets_active_customer_rif');
+    localStorage.removeItem('mrs_pets_active_customer_phone');
+    localStorage.removeItem('mrs_pets_active_customer_email');
     localStorage.removeItem('mrs_pets_skip_splash');
     localStorage.removeItem('mrs_pets_active_vip_patient_id');
     localStorage.removeItem('mrs_pets_auth_role');
     localStorage.removeItem('mrs_pets_auth_name');
+    if (window.adminEngine) {
+      window.adminEngine.clientServerAppointments = null;
+      window.adminEngine._clientAgendaLoaded = false;
+      window.adminEngine.isEnterpriseAuthenticated = false;
+      window.adminEngine.currentStaffUser = null;
+      if (typeof window.adminEngine.renderCustomerActiveReservationBanner === 'function') {
+        window.adminEngine.renderCustomerActiveReservationBanner();
+      }
+    }
 
     sessionStorage.removeItem('mrs_pets_client_authenticated');
     sessionStorage.removeItem('mrs_pets_enterprise_authenticated');

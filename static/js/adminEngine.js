@@ -1432,24 +1432,33 @@ class AdminEngine {
     } else {
       this.permissionMode = 'edit';
       this.isEnterpriseAuthenticated = true;
+      this.clientServerAppointments = null;
+      this._clientAgendaLoaded = false;
       if (window.authEngine) {
         window.authEngine.userRole = 'staff';
         window.authEngine.isAuthenticated = true;
+        window.authEngine.currentVipPetId = null;
       }
       try {
-        if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('mrs_pets_enterprise_authenticated', 'true');
+        if (typeof sessionStorage !== 'undefined') {
+          sessionStorage.setItem('mrs_pets_enterprise_authenticated', 'true');
+          sessionStorage.removeItem('mrs_pets_client_authenticated');
+        }
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('mrs_pets_auth_role', 'staff');
           localStorage.setItem('mrs_pets_skip_splash', 'true');
-      this._hasLoadedLiveAgenda = false;
-      this.loadLiveAgenda().then(() => {
-        this.renderPendingAppointmentsManager();
-        this.renderAgendaManager();
-      });
+          localStorage.removeItem('mrs_pets_active_customer_name');
+          localStorage.removeItem('mrs_pets_active_vip_patient_id');
+          this._hasLoadedLiveAgenda = false;
+          this.loadLiveAgenda().then(() => {
+            this.renderPendingAppointmentsManager();
+            this.renderAgendaManager();
+          });
         }
       } catch (e) {}
       body.classList.add('enterprise-view-mode');
       body.classList.remove('customer-view-mode');
+      this.renderCustomerActiveReservationBanner();
       this.deduplicatePendingAppointments();
       if (window.app) window.app.switchTab('admin', true);
       this.refreshAllOperationalViews();
@@ -2842,7 +2851,22 @@ class AdminEngine {
     `;
   }
 
+  _isActiveClientProfileSession() {
+    if (this.viewEnvironment === 'enterprise') return false;
+    if (this.isEnterpriseAuthenticated) return false;
+    if (window.authEngine && window.authEngine.userRole === 'staff') return false;
+    if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('mrs_pets_enterprise_authenticated') === 'true') {
+      return false;
+    }
+    const isClient = (window.authEngine && window.authEngine.userRole === 'client' && window.authEngine.isAuthenticated) ||
+                     (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('mrs_pets_client_authenticated') === 'true');
+    return Boolean(isClient);
+  }
+
   _collectClientReservationsForActiveProfile() {
+    if (!this._isActiveClientProfileSession()) {
+      return { currentCustomer: '', reservations: [] };
+    }
     const norm = (s) => String(s || '')
       .toLowerCase()
       .normalize('NFD')
@@ -2974,7 +2998,7 @@ class AdminEngine {
   }
 
   renderClientReservationsInProfile() {
-    if (this.viewEnvironment === 'enterprise') {
+    if (!this._isActiveClientProfileSession()) {
       const existing = document.getElementById('client-profile-reservations-panel');
       if (existing) {
         existing.innerHTML = '';
@@ -3006,7 +3030,7 @@ class AdminEngine {
 
   renderCustomerActiveReservationBanner() {
     const bannerContainer = document.getElementById('welcome-customer-booking-banner');
-    if (this.viewEnvironment === 'enterprise') {
+    if (!this._isActiveClientProfileSession()) {
       if (bannerContainer) {
         bannerContainer.innerHTML = '';
         bannerContainer.style.display = 'none';
@@ -4566,6 +4590,8 @@ class AdminEngine {
           this.clientServerAppointments = serverAppts;
           this._clientAgendaLoaded = true;
         } else if (data.caller_role === 'staff') {
+          this.clientServerAppointments = null;
+          this._clientAgendaLoaded = false;
           // Sincronizar citas confirmadas de hoy y futuras hacia el tablero de Estatus (Grooming / Clínica / Hotel)
           this.syncConfirmedBookingsToStatusBoard(liveBooked);
           if (typeof this.renderPendingAppointmentsManager === 'function') this.renderPendingAppointmentsManager();
@@ -4582,8 +4608,8 @@ class AdminEngine {
           this.clientServerAppointments = null;
         }
 
-        // Refrescar tarjetas de "Mis Reservaciones" en Inicio y Perfil Cliente sin necesidad de recargar
-        if (this.viewEnvironment !== 'enterprise' && typeof this.renderCustomerActiveReservationBanner === 'function') {
+        // Refrescar (o limpiar si es Staff/anónimo) las tarjetas de "Mis Reservaciones" del cliente
+        if (typeof this.renderCustomerActiveReservationBanner === 'function') {
           this.renderCustomerActiveReservationBanner();
         }
       }
