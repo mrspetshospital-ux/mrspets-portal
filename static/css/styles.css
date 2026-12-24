@@ -7918,3 +7918,9 @@ body.customer-view-mode #leia-chat-model-bar,
     grid-template-columns: 1fr !important;
   }
 }
+
+/* Aislamiento estricto Staff vs Cliente: nunca mostrar paneles VIP de cliente en vista Staff/Empresa */
+body.enterprise-view-mode #client-profile-reservations-panel,
+body.enterprise-view-mode #welcome-customer-booking-banner {
+  display: none !important;
+}

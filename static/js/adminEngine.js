@@ -1789,20 +1789,31 @@ class AdminEngine {
       this.activeRole = srvRole;
       this.permissionMode = 'edit';
       this.viewEnvironment = 'enterprise';
+      this.clientServerAppointments = null;
+      this._clientAgendaLoaded = false;
       this.loadStaffFromServer();
 
       if (window.authEngine) {
         window.authEngine.userRole = 'staff';
         window.authEngine.isAuthenticated = true;
         window.authEngine.userName = userMatch.name || srvUser;
+        window.authEngine.currentVipPetId = null;
         window.authEngine.isVideoFinished = true;
       }
 
       sessionStorage.setItem('mrs_pets_enterprise_authenticated', 'true');
       sessionStorage.setItem('mrs_pets_staff_role', srvRole);
+      sessionStorage.removeItem('mrs_pets_client_authenticated');
       localStorage.setItem('mrs_pets_auth_role', 'staff');
       localStorage.setItem('mrs_pets_auth_name', userMatch.name || srvUser);
       localStorage.setItem('mrs_pets_skip_splash', 'true');
+      localStorage.removeItem('mrs_pets_active_customer_name');
+      localStorage.removeItem('mrs_pets_active_vip_patient_id');
+      if (document.body) {
+        document.body.classList.add('enterprise-view-mode');
+        document.body.classList.remove('customer-view-mode');
+      }
+      this.renderCustomerActiveReservationBanner();
       this._hasLoadedLiveAgenda = false;
       this.loadLiveAgenda().then(() => {
         this.renderPendingAppointmentsManager();

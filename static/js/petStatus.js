@@ -2208,6 +2208,14 @@ class PetStatusEngine {
     }
 
     // ==================== PANORAMA OPERATIVO COMPLETO (STAFF / EMPRESA) ====================
+    // Garantizar que el panel VIP de reservaciones del cliente JAMÁS quede visible en sesión Staff
+    ['client-profile-reservations-panel', 'welcome-customer-booking-banner'].forEach(panelId => {
+      const el = document.getElementById(panelId);
+      if (el) {
+        el.innerHTML = '';
+        el.style.display = 'none';
+      }
+    });
     const targetMonitorArea = this.normalizeService(this.currentFilter === 'all' ? 'grooming' : this.currentFilter);
 
     // MODO ESPECIAL: RESUMEN OPERATIVO & FINANCIERO DE TIENDA
