@@ -562,12 +562,14 @@
           break;
         case 'RESERVATION_CANCELLED':
         case 'RESERVATION_REJECTED':
-          if (window.adminEngine && typeof window.adminEngine.purgeReservationEverywhere === 'function') {
-            window.adminEngine.purgeReservationEverywhere(data, { isPetReceived: Boolean(data && data.pet_received) });
-          }
-          if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
-            window.adminEngine.loadLiveAgenda(true);
-          }
+          try {
+            if (window.adminEngine && typeof window.adminEngine.purgeReservationEverywhere === 'function') {
+              window.adminEngine.purgeReservationEverywhere(data, { isPetReceived: Boolean(data && data.pet_received) });
+            }
+            if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
+              window.adminEngine.loadLiveAgenda(true);
+            }
+          } catch (_ePurge) {}
           if (isStaff) {
             this.showStaffCancelledBanner(data, eventObj.id);
             this.playChime('warning');
@@ -926,7 +928,9 @@
         </button>
       `;
 
-      this.mountBanner(banner, bannerId, 16000);
+      document.body.appendChild(banner);
+      this.activeBanners.set(bannerId, banner);
+      setTimeout(() => this.dismiss(bannerId), 20000);
     }
 
     showClientCancelledBanner(data, eventId) {
