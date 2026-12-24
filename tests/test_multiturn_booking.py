@@ -550,6 +550,111 @@ class TestMultiturnBookingAndAntiGhost(unittest.TestCase):
         self.assertIn("16:00", blk)
         self.assertNotIn("calendar.google.com/calendar/render", blk)
 
+    def test_12_cancel_booking_via_avatar_deletes_db_frees_slot_and_ignores_payment_question(self):
+        # Crear dos citas: 24 dic 14:00 y 26 dic 10:00
+        c24 = rb.process_and_persist_booking(
+            msg="Quiero una cita de peluquería para el día 24 a las 2 pm",
+            client_info=self.client_info,
+            body={},
+            approval_mode="auto",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        c26 = rb.process_and_persist_booking(
+            msg="Quiero una cita de peluquería para el día 26 a las 10 am",
+            client_info=self.client_info,
+            body={},
+            approval_mode="auto",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        self.assertIsNotNone(c24)
+        self.assertIsNotNone(c26)
+        self.created_cita_ids.extend([c24["cita_id"], c26["cita_id"]])
+
+        c_info_two = {
+            **self.client_info,
+            "active_appointments": [
+                {
+                    "id": c24["cita_id"],
+                    "codigo": c24["codigo"],
+                    "area": "grooming",
+                    "fecha_hora": "2026-12-24 14:00:00-04:00",
+                    "estado": "confirmada",
+                    "step_index": 0,
+                    "notas": "Baño Estándar Premium",
+                    "mascota_id": c24.get("pet_id"),
+                    "mascota_nombre": "LunaTest",
+                },
+                {
+                    "id": c26["cita_id"],
+                    "codigo": c26["codigo"],
+                    "area": "grooming",
+                    "fecha_hora": "2026-12-26 10:00:00-04:00",
+                    "estado": "confirmada",
+                    "step_index": 0,
+                    "notas": "Baño Estándar Premium",
+                    "mascota_id": c26.get("pet_id"),
+                    "mascota_nombre": "LunaTest",
+                },
+            ],
+        }
+
+        # 1. Pregunta de pago ("¿Cuánto debo cancelar por el servicio?") NO debe cancelar la cita
+        pay_res = rb.process_and_persist_booking(
+            msg="¿Cuánto debo cancelar por el baño del 26?",
+            client_info=c_info_two,
+            body={},
+            approval_mode="auto",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        self.assertTrue(pay_res is None or not pay_res.get("cancelled"), "Pregunta de pago no debe cancelar la cita")
+
+        # 2. Frase literal de Bellita: cancelar la del 26 de diciembre a las 10 am
+        canc = rb.process_and_persist_booking(
+            msg="La reserva que tengo para el dia 26 de diciembre a las 10 am no podre ir ya que nos iremos de viaje puedes cancelarla?",
+            client_info=c_info_two,
+            body={},
+            approval_mode="auto",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        self.assertIsNotNone(canc)
+        self.assertTrue(canc.get("cancelled"))
+        self.assertEqual(canc.get("codigo"), c26["codigo"])
+        self.assertEqual(canc.get("date"), "2026-12-26")
+        self.assertEqual(canc.get("time"), "10:00")
+
+        # 3. Verificar en BD: 26 dic quedó activo=FALSE y estado='cancelada'; 24 dic sigue INTACTA!
+        r26 = db.q("SELECT estado, activo FROM citas WHERE id=%s", (c26["cita_id"],), one=True)
+        r24 = db.q("SELECT estado, activo FROM citas WHERE id=%s", (c24["cita_id"],), one=True)
+        self.assertEqual(r26["estado"], "cancelada")
+        self.assertFalse(bool(r26["activo"]))
+        self.assertEqual(r24["estado"], "confirmada")
+        self.assertTrue(bool(r24["activo"]))
+
+        # 4. Bloque factual para Leia sin enlace de Google Calendar
+        blk = rb.build_portal_live_data_block(
+            role="client",
+            user_message="puedes cancelarla?",
+            trusted_session=self.trusted_client_session,
+            client_info=c_info_two,
+            bcv_cfg=self.bcv_cfg,
+            booking_result=canc,
+        )
+        self.assertIn("[RESERVA_CANCELADA_Y_ELIMINADA_EN_PORTAL_Y_CALENDARIO]", blk)
+        self.assertIn(c26["codigo"], blk)
+        self.assertNotIn("calendar.google.com/calendar/render", blk)
+
 
 if __name__ == "__main__":
     unittest.main()

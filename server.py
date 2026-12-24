@@ -10865,10 +10865,33 @@ async def teamily_chat(
                             booking_result_pre.get("tutor_id")
                             or (_tutor_obj.get("id") if isinstance(_tutor_obj, dict) else None)
                         )
+                        _is_cancelled = bool(booking_result_pre.get("cancelled"))
                         _is_rescheduled = bool(booking_result_pre.get("rescheduled"))
                         _is_auto_confirmed = str(booking_result_pre.get("estado") or "").strip().lower() == "confirmada"
                         if ctx_cache_key and ctx_cache_key in SESSION_CONTEXT_CACHE:
                             SESSION_CONTEXT_CACHE.pop(ctx_cache_key, None)
+                        if _is_cancelled and not booking_result_pre.get("pet_received"):
+                            # Purgar integralmente la tarjeta del caché de Control de Turnos del servidor
+                            _c_code = str(booking_result_pre["codigo"]).strip().lower()
+                            _c_no_hash = _c_code.lstrip("#")
+                            with _live_pet_status_lock:
+                                _rm_keys = []
+                                for _k_st, _v_st in list(_live_pet_status_cache.items()):
+                                    _kl = str(_k_st or "").strip().lower()
+                                    _vc = str((_v_st or {}).get("codigo") or "").strip().lower() if isinstance(_v_st, dict) else ""
+                                    _vt = str((_v_st or {}).get("turnTicket") or "").strip().lower() if isinstance(_v_st, dict) else ""
+                                    if (
+                                        _kl == f"appt-{_c_code}" or _kl == _c_code or _kl.lstrip("#") == _c_no_hash
+                                        or (_vc and (_vc == _c_code or _vc.lstrip("#") == _c_no_hash))
+                                        or (_vt and (_vt == _c_code or _vt.lstrip("#") == _c_no_hash))
+                                    ):
+                                        _rm_keys.append(_k_st)
+                                if _rm_keys:
+                                    for _rk in _rm_keys:
+                                        _live_pet_status_cache.pop(_rk, None)
+                                    global _live_pet_status_revision
+                                    _live_pet_status_revision += 1
+                                    _save_live_pet_status_to_disk()
                         _evt_payload = {
                             "id": booking_result_pre["codigo"],
                             "codigo": booking_result_pre["codigo"],
@@ -10879,20 +10902,25 @@ async def teamily_chat(
                             "previous_date": booking_result_pre.get("previous_date") or "",
                             "previous_time": booking_result_pre.get("previous_time") or "",
                             "rescheduled": _is_rescheduled,
+                            "cancelled": _is_cancelled,
+                            "pet_received": bool(booking_result_pre.get("pet_received")),
                             "pet": booking_result_pre.get("pet") or "Consentido VIP",
                             "tutor": booking_result_pre.get("tutor") or "Cliente VIP",
                             "service": booking_result_pre.get("service") or "Servicio VIP",
                             "phone": booking_result_pre.get("phone") or "",
-                            "estado": booking_result_pre.get("estado") or ("confirmada" if _is_auto_confirmed else "pendiente"),
-                            "status": booking_result_pre.get("status") or ("Aprobado por IA Leia 🤖" if _is_auto_confirmed else "Pendiente por Aprobación Staff"),
+                            "estado": booking_result_pre.get("estado") or ("cancelada" if _is_cancelled else ("confirmada" if _is_auto_confirmed else "pendiente")),
+                            "status": booking_result_pre.get("status") or ("Cancelada por el cliente" if _is_cancelled else ("Aprobado por IA Leia 🤖" if _is_auto_confirmed else "Pendiente por Aprobación Staff")),
                             "auto_approved": _is_auto_confirmed,
                         }
                         _push_live_reservation_event(
-                            event_type=("RESERVATION_APPROVED" if (_is_auto_confirmed or _is_rescheduled) else "RESERVATION_CREATED"),
+                            event_type=(
+                                "RESERVATION_CANCELLED" if _is_cancelled
+                                else ("RESERVATION_APPROVED" if (_is_auto_confirmed or _is_rescheduled) else "RESERVATION_CREATED")
+                            ),
                             payload=_evt_payload,
                             source=(
-                                "server_leia_reschedule" if _is_rescheduled
-                                else ("server_leia_auto_approve" if _is_auto_confirmed else "server_leia_booking")
+                                "server_leia_cancel" if _is_cancelled
+                                else ("server_leia_reschedule" if _is_rescheduled else ("server_leia_auto_approve" if _is_auto_confirmed else "server_leia_booking"))
                             ),
                         )
                     except Exception:

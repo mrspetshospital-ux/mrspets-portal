@@ -882,6 +882,13 @@ class CalendarEngine:
                 "reason": str(e),
             }
 
+    def get_google_calendar_id(self) -> str:
+        return (
+            os.environ.get("GOOGLE_CALENDAR_ID", "").strip()
+            or str((self.config or {}).get("google_calendar_id") or "").strip()
+            or "mrspetshospital@gmail.com"
+        )
+
     def delete_appointment_from_google_calendar(self, codigo: str) -> dict:
         """
         Elimina de Google Calendar (API v3) cualquier evento vinculado a mrs_pets_code=codigo.
@@ -950,6 +957,9 @@ class CalendarEngine:
                 "deleted_count": len(deleted_ids),
                 "reason": str(e),
             }
+
+    def delete_from_google_calendar(self, codigo: str) -> dict:
+        return self.delete_appointment_from_google_calendar(codigo)
 
     def build_make_gcal_payload(self, event_type: str, item_data: dict) -> dict:
         """

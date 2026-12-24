@@ -566,9 +566,12 @@
             window.adminEngine.purgeReservationEverywhere(data, { isPetReceived: Boolean(data && data.pet_received) });
           }
           if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
-            window.adminEngine.loadLiveAgenda();
+            window.adminEngine.loadLiveAgenda(true);
           }
-          if (!isStaff) {
+          if (isStaff) {
+            this.showStaffCancelledBanner(data, eventObj.id);
+            this.playChime('warning');
+          } else {
             this.showClientCancelledBanner(data, eventObj.id);
             this.playChime('warning');
           }
@@ -882,12 +885,59 @@
     /**
      * 3. BANNER: Reserva Cancelada / Reprogramación
      */
+    showStaffCancelledBanner(data, eventId) {
+      const bannerId = `banner-staff-cancelled-${eventId || Date.now()}`;
+      if (document.getElementById(bannerId)) return;
+
+      const pet = data.pet || data.petName || 'Mascota VIP';
+      const tutor = data.tutor || data.owner || 'Cliente VIP';
+      const code = data.codigo || data.id || 'RES';
+      const dateStr = data.date || '';
+      const timeStr = data.time || '';
+
+      const banner = this.createBaseBanner(bannerId, '#EF4444', 'linear-gradient(135deg, #450A0A 0%, #0F172A 100%)', 'rgba(239,68,68,0.5)');
+
+      banner.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:10px;">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <div style="width:40px; height:40px; border-radius:50%; background:linear-gradient(135deg, #EF4444, #991B1B); display:flex; align-items:center; justify-content:center; font-size:1.35rem;">
+              🚫
+            </div>
+            <div>
+              <div style="font-weight:900; font-size:0.98rem; color:#FCA5A5;">
+                Reserva Cancelada y Eliminada
+              </div>
+              <div style="font-size:0.74rem; color:#CBD5E1;">
+                Código <strong style="color:#FDE047;">${code}</strong> • Agenda y turnos actualizados
+              </div>
+            </div>
+          </div>
+          <button type="button" onclick="liveNotify.dismiss('${bannerId}')" style="background:none; border:none; color:#94A3B8; font-size:1.2rem; cursor:pointer;">✕</button>
+        </div>
+
+        <div style="background:rgba(255,255,255,0.08); border-radius:12px; padding:11px; margin-bottom:10px; font-size:0.84rem; line-height:1.45; color:#F8FAFC;">
+          <div>🐾 <strong>${pet}</strong> • Tutor: <strong>${tutor}</strong></div>
+          ${(dateStr || timeStr) ? `<div style="margin-top:4px; color:#FCA5A5; font-weight:700;">📅 Horario liberado: ${dateStr}${timeStr ? ` a las ${timeStr} (hora VZLA)` : ''}</div>` : ''}
+          <div style="margin-top:4px; font-size:0.75rem; color:#A7F3D0;">✅ Eliminada del calendario, Google Calendar y Control de Turnos.</div>
+        </div>
+
+        <button type="button" onclick="liveNotify.dismiss('${bannerId}')" style="width:100%; background:#EF4444; color:white; font-weight:800; border:none; padding:8px 12px; border-radius:10px; cursor:pointer; font-size:0.8rem;">
+          Entendido
+        </button>
+      `;
+
+      this.mountBanner(banner, bannerId, 16000);
+    }
+
     showClientCancelledBanner(data, eventId) {
       const bannerId = `banner-cancelled-${eventId || Date.now()}`;
       if (document.getElementById(bannerId)) return;
 
       const pet = data.pet || data.petName || 'tu mascota';
       const tutor = data.tutor || data.owner || 'Tutor VIP';
+      const code = data.codigo || data.id || '';
+      const dateStr = data.date || '';
+      const timeStr = data.time || '';
       const waUrl = data.waUrl || `https://wa.me/584146799510`;
       const waPhone = data.waPhone || '+58 414-6799510';
 
@@ -897,14 +947,14 @@
         <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:10px;">
           <div style="display:flex; align-items:center; gap:10px;">
             <div style="width:40px; height:40px; border-radius:50%; background:linear-gradient(135deg, #EF4444, #991B1B); display:flex; align-items:center; justify-content:center; font-size:1.4rem;">
-              ⚠️
+              🚫
             </div>
             <div>
               <div style="font-weight:900; font-size:1rem; color:#FCA5A5;">
-                Reserva Cancelada / Ajuste de Agenda
+                Reserva Cancelada y Eliminada
               </div>
               <div style="font-size:0.75rem; color:#CBD5E1;">
-                Notificación para ${tutor}
+                ${code ? `Código <strong style="color:#FDE047;">${code}</strong> • ` : ''}Notificación para ${tutor}
               </div>
             </div>
           </div>
@@ -913,10 +963,10 @@
 
         <div style="background:rgba(255,255,255,0.08); border-radius:12px; padding:12px; margin-bottom:12px; font-size:0.85rem; line-height:1.45;">
           <p style="margin:0 0 6px 0; color:#F8FAFC;">
-            La solicitud para <strong>${pet}</strong> ha sido cancelada o requiere ajuste de horario. Por favor selecciona otro turno libre en la agenda o comunícate directamente con nuestro staff.
+            La reservación ${code ? `<strong>${code}</strong> ` : ''}para <strong>${pet}</strong>${(dateStr || timeStr) ? ` (${dateStr}${timeStr ? ` a las ${timeStr}` : ''})` : ''} ha sido cancelada y eliminada de la agenda. Ese horario ya quedó liberado.
           </p>
           <div style="background:rgba(37,211,102,0.15); border:1px solid #25D366; border-radius:8px; padding:5px 8px; font-size:0.74rem; color:#A7F3D0;">
-            📲 Notificación enviada por WhatsApp al tutor (${waPhone})
+            📲 Notificación registrada para el tutor (${waPhone})
           </div>
         </div>
 

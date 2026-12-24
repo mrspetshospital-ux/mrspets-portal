@@ -1157,8 +1157,18 @@
 
                     if (data && data.booking && (data.booking.codigo || data.booking.id)) {
                         const bkState = String(data.booking.estado || '').toLowerCase();
-                        const isAutoConfirmed = bkState === 'confirmada' || Boolean(data.booking.rescheduled);
-                        if (isAutoConfirmed) {
+                        const isCancelled = Boolean(data.booking.cancelled) || bkState === 'cancelada';
+                        const isAutoConfirmed = !isCancelled && (bkState === 'confirmada' || Boolean(data.booking.rescheduled));
+                        if (isCancelled) {
+                            if (window.liveNotificationEngine && typeof window.liveNotificationEngine.evaluateForLocalView === 'function') {
+                                window.liveNotificationEngine.evaluateForLocalView({
+                                    id: `AUTO-CANC-${data.booking.codigo || data.booking.id}-${data.booking.date || ''}-${data.booking.time || ''}`,
+                                    type: 'RESERVATION_CANCELLED',
+                                    payload: data.booking,
+                                    _server_scoped: true
+                                });
+                            }
+                        } else if (isAutoConfirmed) {
                             // Aprobación automática o reprogramación: mostrar screen pop de confirmación al cliente de inmediato
                             // (con deduplicación lógica por código+fecha+hora para evitar doble banner cuando llegue el poll del servidor)
                             if (window.liveNotificationEngine && typeof window.liveNotificationEngine.evaluateForLocalView === 'function') {

@@ -419,9 +419,21 @@ def build_portal_live_data_block(
         if len(avail_lines) > 1:
             sections.append("\n".join(avail_lines))
 
-    # 3. Datos de reserva recién procesada o reprogramada (solo para sesión verificada)
+    # 3. Datos de reserva recién procesada, reprogramada o cancelada (solo para sesión verificada)
     if is_verified and isinstance(booking_result, dict):
-        if booking_result.get("codigo") and booking_result.get("rescheduled"):
+        if booking_result.get("codigo") and booking_result.get("cancelled"):
+            sections.append(
+                "[RESERVA_CANCELADA_Y_ELIMINADA_EN_PORTAL_Y_CALENDARIO]\n"
+                f"• Código de reservación cancelada y eliminada: {booking_result.get('codigo')}\n"
+                f"• Consentido(a): {booking_result.get('pet')}\n"
+                f"• Servicio / Área: {booking_result.get('service')} ({booking_result.get('area')})\n"
+                f"• Horario YA LIBERADO en calendario: {booking_result.get('date')} a las {booking_result.get('time')} (hora Venezuela)\n"
+                "• INSTRUCCIÓN OBLIGATORIA: Confirma al cliente con calidez que su reserva "
+                f"{booking_result.get('codigo')} del {booking_result.get('date')} a las {booking_result.get('time')} "
+                "YA QUEDÓ CANCELADA y eliminada de la agenda, y que ese horario ya fue liberado. "
+                "No digas que queda pendiente de revisión ni incluyas enlaces de Google Calendar ni correos internos."
+            )
+        elif booking_result.get("codigo") and booking_result.get("rescheduled"):
             p_usd = float(booking_result.get("price_usd") or 0.0)
             p_bs = float(booking_result.get("price_bs") or round(p_usd * eff_rate, 2))
             sections.append(
@@ -1474,6 +1486,174 @@ def process_and_persist_booking(
                             parsed_date = prop_d
                             inherited_date_from_proposal = True
                         break
+
+    # =========================================================================
+    # CANCELACIÓN ATÓMICA DE CITA EXISTENTE DESDE EL AVATAR (ANTES DE REPROGRAMAR O CREAR)
+    # =========================================================================
+    is_payment_question = bool(
+        re.search(
+            r"\b(?:cu[aá]nto|monto|precio|tarifa|c[oó]mo|d[oó]nde|pagar|pago|abonar|transferir|zelle|pago\s*m[oó]vil)\b.{0,30}\bcancelar\b"
+            r"|\bcancelar\b.{0,25}\b(?:usd|d[oó]lares|bs|bol[ií]vares|monto|factura|servicio|pago|zelle)\b",
+            lower,
+        )
+    )
+    cancel_triggers = [
+        "cancelar", "cancela", "cancelarla", "cancelarlo", "cancelarme", "cancelación", "cancelacion",
+        "anular", "anula", "anularla", "anularlo", "eliminar mi reserva", "eliminar la reserva",
+        "borrar mi reserva", "borrar la reserva", "quitar la reserva", "quitar mi reserva"
+    ]
+    is_cancel_intent = (
+        not is_payment_question
+        and any(ct in lower for ct in cancel_triggers)
+    )
+    if is_cancel_intent and trusted_session and isinstance(client_info.get("tutor"), dict) and client_info["tutor"].get("id"):
+        tutor_c = client_info["tutor"]
+        mascotas_c = client_info.get("mascotas", [])
+        vzla_now_c = datetime.now(timezone(timedelta(hours=-4)))
+        vzla_today_c = vzla_now_c.strftime("%Y-%m-%d")
+        active_own_c = [
+            ap for ap in (client_info.get("active_appointments") or [])
+            if not str(ap.get("codigo") or "").upper().startswith("AUDIT-")
+            and str(ap.get("estado") or "").lower() != "cancelada"
+        ]
+        if not active_own_c:
+            try:
+                active_own_c = db.q(
+                    """SELECT c.id, c.codigo, c.area, c.fecha_hora, c.estado, c.step_index, c.notas,
+                              m.id AS mascota_id, m.nombre AS mascota_nombre
+                       FROM citas c
+                       JOIN mascotas m ON m.id = c.mascota_id
+                       WHERE m.tutor_id=%s AND c.activo=TRUE
+                         AND UPPER(COALESCE(c.codigo, '')) NOT LIKE 'AUDIT-%%'
+                         AND LOWER(COALESCE(c.estado, '')) <> 'cancelada'
+                       ORDER BY c.fecha_hora ASC""",
+                    (int(tutor_c["id"]),),
+                ) or []
+            except Exception:
+                active_own_c = []
+
+        future_own_c = [
+            ap for ap in active_own_c
+            if _format_vzla_datetime(ap.get("fecha_hora"))[:10] >= vzla_today_c
+        ]
+        pool_c = future_own_c if future_own_c else active_own_c
+
+        chosen_c = None
+        msg_up_c = f"{msg} {recent_ctx_lower}".upper()
+        # 1) Por código explícito
+        for ap in pool_c:
+            c_up = str(ap.get("codigo") or "").strip().upper()
+            if c_up and c_up in msg_up_c:
+                chosen_c = ap
+                break
+        # 2) Por fecha (y hora si se indicó) en el mensaje actual
+        if not chosen_c and (explicit_date_in_msg or day_hint_in_msg is not None):
+            wanted_d_c = parsed_date
+            if not wanted_d_c and day_hint_in_msg is not None:
+                cand_m_c = vzla_now_c.month
+                cand_y_c = vzla_now_c.year
+                if day_hint_in_msg < vzla_now_c.day:
+                    cand_m_c += 1
+                    if cand_m_c > 12:
+                        cand_m_c = 1
+                        cand_y_c += 1
+                try:
+                    wanted_d_c = datetime(cand_y_c, cand_m_c, day_hint_in_msg).strftime("%Y-%m-%d")
+                except Exception:
+                    wanted_d_c = None
+            if wanted_d_c:
+                day_matches = [ap for ap in pool_c if _format_vzla_datetime(ap.get("fecha_hora")).startswith(wanted_d_c)]
+                if len(day_matches) == 1:
+                    chosen_c = day_matches[0]
+                elif len(day_matches) > 1 and parsed_time:
+                    for ap in day_matches:
+                        if _format_vzla_datetime(ap.get("fecha_hora"))[11:16] == parsed_time:
+                            chosen_c = ap
+                            break
+                    if not chosen_c:
+                        chosen_c = day_matches[0]
+                elif day_matches:
+                    chosen_c = day_matches[0]
+        # 3) Si solo tiene una cita vigente, esa es inequívocamente
+        if not chosen_c and len(pool_c) == 1:
+            chosen_c = pool_c[0]
+
+        if chosen_c and chosen_c.get("id") and chosen_c.get("codigo"):
+            ex_id_c = int(chosen_c["id"])
+            ex_code_c = str(chosen_c["codigo"]).strip()
+            ex_area_c = str(chosen_c.get("area") or "grooming").strip().lower()
+            ex_pet_c = str(chosen_c.get("mascota_nombre") or (mascotas_c[0].get("nombre") if mascotas_c else "Consentido VIP"))
+            ex_srv_c = str(chosen_c.get("notas") or f"Servicio {ex_area_c}").split("•")[0].strip()
+            ex_step_c = int(chosen_c.get("step_index") or 0)
+            pet_received_c = ex_step_c >= 1
+            old_vz_c = _format_vzla_datetime(chosen_c.get("fecha_hora"))
+            old_d_c = old_vz_c[:10] if len(old_vz_c) >= 10 else vzla_today_c
+            old_t_c = old_vz_c[11:16] if len(old_vz_c) >= 16 else "10:00"
+
+            if pet_received_c:
+                db.execute("UPDATE citas SET estado='cancelada' WHERE id=%s", (ex_id_c,))
+            else:
+                db.execute("UPDATE citas SET estado='cancelada', activo=FALSE WHERE id=%s", (ex_id_c,))
+
+            try:
+                import security as _sec_mod_c
+                _sec_mod_c.audit(
+                    "citas",
+                    "CLIENT_CANCEL",
+                    ex_id_c,
+                    campo="estado",
+                    antes=str(chosen_c.get("estado") or "confirmada"),
+                    despues="cancelada",
+                    usuario={"tipo": "cliente", "id": int(tutor_c["id"]), "nombre": str(tutor_c.get("nombre") or "")},
+                )
+            except Exception:
+                pass
+
+            if calendar_engine:
+                try:
+                    calendar_engine._memory_appointments = [
+                        m_a for m_a in (calendar_engine._memory_appointments or [])
+                        if str(m_a.get("codigo") or m_a.get("id")) != ex_code_c
+                    ]
+                    if not pet_received_c and hasattr(calendar_engine, "delete_appointment_from_google_calendar"):
+                        calendar_engine.delete_appointment_from_google_calendar(ex_code_c)
+                    elif not pet_received_c and hasattr(calendar_engine, "delete_from_google_calendar"):
+                        calendar_engine.delete_from_google_calendar(ex_code_c)
+                except Exception as _e_gc_c:
+                    log.warning("Error eliminando cita cancelada de CalendarEngine/Google Calendar: %s", _e_gc_c)
+
+            try:
+                client_info["active_appointments"] = [
+                    ap_m for ap_m in (client_info.get("active_appointments") or [])
+                    if str(ap_m.get("codigo") or "") != ex_code_c
+                ]
+            except Exception:
+                pass
+
+            return {
+                "id": ex_code_c,
+                "codigo": ex_code_c,
+                "cita_id": ex_id_c,
+                "cancelled": True,
+                "pet_received": pet_received_c,
+                "pet": ex_pet_c,
+                "pet_id": chosen_c.get("mascota_id"),
+                "tutor": str(tutor_c.get("nombre") or "Cliente VIP"),
+                "tutor_id": int(tutor_c["id"]),
+                "phone": str(tutor_c.get("telefono") or ""),
+                "area": ex_area_c,
+                "service": ex_srv_c,
+                "date": old_d_c,
+                "time": old_t_c,
+                "estado": "cancelada",
+                "status": "Cancelada por el cliente",
+                "confirmation_text": (
+                    f"🚫 **Reservación Cancelada:** Tu cita `{ex_code_c}` para **{ex_pet_c}** del **{old_d_c} a las {old_t_c}** "
+                    f"(hora Venezuela) ha sido cancelada y eliminada de la agenda. Ese espacio ya quedó liberado."
+                ),
+            }
+        # Si pidió cancelar pero no especificó cuál de varias citas, NO crear una reserva nueva accidentalmente
+        return None
 
     # Si no hay gatillo ni en el mensaje actual ni contexto previo de reserva en el hilo, no agendar
     if not has_direct_trigger and not (has_thread_booking_ctx and target_time):
