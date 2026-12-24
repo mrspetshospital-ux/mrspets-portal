@@ -169,7 +169,9 @@ class AdminEngine {
 
   init() {
     this.loadPatientsFromStorage();
-    this.loadReservationsFromStorage();
+    if (!this._hasLoadedLiveAgenda) {
+      this.loadReservationsFromStorage();
+    }
     this.loadBlockedSlotsFromStorage();
     this.loadStaffFromStorage();
     this.loadCatalogFromStorage();
@@ -184,7 +186,7 @@ class AdminEngine {
     this.renderPendingAppointmentsManager();
     this.renderAgendaManager();
     const largeCalModal = document.getElementById('modal-large-calendar');
-    if (largeCalModal && largeCalModal.classList.contains('active') && typeof this.renderLargeCalendarModalContent === 'function') {
+    if (largeCalModal && (largeCalModal.classList.contains('active') || largeCalModal.style.display === 'flex') && typeof this.renderLargeCalendarModalContent === 'function') {
       this.renderLargeCalendarModalContent();
     }
     this.renderStatusManager();
@@ -578,7 +580,7 @@ class AdminEngine {
     this.renderPendingAppointmentsManager();
     this.renderAgendaManager();
     const largeCalModal = document.getElementById('modal-large-calendar');
-    if (largeCalModal && largeCalModal.classList.contains('active') && typeof this.renderLargeCalendarModalContent === 'function') {
+    if (largeCalModal && (largeCalModal.classList.contains('active') || largeCalModal.style.display === 'flex') && typeof this.renderLargeCalendarModalContent === 'function') {
       this.renderLargeCalendarModalContent();
     }
     this.renderStatusManager();
@@ -4460,7 +4462,7 @@ class AdminEngine {
     this._lastLiveAgendaFetchAt = nowMs;
     this._hasLoadedLiveAgenda = true;
     try {
-      const res = await fetch('/api/v1/calendario/eventos', { credentials: 'same-origin' });
+      const res = await fetch('/api/v1/calendario/eventos', { credentials: 'same-origin', cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         const parseServerDateTime = (c) => {

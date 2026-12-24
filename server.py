@@ -4680,10 +4680,13 @@ def _normalize_cita_vzla(row: dict) -> dict:
 @app.get("/api/v1/calendario/eventos")
 def get_calendar_events_endpoint(
     request: Request,
+    response: Response,
     desde: Optional[str] = Query(None),
     hasta: Optional[str] = Query(None),
     area: Optional[str] = Query(None)
 ):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
     if not calendar_engine:
         raise HTTPException(500, "Motor de calendario no inicializado")
 
@@ -5065,6 +5068,49 @@ async def cancel_calendar_appointment_endpoint(code_or_id: str, request: Request
             )
 
         if not c:
+            # Si existía únicamente en memoria (cita temporal/huérfana), purgarla también de RAM y Google Calendar
+            mem_match = None
+            if calendar_engine and calendar_engine._memory_appointments:
+                target_l = str(code_or_id).strip().lower()
+                for m_a in list(calendar_engine._memory_appointments):
+                    m_code = str(m_a.get("codigo") or m_a.get("id") or "").strip()
+                    if m_code.lower() == target_l:
+                        mem_match = m_a
+                        break
+                if mem_match:
+                    mem_code = str(mem_match.get("codigo") or mem_match.get("id") or code_or_id).strip()
+                    calendar_engine._memory_appointments = [
+                        m_a for m_a in (calendar_engine._memory_appointments or [])
+                        if str(m_a.get("codigo") or m_a.get("id") or "").strip().lower() != mem_code.lower()
+                    ]
+                    if hasattr(calendar_engine, "delete_from_google_calendar"):
+                        try:
+                            calendar_engine.delete_from_google_calendar(mem_code)
+                        except Exception:
+                            pass
+                    try:
+                        _push_live_reservation_event(
+                            event_type="RESERVATION_CANCELLED",
+                            payload={
+                                "id": mem_code,
+                                "codigo": mem_code,
+                                "tutor_id": mem_match.get("tutor_id"),
+                                "pet": mem_match.get("pet") or "Mascota VIP",
+                                "tutor": mem_match.get("tutor") or "Cliente VIP",
+                                "phone": mem_match.get("phone") or "",
+                                "area": mem_match.get("area") or "grooming",
+                                "date": mem_match.get("date") or mem_match.get("fecha_dia") or "",
+                                "time": mem_match.get("time") or "",
+                                "pet_received": False,
+                            },
+                            source="server_cancel_memory",
+                        )
+                    except Exception:
+                        pass
+                    return ok(cancelled=True, codigo=mem_code, removed_from_memory=True, kept_in_client_reservations=False)
+            if isinstance(body, dict) and body.get("force_gcal_cleanup") is True and calendar_engine and hasattr(calendar_engine, "delete_from_google_calendar"):
+                gcal_del = calendar_engine.delete_from_google_calendar(str(code_or_id))
+                return ok(cancelled=True, codigo=str(code_or_id), gcal_cleanup=gcal_del, kept_in_client_reservations=False)
             return JSONResponse(
                 status_code=404,
                 content={"ok": False, "status": "not_found", "codigo": code_or_id, "message": "Cita no encontrada o ya cancelada."}

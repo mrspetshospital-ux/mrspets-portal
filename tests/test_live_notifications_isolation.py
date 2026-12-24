@@ -17,6 +17,11 @@ class TestLiveNotificationsRoleIsolation(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(server.app)
         server._LIVE_RESERVATIONS_EVENTS.clear()
+        server._LIVE_EVENTS_HYDRATED = True
+        try:
+            db.execute("DELETE FROM configuracion WHERE clave=%s", (server._LIVE_EVENTS_PERSIST_KEY,))
+        except Exception:
+            pass
         self.created_tutor_ids = []
 
         self.sofia_id = db.execute(
@@ -55,6 +60,11 @@ class TestLiveNotificationsRoleIsolation(unittest.TestCase):
 
     def tearDown(self):
         server._LIVE_RESERVATIONS_EVENTS.clear()
+        server._LIVE_EVENTS_HYDRATED = True
+        try:
+            db.execute("DELETE FROM configuracion WHERE clave=%s", (server._LIVE_EVENTS_PERSIST_KEY,))
+        except Exception:
+            pass
         for tid in self.created_tutor_ids:
             try:
                 db.execute("DELETE FROM tutores WHERE id=%s", (tid,))

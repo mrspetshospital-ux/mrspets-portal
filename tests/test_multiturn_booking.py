@@ -655,6 +655,26 @@ class TestMultiturnBookingAndAntiGhost(unittest.TestCase):
         self.assertIn(c26["codigo"], blk)
         self.assertNotIn("calendar.google.com/calendar/render", blk)
 
+    def test_13_inquiry_or_complaint_never_creates_phantom_booking(self):
+        """Consultas o reclamos sobre reservas existentes (ej. 'sigue saliendo el 26 a las 10') NUNCA deben crear una reserva nueva."""
+        for phrase in [
+            "¿Por qué sigue saliendo la reserva del 26 de diciembre a las 10 am en el calendario?",
+            "Revisa la reserva de grooming del 26 a las 10 am por favor",
+            "Me llegó el screen pop de cancelación pero sigue apareciendo el 26 a las 10 am",
+            "¿Cuáles son mis citas del 26 a las 10?",
+        ]:
+            res = rb.process_and_persist_booking(
+                msg=phrase,
+                client_info=self.client_info,
+                body={},
+                approval_mode="manual",
+                bcv_cfg=self.bcv_cfg,
+                require_verified_session=True,
+                trusted_session=self.trusted_client_session,
+                conversation_memory=[],
+            )
+            self.assertIsNone(res, f"No debía crear reserva fantasma para: {phrase}")
+
 
 if __name__ == "__main__":
     unittest.main()

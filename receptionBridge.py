@@ -1659,6 +1659,26 @@ def process_and_persist_booking(
     if not has_direct_trigger and not (has_thread_booking_ctx and target_time):
         return None
 
+    # Guardia estricta contra falsos positivos: si el mensaje es una consulta, reclamo o verificación
+    # sobre una cita existente (sin verbo explícito de creación), NUNCA crear una reserva nueva por error.
+    inquiry_complaint_markers = [
+        "sigue saliendo", "sigue ahí", "sigue ahi", "sigue hay", "sigue apareciendo",
+        "por qué", "por que", "porque ", "cuál es", "cual es", "cuáles", "cuales",
+        "cuántas", "cuantas", "qué citas", "que citas", "mis citas", "mis reservas",
+        "mis reservaciones", "revisa", "verifica", "comprueba", "no se elimin",
+        "no me lleg", "no ha lleg", "me llegó", "me llego", "screen pop",
+        "ya se cancel", "todavía", "todavia", "aparece en", "en el calendario",
+        "estado de", "estatus de", "status de"
+    ]
+    explicit_create_markers = [
+        "quiero reservar", "deseo reservar", "necesito reservar", "quisiera reservar",
+        "quiero agendar", "deseo agendar", "necesito agendar", "hacer una reserva",
+        "crear una reserva", "nueva reserva", "nueva cita", "otra reserva", "otra cita",
+        "apartar", "separar un turno", "agendar una cita", "reservar para"
+    ]
+    if any(im in lower for im in inquiry_complaint_markers) and not any(cm in lower for cm in explicit_create_markers):
+        return None
+
     # Si no se pudo determinar una hora numérica específica, no se puede agendar cita
     if not target_time:
         return None
@@ -2034,7 +2054,16 @@ def process_and_persist_booking(
 
     # 1. Persistencia en Base de Datos: Tutores y Mascotas
     tutor_id = tutor.get("id") if tutor else None
+    if tutor_id == 9999:
+        tutor_id = None
     try:
+        if not tutor_id and tutor_name:
+            t_existing = db.q(
+                "SELECT id FROM tutores WHERE LOWER(nombre)=LOWER(%s) AND activo=TRUE LIMIT 1",
+                (tutor_name,), one=True
+            )
+            if t_existing and t_existing.get("id"):
+                tutor_id = t_existing["id"]
         if not tutor_id:
             # Crear tutor en BD
             tutor_id = db.execute(
@@ -2047,11 +2076,24 @@ def process_and_persist_booking(
         pet_id = None
         if mascotas:
             for m in mascotas:
+                if m.get("id") == 9999:
+                    continue
                 if str(m.get("nombre", "")).strip().lower() == pet_name.strip().lower():
                     pet_id = m.get("id")
                     break
-            if not pet_id and len(mascotas) > 0:
-                pet_id = mascotas[0].get("id")
+            if not pet_id:
+                for m in mascotas:
+                    if m.get("id") and m.get("id") != 9999:
+                        pet_id = m.get("id")
+                        break
+
+        if not pet_id and tutor_id:
+            m_existing = db.q(
+                "SELECT id FROM mascotas WHERE tutor_id=%s AND LOWER(nombre)=LOWER(%s) AND activo=TRUE LIMIT 1",
+                (tutor_id, pet_name), one=True
+            )
+            if m_existing and m_existing.get("id"):
+                pet_id = m_existing["id"]
 
         if not pet_id and tutor_id:
             # Crear mascota en BD
@@ -2118,6 +2160,11 @@ def process_and_persist_booking(
                 )
             except Exception as _e_ins2:
                 log.warning("Fallo en persistencia de cita en Postgres: %s", _e_ins2)
+
+    # Nunca crear citas fantasma en RAM/Google Calendar si PostgreSQL está activo y falló la inserción
+    if getattr(db, "IS_POSTGRES", False) and cita_id is None:
+        log.warning("Abortando cita fantasma %s sin persistencia real en PostgreSQL.", appt_code)
+        return None
 
     # 4. Generación de Enlace Directo a Google Calendar
     try:
