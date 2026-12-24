@@ -5033,8 +5033,24 @@ async def cancel_calendar_appointment_endpoint(code_or_id: str, request: Request
                 (int(c["id"]),)
             )
             with _live_pet_status_lock:
-                if f"APPT-{codigo_real}" in _live_pet_status_cache:
-                    _live_pet_status_cache.pop(f"APPT-{codigo_real}", None)
+                code_l = codigo_real.strip().lower()
+                code_no_hash = code_l.lstrip("#")
+                keys_to_remove = []
+                for k_st, v_st in list(_live_pet_status_cache.items()):
+                    kl = str(k_st or "").strip().lower()
+                    v_code = str((v_st or {}).get("codigo") or "").strip().lower() if isinstance(v_st, dict) else ""
+                    v_ticket = str((v_st or {}).get("turnTicket") or "").strip().lower() if isinstance(v_st, dict) else ""
+                    if (
+                        kl == f"appt-{code_l}"
+                        or kl == code_l
+                        or kl.lstrip("#") == code_no_hash
+                        or (v_code and (v_code == code_l or v_code.lstrip("#") == code_no_hash))
+                        or (v_ticket and (v_ticket == code_l or v_ticket.lstrip("#") == code_no_hash))
+                    ):
+                        keys_to_remove.append(k_st)
+                if keys_to_remove:
+                    for k_rm in keys_to_remove:
+                        _live_pet_status_cache.pop(k_rm, None)
                     global _live_pet_status_revision
                     _live_pet_status_revision += 1
                     _save_live_pet_status_to_disk()
@@ -8210,6 +8226,149 @@ async def update_pet_status(request: Request):
             "updated_ids": updated_ids,
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
+
+
+@app.post("/api/v1/pet-status/delete")
+async def delete_pet_status_endpoint(request: Request):
+    """
+    Eliminación integral de una tarjeta de Estatus / Control de Turnos y su reserva vinculada
+    (exclusivo para Staff autenticado):
+    1. Purga la tarjeta del caché en vivo (_live_pet_status_cache) y avanza _live_pet_status_revision.
+    2. Si existe una cita vinculada en PostgreSQL (por codigo, id sin APPT- o turnTicket), la cancela
+       integralmente (activo=FALSE, estado='cancelada' si no recibida o forzado desde estatus),
+       retira de _memory_appointments y Google Calendar, y emite RESERVATION_CANCELLED.
+    """
+    global _live_pet_status_revision
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] != "staff":
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    raw_id = str(body.get("id") or "").strip()
+    raw_code = str(body.get("codigo") or "").strip()
+    raw_ticket = str(body.get("turnTicket") or "").strip()
+    derived_code = raw_code or (raw_id[5:] if raw_id.upper().startswith("APPT-") else "") or raw_ticket or raw_id
+
+    cand_set = set()
+    for val in (raw_id, raw_code, raw_ticket, derived_code):
+        v = str(val or "").strip()
+        if not v:
+            continue
+        cand_set.add(v.lower())
+        cand_set.add(v.lower().lstrip("#"))
+        if v.upper().startswith("APPT-"):
+            sub = v[5:].strip()
+            if sub:
+                cand_set.add(sub.lower())
+                cand_set.add(sub.lower().lstrip("#"))
+        else:
+            cand_set.add(f"appt-{v.lower()}")
+
+    removed_cache_ids = []
+    with _live_pet_status_lock:
+        for k_st, v_st in list(_live_pet_status_cache.items()):
+            kl = str(k_st or "").strip().lower()
+            v_code = str((v_st or {}).get("codigo") or "").strip().lower() if isinstance(v_st, dict) else ""
+            v_ticket = str((v_st or {}).get("turnTicket") or "").strip().lower() if isinstance(v_st, dict) else ""
+            if (
+                kl in cand_set
+                or kl.lstrip("#") in cand_set
+                or (v_code and (v_code in cand_set or v_code.lstrip("#") in cand_set))
+                or (v_ticket and (v_ticket in cand_set or v_ticket.lstrip("#") in cand_set))
+            ):
+                _live_pet_status_cache.pop(k_st, None)
+                removed_cache_ids.append(k_st)
+        if removed_cache_ids:
+            _live_pet_status_revision += 1
+            _save_live_pet_status_to_disk()
+
+    cancelled_codigo = None
+    code_candidates = []
+    for c_val in (raw_code, derived_code, raw_ticket):
+        cv = str(c_val or "").strip()
+        if cv and cv not in code_candidates:
+            code_candidates.append(cv)
+            if cv.startswith("#") and cv[1:] not in code_candidates:
+                code_candidates.append(cv[1:])
+            elif cv.isdigit() and f"#{cv}" not in code_candidates:
+                code_candidates.append(f"#{cv}")
+
+    matched_cita = None
+    for code_try in code_candidates:
+        try:
+            row = db.q(
+                """SELECT c.*, m.nombre AS mascota_nombre, t.id AS tutor_id, t.nombre AS tutor_nombre, t.telefono AS tutor_telefono
+                   FROM citas c
+                   JOIN mascotas m ON m.id = c.mascota_id
+                   JOIN tutores t ON t.id = m.tutor_id
+                   WHERE c.codigo=%s AND c.activo=TRUE LIMIT 1""",
+                (code_try,), one=True
+            )
+            if row:
+                matched_cita = row
+                break
+        except Exception:
+            pass
+
+    if matched_cita:
+        cancelled_codigo = str(matched_cita.get("codigo") or derived_code)
+        try:
+            db.execute(
+                "UPDATE citas SET estado='cancelada', activo=FALSE WHERE id=%s",
+                (int(matched_cita["id"]),)
+            )
+        except Exception as _e_del_db:
+            log.warning("Error cancelando cita vinculada desde pet-status/delete (%s): %s", cancelled_codigo, _e_del_db)
+
+        if calendar_engine:
+            calendar_engine._memory_appointments = [
+                m_appt for m_appt in (calendar_engine._memory_appointments or [])
+                if str(m_appt.get("codigo") or m_appt.get("id") or "").strip().lower() not in cand_set
+            ]
+            if hasattr(calendar_engine, "delete_from_google_calendar"):
+                try:
+                    calendar_engine.delete_from_google_calendar(cancelled_codigo)
+                except Exception:
+                    pass
+
+        try:
+            c_norm = _normalize_cita_vzla(matched_cita)
+            _push_live_reservation_event(
+                event_type="RESERVATION_CANCELLED",
+                payload={
+                    "id": cancelled_codigo,
+                    "codigo": cancelled_codigo,
+                    "tutor_id": matched_cita.get("tutor_id"),
+                    "pet": c_norm.get("mascota_nombre", "Mascota VIP"),
+                    "tutor": c_norm.get("tutor_nombre", "Cliente VIP"),
+                    "phone": c_norm.get("tutor_telefono", ""),
+                    "area": c_norm.get("area", "grooming"),
+                    "date": c_norm.get("date") or "",
+                    "time": c_norm.get("time") or "",
+                    "pet_received": False,
+                },
+                source="server_status_delete",
+            )
+        except Exception:
+            pass
+    elif calendar_engine and cand_set:
+        calendar_engine._memory_appointments = [
+            m_appt for m_appt in (calendar_engine._memory_appointments or [])
+            if str(m_appt.get("codigo") or m_appt.get("id") or "").strip().lower() not in cand_set
+        ]
+
+    return ok(
+        status="deleted",
+        removed_cache_ids=removed_cache_ids,
+        cancelled_codigo=cancelled_codigo,
+        revision=_live_pet_status_revision,
+    )
 
 
 @app.get("/api/agent-studio/config")
@@ -11995,13 +12154,18 @@ def serve_splash_video():
 @app.get("/root.html")
 @app.get("/index.html")
 def root_page():
+    no_cache_headers = {
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
     root_path = os.path.join(STATIC_DIR, "root.html")
     if os.path.exists(root_path):
-        return FileResponse(root_path)
+        return FileResponse(root_path, headers=no_cache_headers)
     index_path = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(index_path):
-        return FileResponse(index_path)
-    return HTMLResponse("<h1>Mrs. Pets VIP Portal</h1><p>Archivo root.html no encontrado.</p>")
+        return FileResponse(index_path, headers=no_cache_headers)
+    return HTMLResponse("<h1>Mrs. Pets VIP Portal</h1><p>Archivo root.html no encontrado.</p>", headers=no_cache_headers)
 
 
 @app.get("/historico")

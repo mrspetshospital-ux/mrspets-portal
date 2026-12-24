@@ -3757,43 +3757,30 @@ class AdminEngine {
 
     const petName = appt.pet || 'Mascota';
     const tutorName = appt.tutor || 'Cliente VIP';
-    const apptId = appt.id || pendingId || 'Reserva';
+    const apptId = appt.codigo || appt.id || pendingId || 'Reserva';
 
-    // Synchronize removal from petStatusEngine and adminEngine.patientsStatus
-    if (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) {
-      window.petStatusEngine.pets = window.petStatusEngine.pets.filter(p => {
-        if (!p) return false;
-        const matchId = p.id === apptId || p.id === pendingId;
-        const matchPetTutor = p.petName && p.ownerName &&
-          p.petName.toLowerCase() === petName.toLowerCase() &&
-          p.ownerName.toLowerCase() === tutorName.toLowerCase();
-        return !matchId && !matchPetTutor;
-      });
-      window.petStatusEngine.savePetsToStorage();
-    }
-
-    if (Array.isArray(this.patientsStatus)) {
-      this.patientsStatus = this.patientsStatus.filter(p => {
-        if (!p) return false;
-        const matchId = p.id === apptId || p.id === pendingId;
-        const matchPetTutor = (p.petName || p.name) && (p.ownerName || p.owner) &&
-          (p.petName || p.name).toLowerCase() === petName.toLowerCase() &&
-          (p.ownerName || p.owner).toLowerCase() === tutorName.toLowerCase();
-        return !matchId && !matchPetTutor;
-      });
-      this.savePatientsToStorage();
+    // Eliminación integral local + persistencia real en PostgreSQL / Google Calendar / Control de Turnos
+    this.purgeReservationEverywhere(appt, { forceRemoveStatus: true });
+    if (apptId && apptId !== 'Reserva') {
+      fetch(`/api/v1/calendario/citas/${encodeURIComponent(apptId)}/cancelar`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ received: false })
+      }).catch(() => {});
+      fetch('/api/v1/pet-status/delete', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: `APPT-${apptId}`, codigo: apptId, turnTicket: apptId })
+      }).catch(() => {});
     }
 
     if (window.clinicaEngine && typeof window.clinicaEngine.refreshPendingApprovalsNotifications === 'function') {
       window.clinicaEngine.refreshPendingApprovalsNotifications();
     }
 
-    this.refreshAllOperationalViews();
-    if (window.petStatusEngine && typeof window.petStatusEngine.render === 'function') {
-      window.petStatusEngine.render();
-    }
-
-    if (window.app) window.app.showToast(`❌ Cita ${apptId} (${petName}) RECHAZADA. Solicitud eliminada de la bandeja y del control de estatus.`, 'warning');
+    if (window.app) window.app.showToast(`❌ Cita ${apptId} (${petName}) RECHAZADA. Solicitud eliminada de la bandeja, calendario y control de turnos.`, 'warning');
     if (window.whatsappSim && typeof window.whatsappSim.sendPreset === 'function') {
       window.whatsappSim.sendPreset(`Hola *${tutorName}*, tu solicitud de reserva *${apptId}* para *${petName}* el *${appt.date || ''} @ ${appt.time || ''}* ha sido *RECHAZADA* por el personal de operaciones debido a ajuste de agenda. Por favor comunícate con Leia Concierge al +58 414-6799510 para seleccionar un nuevo horario.`);
     }
@@ -3820,61 +3807,31 @@ class AdminEngine {
     }
     this.saveReservationsToStorage();
 
-    const petName = appt.pet || 'Mascota';
-    const tutorName = appt.tutor || 'Cliente VIP';
-    const apptId = appt.id || pendingId || 'Reserva';
+    const apptId = appt.codigo || appt.id || pendingId || 'Reserva';
 
-    // Synchronize removal from petStatusEngine and adminEngine.patientsStatus & bookedAppointments
-    if (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) {
-      window.petStatusEngine.pets = window.petStatusEngine.pets.filter(p => {
-        if (!p) return false;
-        const matchId = p.id === apptId || p.id === pendingId;
-        const matchPetTutor = p.petName && p.ownerName &&
-          p.petName.toLowerCase() === petName.toLowerCase() &&
-          p.ownerName.toLowerCase() === tutorName.toLowerCase();
-        return !matchId && !matchPetTutor;
-      });
-      window.petStatusEngine.savePetsToStorage();
-    }
-
-    if (Array.isArray(this.patientsStatus)) {
-      this.patientsStatus = this.patientsStatus.filter(p => {
-        if (!p) return false;
-        const matchId = p.id === apptId || p.id === pendingId;
-        const matchPetTutor = (p.petName || p.name) && (p.ownerName || p.owner) &&
-          (p.petName || p.name).toLowerCase() === petName.toLowerCase() &&
-          (p.ownerName || p.owner).toLowerCase() === tutorName.toLowerCase();
-        return !matchId && !matchPetTutor;
-      });
-      this.savePatientsToStorage();
-    }
-
-    if (Array.isArray(this.bookedAppointments)) {
-      this.bookedAppointments = this.bookedAppointments.filter(a => {
-        if (!a) return false;
-        const matchId = a.id === apptId || a.id === pendingId;
-        const matchPet = a.pet && a.pet.toLowerCase() === petName.toLowerCase();
-        return !matchId && !matchPet;
-      });
-      this.saveReservationsToStorage();
-    }
-
-    if (window.clinicaEngine && window.clinicaEngine.patientsDatabase) {
-      if (window.clinicaEngine.patientsDatabase[apptId]) delete window.clinicaEngine.patientsDatabase[apptId];
-      if (window.clinicaEngine.patientsDatabase[pendingId]) delete window.clinicaEngine.patientsDatabase[pendingId];
+    // Eliminación integral en calendario, bandeja, control de turnos, PostgreSQL y Google Calendar
+    this.purgeReservationEverywhere(appt, { forceRemoveStatus: true });
+    if (apptId && apptId !== 'Reserva') {
+      fetch(`/api/v1/calendario/citas/${encodeURIComponent(apptId)}/cancelar`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ received: false })
+      }).catch(() => {});
+      fetch('/api/v1/pet-status/delete', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: `APPT-${apptId}`, codigo: apptId, turnTicket: apptId })
+      }).catch(() => {});
     }
 
     if (window.clinicaEngine && typeof window.clinicaEngine.refreshPendingApprovalsNotifications === 'function') {
       window.clinicaEngine.refreshPendingApprovalsNotifications();
     }
 
-    this.refreshAllOperationalViews();
-    if (window.petStatusEngine && typeof window.petStatusEngine.render === 'function') {
-      window.petStatusEngine.render();
-    }
-
     if (window.app) {
-      window.app.showToast(`🗑️ Solicitud de reservación ${appt.id || pendingId} (${appt.pet || ''}) eliminada del sistema y del control de estatus.`, 'info');
+      window.app.showToast(`🗑️ Solicitud de reservación ${appt.id || pendingId} (${appt.pet || ''}) eliminada integralmente del calendario, BD y control de turnos.`, 'info');
     }
   }
 
@@ -4550,19 +4507,42 @@ class AdminEngine {
         );
         if (data.caller_role === 'staff') {
           this.bookedAppointments = [...liveBooked];
-          // Purgar tarjetas APPT-* de citas ya canceladas/eliminadas en BD (salvo si la mascota ya fue recibida, stepIndex >= 1)
-          const activeCodeSet = new Set(liveBooked.map(sa => String(sa.codigo || sa.id || '').trim()));
+          // Purgar tarjetas vinculadas a citas ya canceladas/eliminadas en BD (salvo si la mascota ya fue recibida, stepIndex >= 1)
+          const activeCodeSet = new Set();
+          [...liveBooked, ...livePending].forEach(sa => {
+            const c1 = String(sa.codigo || sa.id || '').trim().toLowerCase();
+            if (c1) {
+              activeCodeSet.add(c1);
+              activeCodeSet.add(c1.replace(/^#/, ''));
+            }
+          });
           const keepIfActiveOrReceived = (p) => {
-            if (!p || !String(p.id || '').startsWith('APPT-')) return true;
-            const code = String(p.codigo || String(p.id).slice(5)).trim();
-            if (activeCodeSet.has(code)) return true;
+            if (!p) return false;
+            const pid = String(p.id || '').trim();
+            const pCode = String(p.codigo || (pid.startsWith('APPT-') ? pid.slice(5) : '') || '').trim();
+            const pTicket = String(p.turnTicket || '').trim();
+            const isLinkedReservation = (
+              pid.startsWith('APPT-')
+              || pid.startsWith('#')
+              || pid.toUpperCase().startsWith('PEND-')
+              || Boolean(p.isBookedReservation)
+              || Boolean(pCode)
+              || (Number(p.stepIndex || 0) <= 0 && (pTicket.startsWith('#') || pTicket.toUpperCase().startsWith('PEND-')))
+            );
+            if (!isLinkedReservation) return true;
+            const cand = (pCode || (pid.startsWith('APPT-') ? pid.slice(5) : (pid.startsWith('#') || pid.toUpperCase().startsWith('PEND-') ? pid : pTicket))).trim().toLowerCase();
+            if (cand && (activeCodeSet.has(cand) || activeCodeSet.has(cand.replace(/^#/, '')))) return true;
             return Number(p.stepIndex || 0) >= 1;
           };
           if (Array.isArray(this.patientsStatus)) {
             this.patientsStatus = this.patientsStatus.filter(keepIfActiveOrReceived);
+            this.savePatientsToStorage();
           }
           if (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) {
             window.petStatusEngine.pets = window.petStatusEngine.pets.filter(keepIfActiveOrReceived);
+            if (typeof window.petStatusEngine.savePetsToStorage === 'function') {
+              window.petStatusEngine.savePetsToStorage();
+            }
           }
         } else if (data.caller_role === 'client') {
           this.bookedAppointments = [...liveBooked];
@@ -5003,6 +4983,105 @@ class AdminEngine {
     }
   }
 
+  purgeReservationEverywhere(target, opts = {}) {
+    const isObj = target && typeof target === 'object';
+    const rawId = String((isObj ? (target.id || target.codigo || '') : target) || '').trim();
+    const rawCode = String((isObj ? (target.codigo || '') : '') || (rawId.startsWith('APPT-') ? rawId.slice(5) : rawId) || '').trim();
+    const rawTicket = String((isObj ? (target.turnTicket || '') : '') || '').trim();
+    const forceRemoveStatus = Boolean(opts && opts.forceRemoveStatus);
+    const isPetReceived = Boolean(opts && opts.isPetReceived);
+
+    const candSet = new Set();
+    [rawId, rawCode, rawTicket].forEach(val => {
+      const v = String(val || '').trim();
+      if (!v) return;
+      const vl = v.toLowerCase();
+      candSet.add(vl);
+      candSet.add(vl.replace(/^#/, ''));
+      if (vl.startsWith('appt-')) {
+        const sub = vl.slice(5).trim();
+        if (sub) {
+          candSet.add(sub);
+          candSet.add(sub.replace(/^#/, ''));
+        }
+      } else {
+        candSet.add(`appt-${vl}`);
+        candSet.add(`appt-${vl.replace(/^#/, '')}`);
+      }
+    });
+
+    const matchesItem = (item) => {
+      if (!item) return false;
+      const keys = [item.id, item.codigo, item.turnTicket];
+      for (const k of keys) {
+        const kl = String(k || '').trim().toLowerCase();
+        if (!kl) continue;
+        if (candSet.has(kl) || candSet.has(kl.replace(/^#/, ''))) return true;
+        if (kl.startsWith('appt-')) {
+          const sub = kl.slice(5).trim();
+          if (sub && (candSet.has(sub) || candSet.has(sub.replace(/^#/, '')))) return true;
+        }
+      }
+      return false;
+    };
+
+    // 1. Retirar del calendario, citas pendientes y caché cliente
+    if (Array.isArray(this.bookedAppointments)) {
+      this.bookedAppointments = this.bookedAppointments.filter(a => !matchesItem(a));
+      this.saveBookedAppointmentsToStorage();
+    }
+    if (Array.isArray(this.pendingAppointments)) {
+      this.pendingAppointments = this.pendingAppointments.filter(p => !matchesItem(p));
+      this.saveReservationsToStorage();
+    }
+    if (Array.isArray(this.clientServerAppointments)) {
+      this.clientServerAppointments = this.clientServerAppointments.filter(a => {
+        if (!matchesItem(a)) return true;
+        return isPetReceived && !forceRemoveStatus;
+      });
+    }
+
+    // 2. Retirar de Control de Turnos por Área y Tablero de Estatus (si no recibida o eliminación explícita)
+    if (!isPetReceived || forceRemoveStatus) {
+      if (Array.isArray(this.patientsStatus)) {
+        this.patientsStatus = this.patientsStatus.filter(p => !matchesItem(p));
+        this.savePatientsToStorage();
+      }
+      if (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) {
+        window.petStatusEngine.pets = window.petStatusEngine.pets.filter(p => !matchesItem(p));
+        if (typeof window.petStatusEngine.resequenceTurnsForArea === 'function') {
+          window.petStatusEngine.resequenceTurnsForArea('grooming');
+          window.petStatusEngine.resequenceTurnsForArea('clinica');
+          window.petStatusEngine.resequenceTurnsForArea('hotel');
+          window.petStatusEngine.resequenceTurnsForArea('tienda');
+        }
+        if (typeof window.petStatusEngine.savePetsToStorage === 'function') {
+          window.petStatusEngine.savePetsToStorage();
+        }
+      }
+      if (window.clinicaEngine && window.clinicaEngine.patientsDatabase) {
+        [rawId, rawCode, rawCode ? `APPT-${rawCode}` : ''].forEach(k => {
+          if (k && window.clinicaEngine.patientsDatabase[k]) {
+            delete window.clinicaEngine.patientsDatabase[k];
+          }
+        });
+      }
+    }
+
+    // 3. Re-renderizar TODAS las vistas operativas de forma sincronizada
+    this.refreshAllOperationalViews();
+    if (typeof this.renderCustomerActiveReservationBanner === 'function') {
+      this.renderCustomerActiveReservationBanner();
+    }
+    if (window.petStatusEngine && typeof window.petStatusEngine.render === 'function') {
+      window.petStatusEngine.render();
+    }
+    const largeCal = document.getElementById('modal-large-calendar');
+    if (largeCal && (largeCal.style.display === 'flex' || largeCal.classList.contains('active')) && typeof this.renderLargeCalendarModalContent === 'function') {
+      this.renderLargeCalendarModalContent();
+    }
+  }
+
   cancelAppointment(aptId) {
     if (this.permissionMode === 'view') {
       app.showToast('⚠️ Permiso denegado: Estás en Modo Solo Lectura.', 'error');
@@ -5013,38 +5092,24 @@ class AdminEngine {
     const cardId = `APPT-${code}`;
 
     // Verificar si la mascota ya fue recibida en instalaciones (stepIndex >= 1)
+    const matchCard = (p) => p && (
+      p.id === cardId || p.id === code || p.codigo === code || p.turnTicket === code
+    );
     const statusCard = (
       (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)
-        ? window.petStatusEngine.pets.find(p => p && (p.id === cardId || p.codigo === code))
+        ? window.petStatusEngine.pets.find(matchCard)
         : null)
       || (Array.isArray(this.patientsStatus)
-        ? this.patientsStatus.find(p => p && (p.id === cardId || p.codigo === code))
+        ? this.patientsStatus.find(matchCard)
         : null)
     );
     const cardStep = Number((statusCard && statusCard.stepIndex) || (cancelledAppt && cancelledAppt.step_index) || 0);
     const isPetReceived = cardStep >= 1;
 
-    // 1. Retirar del calendario del staff
-    this.bookedAppointments = this.bookedAppointments.filter(a => a && a.id !== aptId && a.codigo !== code);
-    this.pendingAppointments = (this.pendingAppointments || []).filter(p => p && p.id !== aptId && p.codigo !== code);
-    this.saveBookedAppointmentsToStorage();
-    this.saveReservationsToStorage();
+    // 1. Retirar integralmente de calendario, bandeja, Control de Turnos y estatus
+    this.purgeReservationEverywhere(cancelledAppt || { id: aptId, codigo: code, turnTicket: code }, { isPetReceived });
 
-    // Si la mascota NO ha sido recibida aún, retirarla también del tablero de Estatus
-    if (!isPetReceived && code) {
-      if (Array.isArray(this.patientsStatus)) {
-        this.patientsStatus = this.patientsStatus.filter(p => p && p.id !== cardId && p.codigo !== code);
-        this.savePatientsToStorage();
-      }
-      if (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) {
-        window.petStatusEngine.pets = window.petStatusEngine.pets.filter(p => p && p.id !== cardId && p.codigo !== code);
-        if (typeof window.petStatusEngine.savePetsToStorage === 'function') {
-          window.petStatusEngine.savePetsToStorage();
-        }
-      }
-    }
-
-    // 2. Persistir cancelación real en PostgreSQL + Google Calendar + evento al cliente
+    // 2. Persistir cancelación real en PostgreSQL + Google Calendar + caché de estatus del servidor
     if (code) {
       fetch(`/api/v1/calendario/citas/${encodeURIComponent(code)}/cancelar`, {
         method: 'POST',
@@ -5056,12 +5121,17 @@ class AdminEngine {
           app.showToast('🐾 Cita liberada en calendario. Se conserva en Mis Reservaciones del cliente porque la mascota ya fue recibida.', 'info');
         }
       }).catch(err => console.warn('[Cancel Calendar API Warning]', err));
+
+      if (!isPetReceived) {
+        fetch('/api/v1/pet-status/delete', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: statusCard ? statusCard.id : cardId, codigo: code, turnTicket: code })
+        }).catch(() => {});
+      }
     }
 
-    this.refreshAllOperationalViews();
-    if (window.petStatusEngine && typeof window.petStatusEngine.render === 'function') {
-      window.petStatusEngine.render();
-    }
     if (document.getElementById('modal-large-calendar')?.style.display === 'flex') {
       this.renderLargeCalendarModalContent();
     }
@@ -7078,21 +7148,15 @@ class AdminEngine {
     const confirmed = window.confirm(`⚠️ ¿Está seguro que desea eliminar a ${ownerName} y su mascota "${petName}" de la base de datos?\n\nEsta acción eliminará permanentemente su registro del sistema.`);
     if (!confirmed) return;
 
-    // 1. Remove from adminEngine
-    this.patientsStatus = this.patientsStatus.filter(p => p.id !== petId);
-    this.savePatientsToStorage();
-
-    // 2. Remove from petStatusEngine
-    if (window.petStatusEngine && Array.isArray(window.petStatusEngine.pets)) {
-      window.petStatusEngine.pets = window.petStatusEngine.pets.filter(p => p.id !== petId);
-      if (typeof window.petStatusEngine.savePetsToStorage === 'function') window.petStatusEngine.savePetsToStorage();
-      if (typeof window.petStatusEngine.render === 'function') window.petStatusEngine.render();
-    }
-
-    // 3. Remove from clinicaEngine if present
-    if (window.clinicaEngine && window.clinicaEngine.patientsDatabase && window.clinicaEngine.patientsDatabase[petId]) {
-      delete window.clinicaEngine.patientsDatabase[petId];
-    }
+    // 1. Eliminación integral en calendario, bandeja, Control de Turnos, estatus y PostgreSQL
+    this.purgeReservationEverywhere(pet, { forceRemoveStatus: true });
+    const linkedCode = String(pet.codigo || (String(petId || '').startsWith('APPT-') ? String(petId).slice(5) : '') || pet.turnTicket || '').trim();
+    fetch('/api/v1/pet-status/delete', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: petId, codigo: linkedCode, turnTicket: pet.turnTicket || '' })
+    }).catch(() => {});
 
     // Close edit modal if open
     app.closeModal('edit-client-modal');
@@ -7101,7 +7165,7 @@ class AdminEngine {
     this.renderClientDatabaseManager();
     this.renderStatusManager();
 
-    app.showToast(`🗑️ Cliente ${ownerName} (${petName}) ha sido eliminado de la base de datos.`, 'info');
+    app.showToast(`🗑️ Registro / reservación de ${ownerName} (${petName}) eliminado integralmente.`, 'info');
   }
 
   deleteClientFromModal() {

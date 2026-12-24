@@ -549,12 +549,15 @@
           break;
         case 'RESERVATION_CANCELLED':
         case 'RESERVATION_REJECTED':
+          if (window.adminEngine && typeof window.adminEngine.purgeReservationEverywhere === 'function') {
+            window.adminEngine.purgeReservationEverywhere(data, { isPetReceived: Boolean(data && data.pet_received) });
+          }
+          if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
+            window.adminEngine.loadLiveAgenda();
+          }
           if (!isStaff) {
             this.showClientCancelledBanner(data, eventObj.id);
             this.playChime('warning');
-            if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
-              window.adminEngine.loadLiveAgenda();
-            }
           }
           break;
         case 'PAYMENT_CONFIRMED':

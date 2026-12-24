@@ -346,6 +346,76 @@ class TestLiveNotificationsRoleIsolation(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_06_integral_delete_from_pet_status_removes_calendar_and_cache(self):
+        sofia_pet_id = db.execute(
+            "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES (%s, %s, %s, %s, TRUE) RETURNING id",
+            ("PET-QA-DEL", self.sofia_id, "LunaDel", "Gato"),
+            returning=True,
+        )
+        c_hash = db.execute(
+            """INSERT INTO citas (codigo, mascota_id, area, fecha_hora, duracion_min, estado, step_index, notas, activo)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+            ("#9988", sofia_pet_id, "grooming", "2026-12-24 10:00:00-04:00", 60, "confirmada", 0, "Prueba integral #9988"),
+            returning=True,
+        )
+        try:
+            # 1. Insertar tarjeta en el caché de estatus en vivo (Control de Turnos)
+            r_up = self.client.post(
+                "/api/v1/pet-status/update",
+                json={"id": "APPT-#9988", "codigo": "#9988", "turnTicket": "#9988", "stepIndex": 0, "area": "grooming"},
+            )
+            self.assertEqual(r_up.status_code, 200)
+
+            # 2. Anónimo y cliente reciben 401 en /api/v1/pet-status/delete
+            r_anon = self.client.post("/api/v1/pet-status/delete", json={"id": "APPT-#9988", "codigo": "#9988"})
+            self.assertEqual(r_anon.status_code, 401)
+            cli_jwt = sessionSecurity.create_avatar_jwt(subject_id=str(self.sofia_id), role="tutor")
+            r_cli = self.client.post(
+                "/api/v1/pet-status/delete",
+                headers={"Authorization": f"Bearer {cli_jwt}"},
+                json={"id": "APPT-#9988", "codigo": "#9988"},
+            )
+            self.assertEqual(r_cli.status_code, 401)
+
+            # 3. Staff elimina desde Estatus / Control de Turnos -> borra de _live_pet_status_cache Y cancela en BD
+            st_jwt = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_del = self.client.post(
+                "/api/v1/pet-status/delete",
+                headers={"Authorization": f"Bearer {st_jwt}"},
+                json={"id": "APPT-#9988", "codigo": "#9988", "turnTicket": "#9988"},
+            )
+            self.assertEqual(r_del.status_code, 200)
+            body_del = r_del.json()
+            self.assertEqual(body_del.get("status"), "deleted")
+            self.assertEqual(body_del.get("cancelled_codigo"), "#9988")
+            self.assertIn("APPT-#9988", body_del.get("removed_cache_ids") or [])
+
+            # 4. Confirmar que desapareció de /api/v1/pet-status/live y de /api/v1/calendario/eventos
+            live_ids = [p.get("id") for p in (self.client.get("/api/v1/pet-status/live").json().get("pets") or [])]
+            self.assertNotIn("APPT-#9988", live_ids)
+            cli_jwt_2 = sessionSecurity.create_avatar_jwt(subject_id=str(self.sofia_id), role="tutor")
+            ev_codes = [
+                str(x.get("codigo") or "")
+                for x in (self.client.get("/api/v1/calendario/eventos", headers={"Authorization": f"Bearer {cli_jwt_2}"}).json().get("citas") or [])
+            ]
+            self.assertNotIn("#9988", ev_codes)
+
+            # 5. Confirmar cabecera no-cache en / para evitar JS/HTML viejos en navegador
+            r_root = self.client.get("/")
+            self.assertEqual(r_root.status_code, 200)
+            self.assertIn("no-cache", str(r_root.headers.get("cache-control") or "").lower())
+        finally:
+            with server._live_pet_status_lock:
+                server._live_pet_status_cache.pop("APPT-#9988", None)
+            try:
+                db.execute("DELETE FROM citas WHERE id=%s", (c_hash,))
+            except Exception:
+                pass
+            try:
+                db.execute("DELETE FROM mascotas WHERE id=%s", (sofia_pet_id,))
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()
