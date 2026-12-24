@@ -70,6 +70,9 @@
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') {
           this.fetchBackendNotifications();
+          if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
+            window.adminEngine.loadLiveAgenda(false);
+          }
         }
       });
 
@@ -95,7 +98,13 @@
         if (res.ok) {
           const data = await res.json();
           if (data && Array.isArray(data.events)) {
-            data.events.forEach(evt => this.handleIncomingEvent(evt));
+            data.events.forEach(evt => {
+              try {
+                this.handleIncomingEvent(evt);
+              } catch (evtErr) {
+                console.warn('[LiveNotificationEngine] Error procesando evento:', evtErr);
+              }
+            });
             // Solo avanzar lastPollTimestamp cuando la sesión ya está autenticada (staff o client)
             // para no perder eventos generados justo antes de terminar el login en el móvil.
             if (data.current_time && data.caller_role && data.caller_role !== 'anonymous') {
@@ -461,14 +470,14 @@
       if (!eventObj || !eventObj.id || this.processedEvents.has(eventObj.id)) {
         return;
       }
+
+      this.evaluateForLocalView(eventObj);
       this.processedEvents.add(eventObj.id);
 
       if (this.processedEvents.size > 200) {
         const arr = Array.from(this.processedEvents).slice(-100);
         this.processedEvents = new Set(arr);
       }
-
-      this.evaluateForLocalView(eventObj);
     }
 
     evaluateForLocalView(eventObj) {

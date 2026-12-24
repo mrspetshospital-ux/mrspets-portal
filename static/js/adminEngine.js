@@ -201,7 +201,23 @@ class AdminEngine {
       addProdForm.onsubmit = (e) => this.createNewProduct(e);
     }
 
+    this.startLiveAgendaSync();
     console.log("AdminEngine Initialized for Mrs. Pets Back-Office.");
+  }
+
+  startLiveAgendaSync() {
+    if (this._liveAgendaInterval) clearInterval(this._liveAgendaInterval);
+    this._liveAgendaInterval = setInterval(() => {
+      try {
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+        const isAuthed = Boolean(
+          this.isEnterpriseAuthenticated
+          || (window.authEngine && window.authEngine.isAuthenticated && window.authEngine.userRole !== 'visitor')
+        );
+        if (!isAuthed) return;
+        this.loadLiveAgenda(false);
+      } catch (_eSync) {}
+    }, 15000);
   }
 
   loadPatientsFromStorage() {
@@ -1819,6 +1835,11 @@ class AdminEngine {
         this.renderPendingAppointmentsManager();
         this.renderAgendaManager();
       });
+      try {
+        window.dispatchEvent(new CustomEvent('auth_state_changed', {
+          detail: { role: 'staff', userName: userMatch.name || srvUser }
+        }));
+      } catch (_eEvt) {}
 
       // Cerrar modales
       document.querySelectorAll('.modal-overlay').forEach(m => {
@@ -4608,7 +4629,7 @@ class AdminEngine {
             window.petStatusEngine.render();
           }
           const largeCalModal = document.getElementById('modal-large-calendar');
-          if (largeCalModal && largeCalModal.classList.contains('active') && typeof this.renderLargeCalendarModalContent === 'function') {
+          if (largeCalModal && (largeCalModal.classList.contains('active') || largeCalModal.style.display === 'flex') && typeof this.renderLargeCalendarModalContent === 'function') {
             this.renderLargeCalendarModalContent();
           }
         } else if (data.caller_role === 'anonymous') {
@@ -5237,11 +5258,13 @@ class AdminEngine {
       this.largeCalWeekOffset = (this.largeCalWeekOffset || 0) + delta;
     }
     this.renderLargeCalendarModalContent();
+    this.loadLiveAgenda(false);
   }
 
   setLargeCalendarArea(area) {
     this.largeCalSelectedArea = area;
     this.renderLargeCalendarModalContent();
+    this.loadLiveAgenda(false);
   }
 
   renderLargeCalendarModalContent() {
@@ -5318,6 +5341,9 @@ class AdminEngine {
           </p>
         </div>
         <div style="display:flex; gap:8px; align-items:center;">
+          <button type="button" class="btn btn-sm" onclick="adminEngine.loadLiveAgenda(true).then(() => { if(window.app && app.showToast) app.showToast('🔄 Agenda actualizada desde el servidor.', 'info'); })" style="background:#3B82F6; color:#FFFFFF !important; font-weight:800; font-size:0.78rem; padding:8px 14px; border-radius:10px; border:none; cursor:pointer; display:inline-flex; align-items:center; gap:6px;">
+            🔄 Actualizar Agenda
+          </button>
           <button type="button" class="btn btn-sm" onclick="adminEngine.syncGoogleCalendarNow()" style="background:#10B981; color:#05120C !important; font-weight:800; font-size:0.78rem; padding:8px 14px; border-radius:10px; border:none; cursor:pointer; display:inline-flex; align-items:center; gap:6px; box-shadow:0 2px 8px rgba(16,185,129,0.3);">
             🔄 Sincronizar Google Calendar
           </button>

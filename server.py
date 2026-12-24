@@ -5535,7 +5535,9 @@ def ical_feed_endpoint(request: Request):
 # SISTEMA DE NOTIFICACIONES EN VIVO DE RESERVACIONES (STAFF & CLIENTE)
 # =====================================================================
 _LIVE_RESERVATIONS_EVENTS = []
+_LIVE_EVENTS_HYDRATED = False
 _MAX_LIVE_EVENTS = 60
+_LIVE_EVENTS_PERSIST_KEY = "live_reservations_events"
 _CLIENT_VISIBLE_LIVE_TYPES = {
     "RESERVATION_APPROVED",
     "RESERVATION_CANCELLED",
@@ -5564,6 +5566,59 @@ def _norm_live_phone(val: Any) -> str:
     return digits[-10:] if len(digits) >= 10 else digits
 
 
+def _hydrate_live_events_once():
+    """Hidrata los eventos recientes desde PostgreSQL (configuracion) tras reinicios/redeploys de Render."""
+    global _LIVE_EVENTS_HYDRATED
+    if _LIVE_EVENTS_HYDRATED:
+        return
+    _LIVE_EVENTS_HYDRATED = True
+    try:
+        row = db.q("SELECT valor FROM configuracion WHERE clave=%s LIMIT 1", (_LIVE_EVENTS_PERSIST_KEY,), one=True)
+        raw_val = (row or {}).get("valor")
+        if not raw_val:
+            return
+        parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+        if not isinstance(parsed, list):
+            return
+        now_ts = time.time()
+        existing_ids = {str(e.get("id") or "") for e in _LIVE_RESERVATIONS_EVENTS}
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            ts = float(item.get("timestamp") or 0)
+            if (now_ts - ts) > 1800.0:
+                continue
+            eid = str(item.get("id") or "")
+            if eid and eid in existing_ids:
+                continue
+            _LIVE_RESERVATIONS_EVENTS.append(item)
+            if eid:
+                existing_ids.add(eid)
+        _LIVE_RESERVATIONS_EVENTS.sort(key=lambda x: float(x.get("timestamp") or 0))
+        while len(_LIVE_RESERVATIONS_EVENTS) > _MAX_LIVE_EVENTS:
+            _LIVE_RESERVATIONS_EVENTS.pop(0)
+    except Exception:
+        pass
+
+
+def _persist_live_events_safe():
+    """Persiste los últimos 30 eventos recientes (últimos 30 min) en PostgreSQL (configuracion)."""
+    try:
+        now_ts = time.time()
+        recent = [
+            {k: v for k, v in e.items() if not k.startswith("_") or k == "_dedupe_sig"}
+            for e in _LIVE_RESERVATIONS_EVENTS[-30:]
+            if (now_ts - float(e.get("timestamp") or 0)) <= 1800.0
+        ]
+        db.execute(
+            """INSERT INTO configuracion (clave, valor) VALUES (%s, %s)
+               ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor""",
+            (_LIVE_EVENTS_PERSIST_KEY, json.dumps(recent, ensure_ascii=False)),
+        )
+    except Exception:
+        pass
+
+
 def _push_live_reservation_event(
     event_type: str,
     payload: Dict[str, Any],
@@ -5571,6 +5626,7 @@ def _push_live_reservation_event(
     source: str = "client_ui",
 ) -> Dict[str, Any]:
     """Inserta un evento en la cola en vivo deduplicando por (type, codigo/id/tutor+pet+date+time) en 15s."""
+    _hydrate_live_events_once()
     now_ts = time.time()
     p = payload if isinstance(payload, dict) else {}
     ref_code = str(p.get("codigo") or p.get("id") or "").strip().upper()
@@ -5588,6 +5644,7 @@ def _push_live_reservation_event(
                 if p.get(k) and not ex_p.get(k):
                     ex_p[k] = p[k]
             existing["payload"] = ex_p
+            _persist_live_events_safe()
             return existing
 
     new_evt = {
@@ -5602,6 +5659,7 @@ def _push_live_reservation_event(
     _LIVE_RESERVATIONS_EVENTS.append(new_evt)
     if len(_LIVE_RESERVATIONS_EVENTS) > _MAX_LIVE_EVENTS:
         _LIVE_RESERVATIONS_EVENTS.pop(0)
+    _persist_live_events_safe()
     return new_evt
 
 
@@ -5681,8 +5739,9 @@ async def broadcast_reservation_event_endpoint(request: Request):
 
 @app.get("/api/v1/notificaciones/recientes")
 def get_recent_reservation_notifications_endpoint(request: Request, since: Optional[float] = Query(0.0)):
+    _hydrate_live_events_once()
     now_ts = time.time()
-    cutoff = float(since) if (since and float(since) > 0) else (now_ts - 180.0)
+    cutoff = float(since) if (since and float(since) > 0) else (now_ts - 600.0)
     caller = _resolve_calendar_caller_role(request)
     role = caller.get("role") or "anonymous"
 
