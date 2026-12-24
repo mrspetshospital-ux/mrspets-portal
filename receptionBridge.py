@@ -190,26 +190,32 @@ def _extract_requested_date_time(msg: str) -> Tuple[Optional[str], Optional[str]
     explicit_date = False
 
     # Separar expresiones horarias ("de la mañana", "por la mañana", "en la mañana")
-    # para que NUNCA se confundan con el día relativo "mañana" (tomorrow).
+    # y aclaraciones de fecha actual ("hoy es 23 de diciembre") para que NUNCA sobreescriban la fecha deseada.
     is_morning_phrase = bool(re.search(r"\b(?:de|por|en)\s+la\s+ma[nñ]ana\b", lower))
     is_afternoon_phrase = bool(re.search(r"\b(?:de|por|en)\s+la\s+(?:tarde|noche)\b", lower))
     date_text = re.sub(r"\b(?:de|por|en)\s+la\s+ma[nñ]ana\b", " ", lower)
+    date_text = re.sub(r"\bhoy\s+es\s+(?:el\s+)?\d{1,2}\s+de\s+[a-záéíóúñ]+\b", " ", date_text)
+    date_text = re.sub(r"\bhoy\s+es\s+(?:el\s+)?\d{1,2}(?:/\d{1,2})?\b", " ", date_text)
 
     # 1. Fecha ISO explícita (YYYY-MM-DD)
-    dm = re.search(r"(\d{4}-\d{2}-\d{2})", msg or "")
+    dm = re.search(r"(\d{4}-\d{2}-\d{2})", date_text or "")
     if dm:
         target_date = dm.group(1)
         explicit_date = True
 
-    # 2. Fecha española explícita ("14 de diciembre", "el 14/12")
+    # 2. Fecha española explícita ("14 de diciembre", "el 14/12") — si hay varias, preferir la última/futura
     if not explicit_date:
         months_es = {
             "enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6,
             "julio": 7, "agosto": 8, "septiembre": 9, "setiembre": 9,
             "octubre": 10, "noviembre": 11, "diciembre": 12,
         }
-        m_es = re.search(r"\b(\d{1,2})\s+de\s+([a-záéíóúñ]+)\b", date_text)
-        if m_es and m_es.group(2) in months_es:
+        es_matches = [
+            m for m in re.finditer(r"\b(\d{1,2})\s+de\s+([a-záéíóúñ]+)\b", date_text)
+            if m.group(2) in months_es
+        ]
+        if es_matches:
+            m_es = es_matches[-1]
             day_n = int(m_es.group(1))
             mon_n = months_es[m_es.group(2)]
             try:
@@ -219,8 +225,9 @@ def _extract_requested_date_time(msg: str) -> Tuple[Optional[str], Optional[str]
             except ValueError:
                 pass
         if not explicit_date:
-            m_dm = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", date_text)
-            if m_dm:
+            dm_matches = list(re.finditer(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", date_text))
+            if dm_matches:
+                m_dm = dm_matches[-1]
                 day_n = int(m_dm.group(1))
                 mon_n = int(m_dm.group(2))
                 yr_raw = m_dm.group(3)
@@ -234,6 +241,30 @@ def _extract_requested_date_time(msg: str) -> Tuple[Optional[str], Optional[str]
                         explicit_date = True
                     except ValueError:
                         pass
+
+    # 2b. Día numérico del mes sin repetir el mes ("para el día 26", "el día 26", "para el 26", "fecha 26", "sábado 26")
+    if not explicit_date:
+        day_only_matches = list(
+            re.finditer(
+                r"\b(?:para\s+el\s+d[ií]a|el\s+d[ií]a|d[ií]a|para\s+el|fecha|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|del|el)\s+(\d{1,2})\b(?!\s*(?::\d{2}|a\.?m\.?|p\.?m\.?|estacion|hora|minuto|d[oó]lar|usd|bs))",
+                date_text,
+            )
+        )
+        if day_only_matches:
+            day_n = int(day_only_matches[-1].group(1))
+            if 1 <= day_n <= 31:
+                cand_m = vzla_now.month
+                cand_y = vzla_now.year
+                if day_n < vzla_now.day:
+                    cand_m += 1
+                    if cand_m > 12:
+                        cand_m = 1
+                        cand_y += 1
+                try:
+                    target_date = datetime(cand_y, cand_m, day_n).strftime("%Y-%m-%d")
+                    explicit_date = True
+                except ValueError:
+                    pass
 
     # 3. Día de la semana explícito ("el lunes", "día lunes", "sábado", etc.)
     if not explicit_date:
@@ -444,6 +475,13 @@ def build_portal_live_data_block(
                     f"Estado: {ap.get('estado')} | Tarifa base: ${ap_usd:.2f} USD (~{ap_bs:,.2f} Bs)"
                 )
             sections.append("\n".join(c_lines))
+        elif not appts and wants_booking_or_status:
+            sections.append(
+                "[RESERVAS_ACTIVAS_DEL_CLIENTE_VERIFICADO]:\n"
+                f"• Reloj actual Venezuela (UTC-4): {vzla_now_str}.\n"
+                "• Este tutor tiene 0 citas previas registradas en la agenda del portal.\n"
+                "• PROHIBIDO atribuirle códigos o reservas de otros clientes (como #1280 u otros)."
+            )
 
         # Guardrail anti-cita-fantasma: si NO se creó ninguna reserva nueva en BD en este turno
         if not (isinstance(booking_result, dict) and (booking_result.get("codigo") or booking_result.get("available") is False)):
@@ -1327,6 +1365,7 @@ def process_and_persist_booking(
 
     date_pattern = (
         r"\d{4}-\d{2}-\d{2}|\b\d{1,2}/\d{1,2}\b|\b\d{1,2}\s+de\s+[a-záéíóúñ]+\b|"
+        r"\b(?:para\s+el\s+d[ií]a|el\s+d[ií]a|d[ií]a|para\s+el|fecha|del)\s+\d{1,2}\b|"
         r"\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[nñ]ana|pasado\s+ma[nñ]ana|hoy)\b"
     )
     explicit_date_in_msg = bool(re.search(date_pattern, lower))
@@ -1340,9 +1379,9 @@ def process_and_persist_booking(
 
     # Extraer fecha y hora del mensaje actual
     parsed_date, parsed_time = _extract_requested_date_time(msg)
-    # También soportar día suelto cuando el cliente dice "la del 26", "para el 26" o typo "delm26"
+    # También soportar día suelto cuando el cliente dice "la del 26", "para el 26", "fecha 26", "el día 26" o typo "delm26"
     day_hint_in_msg = None
-    m_day_hint = re.search(r"\b(?:del|el|para\s+el|delm)\s*(\d{1,2})\b", lower)
+    m_day_hint = re.search(r"\b(?:para\s+el\s+d[ií]a|el\s+d[ií]a|d[ií]a|para\s+el|fecha|del|el|delm)\s*(\d{1,2})\b", lower)
     if m_day_hint:
         d_num = int(m_day_hint.group(1))
         if 1 <= d_num <= 31:

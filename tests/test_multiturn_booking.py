@@ -406,6 +406,56 @@ class TestMultiturnBookingAndAntiGhost(unittest.TestCase):
         if res.get("cita_id"):
             self.created_cita_ids.append(res["cita_id"])
 
+    def test_10_bellita_day_26_without_month_and_hoy_es_23_clarification(self):
+        # Caso 1 literal de Bellita: "Hola quisiera una cita para la peluqueria para el dia 26 a las 10 am"
+        d1, t1 = rb._extract_requested_date_time("Hola quisiera una cita para la peluqueria para el dia 26 a las 10 am")
+        self.assertEqual(d1, "2026-12-26")
+        self.assertEqual(t1, "10:00")
+
+        # Caso 2 literal de Bellita: "Quiero la cita para el sabado 26 hoy es 23 de diciembre la quiero para el 26 de diciembre 10am"
+        d2, t2 = rb._extract_requested_date_time(
+            "Quiero la cita para el sabado 26 hoy es 23 de diciembre la quiero para el 26 de diciembre 10am"
+        )
+        self.assertEqual(d2, "2026-12-26")
+        self.assertEqual(t2, "10:00")
+
+        # Persistir el Caso 1 (NO debe rechazarse como hoy 23 a las 9pm!)
+        res = rb.process_and_persist_booking(
+            msg="Hola quisiera una cita para la peluqueria para el dia 26 a las 10 am",
+            client_info=self.client_info,
+            body={},
+            approval_mode="manual",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        self.assertIsNotNone(res)
+        self.assertNotEqual(res.get("available"), False, f"No debía rechazarse como hoy: {res}")
+        self.assertEqual(res.get("date"), "2026-12-26")
+        self.assertEqual(res.get("time"), "10:00")
+        self.assertEqual(res.get("estado"), "pendiente")
+        self.assertTrue(str(res.get("codigo") or "").startswith("PEND-RES-1226-"))
+        if res.get("cita_id"):
+            self.created_cita_ids.append(res["cita_id"])
+
+        # Verificar que un cliente con 0 citas recibe instrucción explícita anti-cruce (#1280)
+        empty_client_info = {
+            "tutor": self.client_info["tutor"],
+            "mascotas": self.client_info["mascotas"],
+            "active_appointments": [],
+        }
+        blk = rb.build_portal_live_data_block(
+            role="client",
+            user_message="Cuantas citas tengo registradas?",
+            trusted_session=self.trusted_client_session,
+            client_info=empty_client_info,
+            bcv_cfg=self.bcv_cfg,
+            booking_result=None,
+        )
+        self.assertIn("0 citas previas registradas", blk)
+        self.assertIn("PROHIBIDO atribuirle códigos o reservas de otros clientes", blk)
+
 
 if __name__ == "__main__":
     unittest.main()
