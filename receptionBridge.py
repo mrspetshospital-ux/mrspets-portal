@@ -1332,7 +1332,7 @@ def process_and_persist_booking(
     explicit_date_in_msg = bool(re.search(date_pattern, lower))
     is_confirmation_msg = bool(
         re.search(
-            r"\b(?:s[ií]\s+confirmo|confirmo|confirmado|confirmar|de\s+acuerdo|perfecto|dale|listo|ok|okay|por\s+favor|claro|s[ií]\s+por\s+favor|exacto|correcto)\b"
+            r"\b(?:s[ií]\s+confirmo|confirmo|confirmado|confirmar|conf\.?|de\s+acuerdo|perfecto|dale|listo|ok|okay|por\s+favor|claro|s[ií]\s+por\s+favor|exacto|correcto)\b"
             r"|^\s*s[ií]\s*[.!]*\s*$",
             lower,
         )
@@ -1340,18 +1340,55 @@ def process_and_persist_booking(
 
     # Extraer fecha y hora del mensaje actual
     parsed_date, parsed_time = _extract_requested_date_time(msg)
+    # También soportar día suelto cuando el cliente dice "la del 26", "para el 26" o typo "delm26"
+    day_hint_in_msg = None
+    m_day_hint = re.search(r"\b(?:del|el|para\s+el|delm)\s*(\d{1,2})\b", lower)
+    if m_day_hint:
+        d_num = int(m_day_hint.group(1))
+        if 1 <= d_num <= 31:
+            day_hint_in_msg = d_num
     target_time = parsed_time
     if not target_time and body.get("time"):
         target_time = calendar_engine.normalize_time_24h(str(body["time"])) if calendar_engine else str(body["time"])
 
-    # Multi-turno: si el cliente corrige la fecha ("Pero es para mañana") o confirma ("Si confirmo")
-    # sin repetir la hora, heredar la hora explícita que el mismo cliente dio en turnos recientes del hilo.
+    # Multi-turno: si el cliente corrige la fecha ("Pero es para mañana") o confirma ("Si confirmo" / "Conf la del 26")
+    # sin repetir la hora, heredar la hora explícita que el mismo cliente dio en turnos recientes del hilo,
+    # o (cuando confirma explícitamente) la propuesta exacta que acaba de hacer Leia en el turno anterior.
     def _mem_is_user(item: Any) -> bool:
         if not isinstance(item, dict):
             return False
         return str(item.get("role") or item.get("speaker") or "").strip().lower() == "user"
 
-    if not target_time and has_thread_booking_ctx and (explicit_date_in_msg or is_confirmation_msg) and recent_mem:
+    def _strip_general_hours(txt: str) -> str:
+        # Evitar confundir "horario de 8:00 a.m. a 6:00 p.m." con la hora propuesta de la cita
+        cleaned = re.sub(
+            r"(?:horario\s+de|atendemos\s+de)\s+\d{1,2}(?::\d{2})?\s*(?:a\.?\s*m\.?|p\.?\s*m\.?)?\s+a\s+\d{1,2}(?::\d{2})?\s*(?:a\.?\s*m\.?|p\.?\s*m\.?)",
+            "",
+            txt,
+            flags=re.IGNORECASE,
+        )
+        return cleaned
+
+    def _extract_assistant_proposed_dt(txt: str, preferred_day: Optional[int] = None) -> Tuple[Optional[str], Optional[str]]:
+        cleaned = _strip_general_hours(txt)
+        # Si hay varias oraciones (ej. cita confirmada del 24 + propuesta del 26), priorizar la oración que coincide con preferred_day o contiene '?' / 'confirm' / 'dejamos' / 'solicitud'
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", cleaned) if s.strip()]
+        if preferred_day is not None:
+            for sent in reversed(sentences):
+                if re.search(rf"\b{preferred_day}\b", sent):
+                    d_s, t_s = _extract_requested_date_time(sent)
+                    if d_s or t_s:
+                        return d_s, t_s
+        for sent in reversed(sentences):
+            sl = sent.lower()
+            if any(k in sl for k in ["?", "confirm", "dejamos", "solicitud", "pendiente", "regist"]):
+                d_s, t_s = _extract_requested_date_time(sent)
+                if d_s or t_s:
+                    return d_s, t_s
+        return _extract_requested_date_time(cleaned)
+
+    inherited_date_from_proposal = False
+    if not target_time and has_thread_booking_ctx and (explicit_date_in_msg or is_confirmation_msg or day_hint_in_msg is not None) and recent_mem:
         for m in reversed(recent_mem):
             if _mem_is_user(m):
                 prev_txt = str(m.get("content") or m.get("text") or "")
@@ -1359,6 +1396,17 @@ def process_and_persist_booking(
                 if prev_t:
                     target_time = prev_t
                     break
+        if not target_time and is_confirmation_msg:
+            for m in reversed(recent_mem[-4:]):
+                if isinstance(m, dict) and not _mem_is_user(m):
+                    prev_txt = str(m.get("content") or m.get("text") or "")
+                    prop_d, prop_t = _extract_assistant_proposed_dt(prev_txt, preferred_day=day_hint_in_msg)
+                    if prop_t:
+                        target_time = prop_t
+                        if not explicit_date_in_msg and prop_d:
+                            parsed_date = prop_d
+                            inherited_date_from_proposal = True
+                        break
 
     # Si no hay gatillo ni en el mensaje actual ni contexto previo de reserva en el hilo, no agendar
     if not has_direct_trigger and not (has_thread_booking_ctx and target_time):
@@ -1369,24 +1417,41 @@ def process_and_persist_booking(
         return None
 
     # Multi-turno: si el mensaje actual no trae fecha explícita (ej. Turno 1: "Para mañana 24 grooming",
-    # Turno 2: "7 estaciones", Turno 3: "10 am"), buscar la fecha explícita más reciente en todo recent_mem
-    # (primero mensajes del usuario, luego respaldo en el último mensaje del asistente si mencionó fecha).
-    if not explicit_date_in_msg and recent_mem:
+    # Turno 2: "7 estaciones", Turno 3: "10 am", o confirmación "Conf la del 26"), buscar la fecha explícita más reciente
+    # en todo recent_mem (primero mensajes del usuario, luego propuesta del asistente).
+    if not explicit_date_in_msg and not inherited_date_from_proposal and recent_mem:
+        found_mem_date = False
         for m in reversed(recent_mem):
             if _mem_is_user(m):
                 prev_txt = str(m.get("content") or m.get("text") or "")
                 prev_d, _ = _extract_requested_date_time(prev_txt)
                 if prev_d and re.search(date_pattern, prev_txt.lower()):
-                    parsed_date = prev_d
-                    break
-        if not parsed_date:
-            for m in reversed(recent_mem[-2:]):
+                    if day_hint_in_msg is None or prev_d.endswith(f"-{day_hint_in_msg:02d}"):
+                        parsed_date = prev_d
+                        found_mem_date = True
+                        break
+        if not found_mem_date:
+            for m in reversed(recent_mem[-4:]):
                 if isinstance(m, dict) and not _mem_is_user(m):
                     prev_txt = str(m.get("content") or m.get("text") or "")
-                    prev_d, _ = _extract_requested_date_time(prev_txt)
-                    if prev_d and re.search(date_pattern, prev_txt.lower()):
-                        parsed_date = prev_d
+                    prop_d, _ = _extract_assistant_proposed_dt(prev_txt, preferred_day=day_hint_in_msg)
+                    if prop_d:
+                        parsed_date = prop_d
+                        found_mem_date = True
                         break
+        if not found_mem_date and day_hint_in_msg is not None:
+            today_vz = datetime.now(timezone(timedelta(hours=-4)))
+            cand_m = today_vz.month
+            cand_y = today_vz.year
+            if day_hint_in_msg < today_vz.day:
+                cand_m += 1
+                if cand_m > 12:
+                    cand_m = 1
+                    cand_y += 1
+            try:
+                parsed_date = datetime(cand_y, cand_m, day_hint_in_msg).strftime("%Y-%m-%d")
+            except Exception:
+                pass
 
     tutor = client_info.get("tutor")
     mascotas = client_info.get("mascotas", [])

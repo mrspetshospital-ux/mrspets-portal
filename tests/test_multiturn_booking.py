@@ -359,6 +359,53 @@ class TestMultiturnBookingAndAntiGhost(unittest.TestCase):
         self.assertNotIn("calendar.google.com", cleaned.lower())
         self.assertNotIn("mrspetshospital@gmail.com", cleaned.lower())
 
+    def test_09_conf_abbreviation_inherits_assistant_proposed_date_and_time(self):
+        # Escenario literal ocurrido con Sofía en staging el 23/12:
+        # Leia propone sábado 26 de diciembre a las 10:00 a.m. (mencionando también horario 8:00 a.m. a 6:00 p.m. y cita del 24)
+        # Sofía responde con abreviatura y typo: "Conf la delm26 pend res 1226_588"
+        mem = [
+            {"speaker": "user", "content": "📅 Deseo hacer una reserva"},
+            {
+                "speaker": "avatar",
+                "content": (
+                    "Con gusto, Sofía. Para registrarla, confírmeme el servicio —el Circuito Grooming Spa (7 Estaciones), "
+                    "$25,00 USD— dentro de nuestro horario de 8:00 a.m. a 6:00 p.m. "
+                    "¿La dejamos para la princesa Luna el sábado 26 de diciembre a las 10:00 a.m.?"
+                ),
+            },
+            {"speaker": "user", "content": "Yo creo tener dos 24 y 26"},
+            {
+                "speaker": "avatar",
+                "content": (
+                    "Sofía, con gusto le aclaro: en este momento tiene una sola reserva confirmada, "
+                    "la de la princesa Luna mañana jueves 24 de diciembre a las 10:00 a.m., código #1280. "
+                    "La del sábado 26 de diciembre a las 10:00 a.m. en el Circuito Grooming Spa (7 Estaciones) "
+                    "quedó anotada como solicitud, pero aún no está asentada en la agenda ni tiene código oficial. "
+                    "Si me confirma que desea esa fecha y hora, la registro y le emito su código por este mismo canal."
+                ),
+            },
+        ]
+        res = rb.process_and_persist_booking(
+            msg="Conf la delm26 pend res 1226_588",
+            client_info=self.client_info,
+            body={},
+            approval_mode="manual",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=mem,
+        )
+        self.assertIsNotNone(res, "'Conf la delm26' debe heredar propuesta del asistente (26 dic 10:00) y crear cita")
+        self.assertNotEqual(res.get("available"), False)
+        self.assertEqual(res.get("date"), "2026-12-26")
+        self.assertEqual(res.get("time"), "10:00", "Debe tomar 10:00 a.m., NO 8:00 a.m. del horario general")
+        self.assertEqual(res.get("area"), "grooming")
+        self.assertIn("7 Estaciones", str(res.get("service") or ""))
+        self.assertEqual(res.get("estado"), "pendiente")
+        self.assertTrue(str(res.get("codigo") or "").startswith("PEND-RES-1226-"))
+        if res.get("cita_id"):
+            self.created_cita_ids.append(res["cita_id"])
+
 
 if __name__ == "__main__":
     unittest.main()
