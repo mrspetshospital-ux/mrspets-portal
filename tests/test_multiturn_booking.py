@@ -456,6 +456,100 @@ class TestMultiturnBookingAndAntiGhost(unittest.TestCase):
         self.assertIn("0 citas previas registradas", blk)
         self.assertIn("PROHIBIDO atribuirle códigos o reservas de otros clientes", blk)
 
+    def test_11_reschedule_booking_keeps_same_code_and_frees_previous_slot(self):
+        # 1. Crear reserva inicial el 2026-12-26 a las 10:00
+        orig = rb.process_and_persist_booking(
+            msg="Quiero una cita de peluquería para el día 26 a las 10 am",
+            client_info=self.client_info,
+            body={},
+            approval_mode="auto",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        self.assertIsNotNone(orig)
+        orig_code = orig["codigo"]
+        orig_id = orig["cita_id"]
+        self.created_cita_ids.append(orig_id)
+        self.assertEqual(orig["date"], "2026-12-26")
+        self.assertEqual(orig["time"], "10:00")
+
+        # 2. Reprogramar en 1 turno a las 3 pm ("cambiar mi cita de las 10 am para las 3 pm")
+        c_info_with_appt = {
+            **self.client_info,
+            "active_appointments": [
+                {
+                    "id": orig_id,
+                    "codigo": orig_code,
+                    "area": "grooming",
+                    "fecha_hora": "2026-12-26 10:00:00-04:00",
+                    "estado": "confirmada",
+                    "notas": "Baño Estándar Premium",
+                    "mascota_id": orig.get("pet_id"),
+                    "mascota_nombre": "LunaTest",
+                }
+            ],
+        }
+        moved = rb.process_and_persist_booking(
+            msg="Quiero cambiar mi reserva de las 10 am para las 3 pm",
+            client_info=c_info_with_appt,
+            body={},
+            approval_mode="auto",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        self.assertIsNotNone(moved)
+        self.assertTrue(moved.get("rescheduled"), f"Debía marcar rescheduled=True: {moved}")
+        self.assertEqual(moved.get("codigo"), orig_code, "Debe conservar EXACTAMENTE el mismo código de reservación")
+        self.assertEqual(moved.get("cita_id"), orig_id, "Debe actualizar el mismo registro en BD, no duplicar")
+        self.assertEqual(moved.get("previous_time"), "10:00")
+        self.assertEqual(moved.get("date"), "2026-12-26")
+        self.assertEqual(moved.get("time"), "15:00")
+
+        # Verificar en BD: 1 sola cita con ese código y ahora a las 15:00 VE (10:00 liberado!)
+        rows_db = db.q("SELECT id, codigo, fecha_hora FROM citas WHERE codigo=%s AND activo=TRUE", (orig_code,))
+        self.assertEqual(len(rows_db), 1)
+        self.assertEqual(rb._format_vzla_datetime(rows_db[0]["fecha_hora"]), "2026-12-26 15:00")
+
+        # 3. Reprogramar en 2 turnos ("Quiero cambiar la hora para la tarde" -> "Para las 4 de la tarde")
+        mem_2 = [
+            {"speaker": "user", "content": "Quiero cambiar la hora de mi reserva del 26 para la tarde"},
+            {"speaker": "avatar", "content": "Con gusto, tenemos disponible 2:00, 3:00 y 4:00 p.m. ¿Cuál prefieres?"},
+        ]
+        moved2 = rb.process_and_persist_booking(
+            msg="Para las 4 de la tarde",
+            client_info=c_info_with_appt,
+            body={},
+            approval_mode="auto",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=mem_2,
+        )
+        self.assertIsNotNone(moved2)
+        self.assertTrue(moved2.get("rescheduled"))
+        self.assertEqual(moved2.get("codigo"), orig_code)
+        self.assertEqual(moved2.get("previous_time"), "15:00")
+        self.assertEqual(moved2.get("time"), "16:00")
+
+        # Verificar bloque factual de reprogramación sin enlace interno de Google Calendar
+        blk = rb.build_portal_live_data_block(
+            role="client",
+            user_message="Para las 4 de la tarde",
+            trusted_session=self.trusted_client_session,
+            client_info=c_info_with_appt,
+            bcv_cfg=self.bcv_cfg,
+            booking_result=moved2,
+        )
+        self.assertIn("[RESERVA_REPROGRAMADA_EN_PORTAL_Y_CALENDARIO]", blk)
+        self.assertIn(orig_code, blk)
+        self.assertIn("15:00", blk)
+        self.assertIn("16:00", blk)
+        self.assertNotIn("calendar.google.com/calendar/render", blk)
+
 
 if __name__ == "__main__":
     unittest.main()

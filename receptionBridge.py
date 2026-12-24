@@ -297,11 +297,14 @@ def _extract_requested_date_time(msg: str) -> Tuple[Optional[str], Optional[str]
             explicit_date = True
 
     target_time = None
-    tm = re.search(r"\b(?:a\s+las?\s+)?(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", lower)
+    tm_list = list(re.finditer(r"\b(?:(?:a|para)\s+las?\s+)?(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", lower))
+    tm = tm_list[-1] if tm_list else None
     if not tm:
-        tm = re.search(r"\b(\d{1,2}):(\d{2})\b", lower)
+        tm_list = list(re.finditer(r"\b(\d{1,2}):(\d{2})\b", lower))
+        tm = tm_list[-1] if tm_list else None
     if not tm:
-        tm = re.search(r"\ba\s+las?\s+(\d{1,2})\b", lower)
+        tm_list = list(re.finditer(r"\b(?:a|para)\s+las?\s+(\d{1,2})\b", lower))
+        tm = tm_list[-1] if tm_list else None
     if tm:
         h = int(tm.group(1))
         m_str = tm.group(2) if len(tm.groups()) >= 2 and tm.group(2) else "00"
@@ -388,9 +391,9 @@ def build_portal_live_data_block(
     if prod_dir:
         sections.append(prod_dir.strip())
 
-    # 2. Disponibilidad real de calendario (sin PII) cuando consultan fecha/hora o reserva
+    # 2. Disponibilidad real de calendario (sin PII) cuando consultan fecha/hora o reserva/reprogramación
     req_date, req_time = _extract_requested_date_time(msg_text)
-    if calendar_engine and (req_date or req_time) and any(k in lower for k in ["reserva", "reservar", "cita", "agendar", "disponib", "cupo", "hora", "grooming", "baño", "consulta", "hotel"]):
+    if calendar_engine and (req_date or req_time) and any(k in lower for k in ["reserva", "reservar", "cita", "agendar", "disponib", "cupo", "hora", "grooming", "baño", "consulta", "hotel", "cambiar", "reprogram", "mover", "tarde"]):
         vzla_today = datetime.now(timezone(timedelta(hours=-4))).strftime("%Y-%m-%d")
         check_d = req_date or vzla_today
         avail_lines = [f"[DISPONIBILIDAD REAL DEL CALENDARIO DEL PORTAL PARA {check_d}{(' a las ' + req_time) if req_time else ''}]:"]
@@ -416,9 +419,26 @@ def build_portal_live_data_block(
         if len(avail_lines) > 1:
             sections.append("\n".join(avail_lines))
 
-    # 3. Datos de reserva recién procesada (solo para sesión verificada)
+    # 3. Datos de reserva recién procesada o reprogramada (solo para sesión verificada)
     if is_verified and isinstance(booking_result, dict):
-        if booking_result.get("codigo"):
+        if booking_result.get("codigo") and booking_result.get("rescheduled"):
+            p_usd = float(booking_result.get("price_usd") or 0.0)
+            p_bs = float(booking_result.get("price_bs") or round(p_usd * eff_rate, 2))
+            sections.append(
+                "[RESERVA_REPROGRAMADA_EN_PORTAL_Y_CALENDARIO]\n"
+                f"• MISMO código de reservación conservado: {booking_result.get('codigo')}\n"
+                f"• Consentido(a): {booking_result.get('pet')}\n"
+                f"• Servicio / Área: {booking_result.get('service')} ({booking_result.get('area')})\n"
+                f"• Horario ANTERIOR LIBERADO en calendario: {booking_result.get('previous_date')} a las {booking_result.get('previous_time')} (hora Venezuela)\n"
+                f"• NUEVO horario RESERVADO en calendario: {booking_result.get('date')} a las {booking_result.get('time')} (hora Venezuela)\n"
+                f"• Estado en calendario: {booking_result.get('status')}\n"
+                f"• Monto oficial: ${p_usd:.2f} USD (~{p_bs:,.2f} Bs a tasa BCV {eff_rate:,.2f} Bs/USD)\n"
+                "• INSTRUCCIÓN OBLIGATORIA: Confirma al cliente con calidez que su MISMA reserva con código "
+                f"{booking_result.get('codigo')} fue reprogramada al nuevo horario ({booking_result.get('date')} a las {booking_result.get('time')}) "
+                f"y que el horario anterior ({booking_result.get('previous_date')} a las {booking_result.get('previous_time')}) ya quedó liberado en la agenda. "
+                "PROHIBIDO incluir enlaces/URLs de Google Calendar (calendar.google.com) ni correos internos como mrspetshospital@gmail.com."
+            )
+        elif booking_result.get("codigo"):
             p_usd = float(booking_result.get("price_usd") or 0.0)
             p_bs = float(booking_result.get("price_bs") or round(p_usd * eff_rate, 2))
             sections.append(
@@ -456,7 +476,8 @@ def build_portal_live_data_block(
         ]
         wants_booking_or_status = any(k in lower for k in [
             "cita", "reserva", "confirmaci", "número", "numero", "monto", "pagar",
-            "cancelar", "turno", "tengo", "a las", "ok", "conf", "hora", "hoy", "mañana", "manana"
+            "cancelar", "turno", "tengo", "a las", "ok", "conf", "hora", "hoy", "mañana", "manana",
+            "cambiar", "cambio", "reprogram", "mover", "pasar", "tarde"
         ])
         if appts and wants_booking_or_status:
             c_lines = [
@@ -1343,7 +1364,13 @@ def process_and_persist_booking(
     lower = msg.lower()
     booking_triggers = [
         "reserva", "reservar", "cita", "agendar", "turno", "baño", "bano",
-        "grooming", "grroming", "estacion", "estación", "estaciones", "consulta", "hotel"
+        "grooming", "grroming", "estacion", "estación", "estaciones", "consulta", "hotel",
+        "cambiar", "cambio", "reprogram", "reagend", "mover", "pasar"
+    ]
+    reschedule_triggers = [
+        "cambiar", "cambio", "reprogram", "reagend", "mover", "moverla", "cambiarla",
+        "pasarla", "pasar la", "pasar mi", "correr", "modificar", "en vez de", "en lugar de",
+        "mejor a las", "mejor para las"
     ]
 
     # Construir contexto reciente multi-turno del mismo hilo aislado (máx. últimos 10 mensajes = 5 turnos)
@@ -1364,7 +1391,8 @@ def process_and_persist_booking(
     )
 
     date_pattern = (
-        r"\d{4}-\d{2}-\d{2}|\b\d{1,2}/\d{1,2}\b|\b\d{1,2}\s+de\s+[a-záéíóúñ]+\b|"
+        r"\d{4}-\d{2}-\d{2}|\b\d{1,2}/\d{1,2}\b|"
+        r"\b\d{1,2}\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\b|"
         r"\b(?:para\s+el\s+d[ií]a|el\s+d[ií]a|d[ií]a|para\s+el|fecha|del)\s+\d{1,2}\b|"
         r"\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[nñ]ana|pasado\s+ma[nñ]ana|hoy)\b"
     )
@@ -1494,6 +1522,200 @@ def process_and_persist_booking(
 
     tutor = client_info.get("tutor")
     mascotas = client_info.get("mascotas", [])
+
+    # =========================================================================
+    # REPROGRAMACIÓN ATÓMICA DE CITA EXISTENTE (MISMO CÓDIGO, LIBERA HORA ANTERIOR)
+    # =========================================================================
+    recent_user_texts = " \n ".join(
+        str(m.get("content") or m.get("text") or "").lower()
+        for m in recent_mem[-6:]
+        if _mem_is_user(m)
+    )
+    is_reschedule_intent = (
+        any(rt in lower for rt in reschedule_triggers)
+        or (any(rt in recent_user_texts for rt in reschedule_triggers) and not any(k in lower for k in ["nueva cita", "otra cita", "nueva reserva", "otra reserva"]))
+    )
+
+    if is_reschedule_intent and trusted_session and isinstance(tutor, dict) and tutor.get("id"):
+        vzla_now_r = datetime.now(timezone(timedelta(hours=-4)))
+        vzla_today_r = vzla_now_r.strftime("%Y-%m-%d")
+        active_own = [
+            ap for ap in (client_info.get("active_appointments") or [])
+            if not str(ap.get("codigo") or "").upper().startswith("AUDIT-")
+            and str(ap.get("estado") or "").lower() != "cancelada"
+        ]
+        # Si active_appointments vino vacío en memoria caché, consultar directo a PostgreSQL por tutor_id
+        if not active_own:
+            try:
+                active_own = db.q(
+                    """SELECT c.id, c.codigo, c.area, c.fecha_hora, c.estado, c.notas, c.duracion_min,
+                              m.id AS mascota_id, m.nombre AS mascota_nombre
+                       FROM citas c
+                       JOIN mascotas m ON m.id = c.mascota_id
+                       WHERE m.tutor_id=%s AND c.activo=TRUE
+                         AND UPPER(COALESCE(c.codigo, '')) NOT LIKE 'AUDIT-%%'
+                         AND LOWER(COALESCE(c.estado, '')) <> 'cancelada'
+                       ORDER BY c.fecha_hora ASC""",
+                    (int(tutor["id"]),),
+                ) or []
+            except Exception:
+                active_own = []
+
+        if active_own:
+            # Elegir la cita objetivo: 1) por código explícito, 2) por fecha coincidente, 3) próxima cita vigente
+            chosen_ap = None
+            msg_and_ctx_upper = f"{msg} {recent_user_texts}".upper()
+            for ap in active_own:
+                c_up = str(ap.get("codigo") or "").strip().upper()
+                if c_up and c_up in msg_and_ctx_upper:
+                    chosen_ap = ap
+                    break
+            if not chosen_ap:
+                wanted_d = parsed_date if (explicit_date_in_msg or day_hint_in_msg is not None) else None
+                if wanted_d:
+                    for ap in active_own:
+                        ap_vz = _format_vzla_datetime(ap.get("fecha_hora"))
+                        if ap_vz.startswith(wanted_d):
+                            chosen_ap = ap
+                            break
+            if not chosen_ap:
+                future_aps = [
+                    ap for ap in active_own
+                    if _format_vzla_datetime(ap.get("fecha_hora"))[:10] >= vzla_today_r
+                ]
+                chosen_ap = future_aps[0] if future_aps else active_own[-1]
+
+            if chosen_ap and chosen_ap.get("id") and chosen_ap.get("codigo"):
+                old_vz_dt = _format_vzla_datetime(chosen_ap.get("fecha_hora"))
+                old_date = old_vz_dt[:10] if len(old_vz_dt) >= 10 else vzla_today_r
+                old_time = old_vz_dt[11:16] if len(old_vz_dt) >= 16 else "10:00"
+                new_date = parsed_date if (explicit_date_in_msg or day_hint_in_msg is not None) else old_date
+                new_time = target_time
+                ex_area = str(chosen_ap.get("area") or "grooming").strip().lower()
+                ex_code = str(chosen_ap.get("codigo")).strip()
+                ex_id = int(chosen_ap["id"])
+                ex_estado = str(chosen_ap.get("estado") or "confirmada").strip().lower()
+                ex_pet = str(chosen_ap.get("mascota_nombre") or (mascotas[0].get("nombre") if mascotas else "Consentido VIP"))
+                ex_service = str(chosen_ap.get("notas") or f"Servicio {ex_area}").split("•")[0].strip()
+
+                # Validar hora futura en Venezuela (UTC-4)
+                try:
+                    req_dt_r = datetime.strptime(f"{new_date} {new_time}", "%Y-%m-%d %H:%M").replace(
+                        tzinfo=timezone(timedelta(hours=-4))
+                    )
+                    if req_dt_r < (vzla_now_r - timedelta(minutes=5)):
+                        return {
+                            "available": False,
+                            "rejected_reason": (
+                                f"La nueva hora solicitada ({new_date} {new_time} hora Venezuela) ya pasó "
+                                f"(son las {vzla_now_r.strftime('%H:%M')} hora Venezuela)."
+                            ),
+                            "suggested_date": (vzla_now_r + timedelta(days=1)).strftime("%Y-%m-%d"),
+                            "suggested_slots": ["09:00", "10:00", "11:00", "14:00", "15:00"],
+                            "date": new_date,
+                            "time": new_time,
+                            "area": ex_area,
+                        }
+                except Exception:
+                    pass
+
+                # Validar disponibilidad real para el nuevo horario (excluyendo el mismo horario si no cambió)
+                if calendar_engine and (new_date != old_date or new_time != old_time):
+                    try:
+                        av_r = calendar_engine.check_availability(new_date, new_time, ex_area)
+                        if av_r and not av_r.get("available"):
+                            return {
+                                "available": False,
+                                "rejected_reason": av_r.get("reason") or "Nuevo horario no disponible en agenda.",
+                                "suggested_date": av_r.get("suggested_date"),
+                                "suggested_slots": av_r.get("slots_available") or av_r.get("suggested_slots") or [],
+                                "date": new_date,
+                                "time": new_time,
+                                "area": ex_area,
+                            }
+                    except Exception:
+                        pass
+
+                new_fh_str = f"{new_date} {new_time}:00-04:00"
+                db.execute(
+                    "UPDATE citas SET fecha_hora=%s WHERE id=%s AND activo=TRUE",
+                    (new_fh_str, ex_id),
+                )
+                try:
+                    import security as _sec_mod
+                    _sec_mod.audit(
+                        "citas",
+                        "RESCHEDULE",
+                        ex_id,
+                        campo="fecha_hora",
+                        antes=f"{old_date} {old_time}",
+                        despues=f"{new_date} {new_time}",
+                        usuario={"tipo": "cliente", "id": int(tutor["id"]), "nombre": str(tutor.get("nombre") or "")},
+                    )
+                except Exception:
+                    pass
+
+                eff_bcv_r = float((bcv_cfg or {}).get("effective_rate") or (bcv_cfg or {}).get("manual_rate") or 924.35)
+                p_usd_r = _lookup_service_price_usd(ex_area, ex_service)
+                p_bs_r = round(p_usd_r * eff_bcv_r, 2)
+                resched_status = "Confirmada (Reprogramada)" if ex_estado == "confirmada" else "Pendiente por Aprobación Staff (Reprogramada)"
+                resched_appt = {
+                    "id": ex_code,
+                    "codigo": ex_code,
+                    "cita_id": ex_id,
+                    "rescheduled": True,
+                    "previous_date": old_date,
+                    "previous_time": old_time,
+                    "pet": ex_pet,
+                    "pet_id": chosen_ap.get("mascota_id"),
+                    "tutor": str(tutor.get("nombre") or "Cliente VIP"),
+                    "tutor_id": int(tutor["id"]),
+                    "phone": str(tutor.get("telefono") or ""),
+                    "area": ex_area,
+                    "service": ex_service,
+                    "date": new_date,
+                    "time": new_time,
+                    "fecha_hora": new_fh_str,
+                    "estado": ex_estado,
+                    "status": resched_status,
+                    "price": p_usd_r,
+                    "price_usd": p_usd_r,
+                    "price_bs": p_bs_r,
+                    "bcv_rate": eff_bcv_r,
+                    "account_email": TARGET_GCAL_ACCOUNT,
+                    "confirmation_text": (
+                        f"🔄 **¡Reservación Reprogramada!** Tu cita con el **mismo código `{ex_code}`** para **{ex_pet}** "
+                        f"fue cambiada del **{old_date} a las {old_time}** al **{new_date} a las {new_time}** (hora Venezuela) "
+                        f"en **{ex_service}**. El horario anterior quedó liberado automáticamente en la agenda."
+                    ),
+                }
+
+                # Actualizar en memoria de CalendarEngine (liberando la hora anterior) + Google Calendar directo
+                if calendar_engine:
+                    try:
+                        calendar_engine._memory_appointments = [
+                            m_a for m_a in (calendar_engine._memory_appointments or [])
+                            if str(m_a.get("codigo") or m_a.get("id")) != ex_code
+                        ]
+                        calendar_engine._memory_appointments.append({
+                            **resched_appt,
+                            "activo": True,
+                            "fecha_dia": new_date,
+                        })
+                        if hasattr(calendar_engine, "sync_appointment_to_google_calendar"):
+                            calendar_engine.sync_appointment_to_google_calendar(resched_appt, event_type="update_appointment")
+                    except Exception as _e_gc_r:
+                        log.warning("Error actualizando reprogramación en CalendarEngine/Google Calendar: %s", _e_gc_r)
+
+                # Actualizar en vivo client_info["active_appointments"]
+                try:
+                    for ap_mem in (client_info.get("active_appointments") or []):
+                        if str(ap_mem.get("codigo") or "") == ex_code:
+                            ap_mem["fecha_hora"] = new_fh_str
+                except Exception:
+                    pass
+
+                return resched_appt
 
     # Extraer campos si es cliente nuevo o si vienen en el payload
     tutor_name = (tutor.get("nombre") if tutor else None) or body.get("userName") or body.get("context", {}).get("userName") or ""

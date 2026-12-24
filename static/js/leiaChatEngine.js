@@ -1157,13 +1157,13 @@
 
                     if (data && data.booking && (data.booking.codigo || data.booking.id)) {
                         const bkState = String(data.booking.estado || '').toLowerCase();
-                        const isAutoConfirmed = bkState === 'confirmada';
+                        const isAutoConfirmed = bkState === 'confirmada' || Boolean(data.booking.rescheduled);
                         if (isAutoConfirmed) {
-                            // Aprobación automática con IA: mostrar screen pop de confirmación al cliente de inmediato
-                            // (con deduplicación lógica para evitar doble banner cuando llegue el poll del servidor)
+                            // Aprobación automática o reprogramación: mostrar screen pop de confirmación al cliente de inmediato
+                            // (con deduplicación lógica por código+fecha+hora para evitar doble banner cuando llegue el poll del servidor)
                             if (window.liveNotificationEngine && typeof window.liveNotificationEngine.evaluateForLocalView === 'function') {
                                 window.liveNotificationEngine.evaluateForLocalView({
-                                    id: `AUTO-CONF-${data.booking.codigo || data.booking.id}`,
+                                    id: `AUTO-CONF-${data.booking.codigo || data.booking.id}-${data.booking.date || ''}-${data.booking.time || ''}`,
                                     type: 'RESERVATION_APPROVED',
                                     payload: data.booking,
                                     _server_scoped: true

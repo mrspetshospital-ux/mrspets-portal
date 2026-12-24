@@ -435,7 +435,7 @@
       const type = String((eventObj && eventObj.type) || '').toUpperCase();
       const p = (eventObj && eventObj.payload) || {};
       const code = String(p.codigo || p.id || '').trim().toUpperCase();
-      if (code) return `${type}|${code}`;
+      if (code) return `${type}|${code}|${p.date || ''}|${p.time || ''}`;
       const tutor = String(p.tutor || p.ownerName || p.owner || p.customerName || '').trim().toLowerCase();
       const pet = String(p.pet || p.petName || p.name || '').trim().toLowerCase();
       return `${type}|${tutor}|${pet}|${p.date || ''}|${p.time || ''}`;

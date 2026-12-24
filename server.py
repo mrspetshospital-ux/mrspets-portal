@@ -10865,7 +10865,10 @@ async def teamily_chat(
                             booking_result_pre.get("tutor_id")
                             or (_tutor_obj.get("id") if isinstance(_tutor_obj, dict) else None)
                         )
+                        _is_rescheduled = bool(booking_result_pre.get("rescheduled"))
                         _is_auto_confirmed = str(booking_result_pre.get("estado") or "").strip().lower() == "confirmada"
+                        if ctx_cache_key and ctx_cache_key in SESSION_CONTEXT_CACHE:
+                            SESSION_CONTEXT_CACHE.pop(ctx_cache_key, None)
                         _evt_payload = {
                             "id": booking_result_pre["codigo"],
                             "codigo": booking_result_pre["codigo"],
@@ -10873,6 +10876,9 @@ async def teamily_chat(
                             "area": booking_result_pre.get("area") or "grooming",
                             "date": booking_result_pre.get("date") or "",
                             "time": booking_result_pre.get("time") or "",
+                            "previous_date": booking_result_pre.get("previous_date") or "",
+                            "previous_time": booking_result_pre.get("previous_time") or "",
+                            "rescheduled": _is_rescheduled,
                             "pet": booking_result_pre.get("pet") or "Consentido VIP",
                             "tutor": booking_result_pre.get("tutor") or "Cliente VIP",
                             "service": booking_result_pre.get("service") or "Servicio VIP",
@@ -10882,9 +10888,12 @@ async def teamily_chat(
                             "auto_approved": _is_auto_confirmed,
                         }
                         _push_live_reservation_event(
-                            event_type=("RESERVATION_APPROVED" if _is_auto_confirmed else "RESERVATION_CREATED"),
+                            event_type=("RESERVATION_APPROVED" if (_is_auto_confirmed or _is_rescheduled) else "RESERVATION_CREATED"),
                             payload=_evt_payload,
-                            source=("server_leia_auto_approve" if _is_auto_confirmed else "server_leia_booking"),
+                            source=(
+                                "server_leia_reschedule" if _is_rescheduled
+                                else ("server_leia_auto_approve" if _is_auto_confirmed else "server_leia_booking")
+                            ),
                         )
                     except Exception:
                         pass
