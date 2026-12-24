@@ -545,7 +545,7 @@
             this.showStaffNewReservationBanner(data, eventObj.id);
             this.playChime('staff');
             if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
-              window.adminEngine.loadLiveAgenda(false);
+              window.adminEngine.loadLiveAgenda(true);
             }
           }
           break;
@@ -559,7 +559,7 @@
             this.showStaffApprovalConfirmationBanner(data, eventObj.id);
             this.playChime('staff');
             if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
-              window.adminEngine.loadLiveAgenda(false);
+              window.adminEngine.loadLiveAgenda(true);
             }
           } else {
             this.showClientConfirmedBanner(data, eventObj.id);

@@ -3158,15 +3158,16 @@ class AdminEngine {
           credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' }
         }).then(r => r.ok ? r.json() : null).then(resData => {
-          if (resData && resData.status === 'approved') {
+          if (resData && (resData.status === 'approved' || resData.status === 'success')) {
             if (window.app && typeof window.app.showToast === 'function') {
               window.app.showToast(`✅ Cita ${cleanRemoteId} confirmada en servidor y notificada al cliente.`, 'success');
             }
-            if (typeof this.syncPendingAppointmentsFromBackend === 'function') {
-              this.syncPendingAppointmentsFromBackend();
-            }
           }
-          this.refreshAllOperationalViews();
+          if (typeof this.loadLiveAgenda === 'function') {
+            this.loadLiveAgenda(true);
+          } else {
+            this.refreshAllOperationalViews();
+          }
         }).catch(() => this.refreshAllOperationalViews());
         return;
       }
@@ -3181,11 +3182,15 @@ class AdminEngine {
     }
     this.saveReservationsToStorage();
 
-    // Notificar al backend la aprobación formal en base de datos PostgreSQL y sincronizar Google Calendar
+    // Notificar al backend la aprobación formal en base de datos PostgreSQL y sincronizar Google Calendar + agenda en vivo
     fetch(`/api/v1/calendario/citas/${encodeURIComponent(appt.codigo || appt.id)}/aprobar`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' }
+    }).then(() => {
+      if (typeof this.loadLiveAgenda === 'function') {
+        this.loadLiveAgenda(true);
+      }
     }).catch(err => console.warn('[Approve Calendar API Warning]', err));
 
     const localNow = new Date();
