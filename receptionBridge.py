@@ -1377,11 +1377,14 @@ def process_and_persist_booking(
     booking_triggers = [
         "reserva", "reservar", "cita", "agendar", "turno", "baño", "bano",
         "grooming", "grroming", "estacion", "estación", "estaciones", "consulta", "hotel",
-        "cambiar", "cambio", "reprogram", "reagend", "mover", "pasar"
+        "cambiar", "cambio", "reprogram", "reagend", "mover", "pasar",
+        "transfer", "transfi", "traslad", "corregir", "corrige", "misma hora"
     ]
     reschedule_triggers = [
         "cambiar", "cambio", "reprogram", "reagend", "mover", "moverla", "cambiarla",
-        "pasarla", "pasar la", "pasar mi", "correr", "modificar", "en vez de", "en lugar de",
+        "pasarla", "pasala", "pásala", "pasar la", "pasar mi", "correr", "modificar",
+        "transfer", "transfi", "traslad",
+        "en vez de", "en lugar de", "misma hora",
         "mejor a las", "mejor para las", "mejor el", "mejor para el",
         "corregir", "corrige", "equivoc", "era para", "no era el", "no es el",
         "que sea el", "que sea para"
@@ -1518,8 +1521,15 @@ def process_and_persist_booking(
         "anular", "anula", "anularla", "anularlo", "eliminar mi reserva", "eliminar la reserva",
         "borrar mi reserva", "borrar la reserva", "quitar la reserva", "quitar mi reserva"
     ]
+    # Si el cliente pide "anular/cancelar la del 26 y transferirla/pasarla/cambiarla para el 25",
+    # es una REPROGRAMACIÓN atómica (libera el 26 y mueve al 25), NO una cancelación pura.
+    is_combined_cancel_and_reschedule = (
+        any(rt in lower for rt in reschedule_triggers)
+        and (explicit_date_in_msg or day_hint_in_msg is not None or bool(target_time))
+    )
     is_cancel_intent = (
         not is_payment_question
+        and not is_combined_cancel_and_reschedule
         and any(ct in lower for ct in cancel_triggers)
     )
     if is_cancel_intent and trusted_session and isinstance(client_info.get("tutor"), dict) and client_info["tutor"].get("id"):
@@ -1559,7 +1569,8 @@ def process_and_persist_booking(
         # 1) Por código explícito
         for ap in pool_c:
             c_up = str(ap.get("codigo") or "").strip().upper()
-            if c_up and c_up in msg_up_c:
+            c_short = c_up[5:] if c_up.startswith("PEND-") else c_up
+            if c_up and (c_up in msg_up_c or (c_short and c_short in msg_up_c)):
                 chosen_c = ap
                 break
         # 2) Por fecha (y hora si se indicó) en el mensaje actual
@@ -1692,11 +1703,21 @@ def process_and_persist_booking(
         "crear una reserva", "nueva reserva", "nueva cita", "otra reserva", "otra cita",
         "apartar", "separar un turno", "agendar una cita", "reservar para"
     ]
-    if any(im in lower for im in inquiry_complaint_markers) and not any(cm in lower for cm in explicit_create_markers):
+    recent_user_texts_pre = " \n ".join(
+        str(m.get("content") or m.get("text") or "").lower()
+        for m in recent_mem[-6:]
+        if _mem_is_user(m)
+    )
+    is_reschedule_pre = (
+        any(rt in lower for rt in reschedule_triggers)
+        or (any(rt in recent_user_texts_pre for rt in reschedule_triggers) and not any(k in lower for k in ["nueva cita", "otra cita", "nueva reserva", "otra reserva"]))
+    )
+
+    if any(im in lower for im in inquiry_complaint_markers) and not any(cm in lower for cm in explicit_create_markers) and not is_reschedule_pre:
         return None
 
-    # Si no se pudo determinar una hora numérica específica, no se puede agendar cita
-    if not target_time:
+    # Si no se pudo determinar hora numérica específica, SOLO permitir avanzar si es una reprogramación de fecha ("para el día 25 a la misma hora")
+    if not target_time and not (is_reschedule_pre and (explicit_date_in_msg or day_hint_in_msg is not None or inherited_date_from_proposal)):
         return None
 
     # Multi-turno: si el mensaje actual no trae fecha explícita (ej. Turno 1: "Para mañana 24 grooming",
@@ -1783,7 +1804,8 @@ def process_and_persist_booking(
             msg_and_ctx_upper = f"{msg} {recent_user_texts}".upper()
             for ap in active_own:
                 c_up = str(ap.get("codigo") or "").strip().upper()
-                if c_up and c_up in msg_and_ctx_upper:
+                c_short = c_up[5:] if c_up.startswith("PEND-") else c_up
+                if c_up and (c_up in msg_and_ctx_upper or (c_short and c_short in msg_and_ctx_upper)):
                     chosen_ap = ap
                     break
             if not chosen_ap:
@@ -1806,7 +1828,7 @@ def process_and_persist_booking(
                 old_date = old_vz_dt[:10] if len(old_vz_dt) >= 10 else vzla_today_r
                 old_time = old_vz_dt[11:16] if len(old_vz_dt) >= 16 else "10:00"
                 new_date = parsed_date if (explicit_date_in_msg or day_hint_in_msg is not None or inherited_date_from_proposal) else old_date
-                new_time = target_time
+                new_time = target_time or old_time
                 ex_area = str(chosen_ap.get("area") or "grooming").strip().lower()
                 ex_code = str(chosen_ap.get("codigo")).strip()
                 ex_id = int(chosen_ap["id"])
@@ -1932,6 +1954,10 @@ def process_and_persist_booking(
                     pass
 
                 return resched_appt
+
+    # Si no entró en reprogramación y sigue sin hora numérica específica, no crear cita nueva
+    if not target_time:
+        return None
 
     # Extraer campos si es cliente nuevo o si vienen en el payload
     tutor_name = (tutor.get("nombre") if tutor else None) or body.get("userName") or body.get("context", {}).get("userName") or ""

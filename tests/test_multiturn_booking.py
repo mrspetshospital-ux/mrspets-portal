@@ -726,6 +726,51 @@ class TestMultiturnBookingAndAntiGhost(unittest.TestCase):
         self.assertEqual(res.get("date"), "2026-12-25")
         self.assertEqual(res.get("time"), "11:00")
 
+    def test_15_transfer_to_another_day_same_time_even_with_anular(self):
+        """'anular la del 26 y transferirla para el día 25 a la misma hora' debe reprogramar al 25 a la misma hora (11:00), NO cancelar ni fallar por falta de hora numérica."""
+        orig = rb.process_and_persist_booking(
+            msg="Quiero reservar Circuito Grooming Spa para el 26 de diciembre a las 11 am",
+            client_info=self.client_info,
+            body={},
+            approval_mode="auto",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        self.assertIsNotNone(orig)
+        if orig.get("cita_id"):
+            self.created_cita_ids.append(orig["cita_id"])
+
+        c_info_with_orig = dict(self.client_info)
+        c_info_with_orig["active_appointments"] = [{
+            "id": orig["cita_id"],
+            "codigo": orig["codigo"],
+            "area": "grooming",
+            "fecha_hora": "2026-12-26 11:00:00-04:00",
+            "estado": "confirmada",
+            "notas": "Circuito Grooming Spa (7 Estaciones)",
+            "mascota_id": self.pet_id,
+            "mascota_nombre": "Luna",
+        }]
+
+        res = rb.process_and_persist_booking(
+            msg=f"Por favor anula la reservación {orig['codigo'].replace('PEND-', '')} del día 26 y transfiérela para el día 25 a la misma hora",
+            client_info=c_info_with_orig,
+            body={},
+            approval_mode="auto",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=[],
+        )
+        self.assertIsNotNone(res, "Debe ejecutar reprogramación de fecha conservando la misma hora")
+        self.assertTrue(res.get("rescheduled"))
+        self.assertFalse(res.get("cancelled", False))
+        self.assertEqual(res.get("codigo"), orig["codigo"])
+        self.assertEqual(res.get("date"), "2026-12-25")
+        self.assertEqual(res.get("time"), "11:00")
+
 
 if __name__ == "__main__":
     unittest.main()
