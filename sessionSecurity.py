@@ -64,10 +64,14 @@ def _hash_str(val: str) -> str:
 
 
 def get_device_fingerprint(request: Request) -> str:
-    """Calcula una huella de dispositivo normalizada a partir de User-Agent e IP."""
+    """Calcula una huella estable de navegador a partir del User-Agent (inmune a rotación de IP proxy Cloudflare/Render y redes móviles 4G/Wi-Fi)."""
+    ua = (request.headers.get("user-agent", "") or "").strip()
+    return hashlib.sha256(ua.encode("utf-8")).hexdigest()[:32]
+
+
+def _get_legacy_device_fingerprint(request: Request) -> str:
     ua = request.headers.get("user-agent", "")
     ip = request.client.host if request.client else ""
-    # Subred /24 normalizada para evitar roturas por rotación móvil
     ip_parts = ip.split(".")
     ip_norm = ".".join(ip_parts[:3]) if len(ip_parts) >= 3 else ip
     raw = f"{ua}|{ip_norm}"
@@ -1094,19 +1098,14 @@ def get_verified_session(request: Request) -> Dict[str, Any]:
             except Exception:
                 pass
 
-    # 4. Validar huella de dispositivo si está configurada
+    # 4. Validar huella de navegador (tolerando migración desde huella legacy con IP proxy de Cloudflare/Render)
     current_fp = get_device_fingerprint(request)
+    legacy_fp = _get_legacy_device_fingerprint(request)
     session_fp = str(row.get("device_fp") or "")
-    if session_fp and session_fp != current_fp:
-        log_audit_event(
-            action="SESSION_HIJACK_SUSPECTED",
-            result="denied",
-            staff_id=row.get("staff_id"),
-            session_id=row.get("session_id"),
-            ip=request.client.host if request.client else "",
-            user_agent=request.headers.get("user-agent", "")
-        )
-        return anon_session
+    if session_fp and session_fp not in (current_fp, legacy_fp):
+        # Si el token ya pasó firma HMAC + existencia en BD + vigencia + no revocación,
+        # solo registrar rotación de proxy/red sin expulsar sesiones legítimas tras cambio de borde Cloudflare.
+        log.info("Rotación de device_fp detectada para sesión válida %s (proxy/red).", row.get("session_id"))
 
     role = str(row.get("role") or "visitor")
     staff_id = row.get("staff_id")

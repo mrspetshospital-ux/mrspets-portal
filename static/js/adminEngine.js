@@ -4520,22 +4520,15 @@ class AdminEngine {
             .flatMap(c => [String(c.id), String(c.codigo)])
         );
 
+        this._lastAgendaCallerRole = data.caller_role || 'anonymous';
+
         // 1. Sincronizar Citas Pendientes desde PostgreSQL (autoritativo para staff y cliente para purgar restos viejos de localStorage)
         const livePending = serverAppts.filter(c => c.estado === 'pendiente' || (c.status && c.status.toLowerCase().includes('pendiente')));
         if (data.caller_role === 'staff' || data.caller_role === 'client') {
           this.pendingAppointments = [...livePending];
         } else {
-          const mergedPending = (Array.isArray(this.pendingAppointments) ? [...this.pendingAppointments] : [])
-            .filter(m => !confirmedIds.has(String(m.id)) && !confirmedIds.has(String(m.codigo || m.id)));
-          for (const lp of livePending) {
-            const idx = mergedPending.findIndex(m => m.id === lp.id || m.codigo === lp.codigo);
-            if (idx >= 0) {
-              mergedPending[idx] = { ...mergedPending[idx], ...lp };
-            } else if (!mergedPending.some(m => m.pet === lp.pet && m.date === lp.date && m.time === lp.time)) {
-              mergedPending.unshift(lp);
-            }
-          }
-          this.pendingAppointments = mergedPending;
+          // Si el servidor responde anonymous (sesión expirada/reiniciada), NUNCA mostrar citas viejas/fantasma desde localStorage
+          this.pendingAppointments = [];
         }
         this.deduplicatePendingAppointments();
         this.saveReservationsToStorage();
@@ -4587,16 +4580,8 @@ class AdminEngine {
         } else if (data.caller_role === 'client') {
           this.bookedAppointments = [...liveBooked];
         } else {
-          const merged = Array.isArray(this.bookedAppointments) ? [...this.bookedAppointments] : [];
-          for (const sa of (liveBooked.length > 0 ? liveBooked : serverAppts)) {
-            const idx = merged.findIndex(m => m.id === sa.id || (m.codigo && m.codigo === sa.codigo));
-            if (idx >= 0) {
-              merged[idx] = { ...merged[idx], ...sa };
-            } else if (!merged.some(m => m.pet === sa.pet && m.date === sa.date && m.time === sa.time)) {
-              merged.push(sa);
-            }
-          }
-          this.bookedAppointments = merged;
+          // Sesión anónima o expirada: nunca arrastrar citas viejas de localStorage
+          this.bookedAppointments = [];
         }
         this.saveBookedAppointmentsToStorage();
 
@@ -4636,6 +4621,12 @@ class AdminEngine {
           }
         } else if (data.caller_role === 'anonymous') {
           this.clientServerAppointments = null;
+          if (typeof this.renderPendingAppointmentsManager === 'function') this.renderPendingAppointmentsManager();
+          if (typeof this.renderAgendaManager === 'function') this.renderAgendaManager(true);
+          const largeCalModal = document.getElementById('modal-large-calendar');
+          if (largeCalModal && (largeCalModal.classList.contains('active') || largeCalModal.style.display === 'flex') && typeof this.renderLargeCalendarModalContent === 'function') {
+            this.renderLargeCalendarModalContent();
+          }
         }
 
         // Refrescar (o limpiar si es Staff/anónimo) las tarjetas de "Mis Reservaciones" del cliente
@@ -5337,12 +5328,22 @@ class AdminEngine {
             <span style="font-size:1.25rem; font-weight:900; color:#FCD34D;">📅 Calendario General Operativo (Mrs. Pets Corp)</span>
             <span class="badge" style="background:rgba(16,185,129,0.2); color:#34D399; border:1px solid #10B981; font-weight:800; font-size:0.75rem;">🟢 Google Calendar Sync: Activo</span>
             <span class="badge" style="background:rgba(212,175,55,0.2); color:#FCD34D; border:1px solid #D4AF37; font-weight:800; font-size:0.75rem;">✂️ Grooming: 4 turnos/h</span>
+            ${this._lastAgendaCallerRole === 'anonymous' ? `
+              <span class="badge" style="background:rgba(239,68,68,0.25); color:#FCA5A5; border:1px solid #EF4444; font-weight:900; font-size:0.74rem;">⚠️ Sesión expirada — Reconecta para ver citas en vivo</span>
+            ` : `
+              <span class="badge" style="background:rgba(59,130,246,0.22); color:#93C5FD; border:1px solid #3B82F6; font-weight:800; font-size:0.72rem;">📡 Servidor: ${(this.bookedAppointments || []).length} conf · ${(this.pendingAppointments || []).length} pend</span>
+            `}
           </div>
           <p style="font-size:0.78rem; color:#94A3B8; margin:3px 0 0 0;">
             Reglas de atención establecidas por <strong>Dalybell Ramírez & Dra. Margaret</strong>: Lunes a Sábado de 8:00 AM a 6:00 PM (18:00) • Domingos CERRADO para descanso médico y spa.
           </p>
         </div>
         <div style="display:flex; gap:8px; align-items:center;">
+          ${this._lastAgendaCallerRole === 'anonymous' ? `
+            <button type="button" class="btn btn-sm" onclick="adminEngine.closeLargeCalendarModal(); try{sessionStorage.removeItem('mrs_pets_enterprise_authenticated');}catch(e){} adminEngine.isEnterpriseAuthenticated=false; if(window.authEngine){ authEngine.isAuthenticated=false; authEngine.quickStaffLogin(false); }" style="background:#F59E0B; color:#0F172A !important; font-weight:900; font-size:0.78rem; padding:8px 14px; border-radius:10px; border:none; cursor:pointer; display:inline-flex; align-items:center; gap:6px;">
+              🔑 Reconectar Sesión
+            </button>
+          ` : ''}
           <button type="button" class="btn btn-sm" onclick="adminEngine.loadLiveAgenda(true).then(() => { if(window.app && app.showToast) app.showToast('🔄 Agenda actualizada desde el servidor.', 'info'); })" style="background:#3B82F6; color:#FFFFFF !important; font-weight:800; font-size:0.78rem; padding:8px 14px; border-radius:10px; border:none; cursor:pointer; display:inline-flex; align-items:center; gap:6px;">
             🔄 Actualizar Agenda
           </button>

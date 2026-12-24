@@ -24,10 +24,27 @@ COOKIE_NAME = "mrspets_session"
 
 SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
 if not SECRET_KEY:
-    # En staging sin SECRET_KEY se genera uno efímero y se avisa.
-    SECRET_KEY = secrets.token_hex(32)
-    log.warning("SECRET_KEY no definida: se generó una efímera. "
-                "Las sesiones se invalidan al reiniciar. Definir en Render.")
+    # Si SECRET_KEY no está definida en Render, persistir una clave estable en PostgreSQL (configuracion)
+    # para que las sesiones de Staff y Cliente NO se invaliden en cada redeploy/reinicio.
+    try:
+        _row_sk = q("SELECT valor FROM configuracion WHERE clave=%s LIMIT 1", ("session_hmac_secret",), one=True)
+        if _row_sk and str(_row_sk.get("valor") or "").strip():
+            SECRET_KEY = str(_row_sk["valor"]).strip()
+        else:
+            SECRET_KEY = secrets.token_hex(32)
+            execute(
+                """INSERT INTO configuracion (clave, valor) VALUES (%s, %s)
+                   ON CONFLICT (clave) DO NOTHING""",
+                ("session_hmac_secret", SECRET_KEY),
+            )
+            _row_sk2 = q("SELECT valor FROM configuracion WHERE clave=%s LIMIT 1", ("session_hmac_secret",), one=True)
+            if _row_sk2 and str(_row_sk2.get("valor") or "").strip():
+                SECRET_KEY = str(_row_sk2["valor"]).strip()
+            log.info("SECRET_KEY persistida en tabla configuracion para sobrevivir reinicios.")
+    except Exception:
+        SECRET_KEY = secrets.token_hex(32)
+        log.warning("SECRET_KEY no definida: se generó una efímera. "
+                    "Las sesiones se invalidan al reiniciar. Definir en Render.")
 
 
 # ---------------------------------------------------------------------
