@@ -1298,23 +1298,62 @@ def process_and_persist_booking(
         return None
 
     lower = msg.lower()
-    booking_triggers = ["reserva", "reservar", "cita", "agendar", "turno", "baño", "grooming", "consulta", "hotel"]
+    booking_triggers = [
+        "reserva", "reservar", "cita", "agendar", "turno", "baño", "bano",
+        "grooming", "grroming", "estacion", "estación", "estaciones", "consulta", "hotel"
+    ]
 
-    # Construir contexto reciente multi-turno del mismo hilo aislado (máx. últimos 6 mensajes)
-    recent_mem = list(conversation_memory or [])[-6:]
+    # Construir contexto reciente multi-turno del mismo hilo aislado (máx. últimos 10 mensajes = 5 turnos)
+    recent_mem = list(conversation_memory or [])[-10:]
     recent_ctx_lower = " \n ".join(
         str(m.get("content") or m.get("text") or "").lower()
         for m in recent_mem
         if isinstance(m, dict)
     )
-    has_direct_trigger = any(trig in lower for trig in booking_triggers) or bool(body.get("service"))
-    has_thread_booking_ctx = any(trig in recent_ctx_lower for trig in booking_triggers)
+    has_direct_trigger = (
+        any(trig in lower for trig in booking_triggers)
+        or bool(re.search(r"\bgr+o+m+ing\b", lower))
+        or bool(body.get("service"))
+    )
+    has_thread_booking_ctx = (
+        any(trig in recent_ctx_lower for trig in booking_triggers)
+        or bool(re.search(r"\bgr+o+m+ing\b", recent_ctx_lower))
+    )
 
-    # Requerir obligatoriamente hora numérica explícita en este turno (ej. "10 am", "3 pm", "14:00", "Ok a las 2")
+    date_pattern = (
+        r"\d{4}-\d{2}-\d{2}|\b\d{1,2}/\d{1,2}\b|\b\d{1,2}\s+de\s+[a-záéíóúñ]+\b|"
+        r"\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[nñ]ana|pasado\s+ma[nñ]ana|hoy)\b"
+    )
+    explicit_date_in_msg = bool(re.search(date_pattern, lower))
+    is_confirmation_msg = bool(
+        re.search(
+            r"\b(?:s[ií]\s+confirmo|confirmo|confirmado|confirmar|de\s+acuerdo|perfecto|dale|listo|ok|okay|por\s+favor|claro|s[ií]\s+por\s+favor|exacto|correcto)\b"
+            r"|^\s*s[ií]\s*[.!]*\s*$",
+            lower,
+        )
+    )
+
+    # Extraer fecha y hora del mensaje actual
     parsed_date, parsed_time = _extract_requested_date_time(msg)
     target_time = parsed_time
     if not target_time and body.get("time"):
         target_time = calendar_engine.normalize_time_24h(str(body["time"])) if calendar_engine else str(body["time"])
+
+    # Multi-turno: si el cliente corrige la fecha ("Pero es para mañana") o confirma ("Si confirmo")
+    # sin repetir la hora, heredar la hora explícita que el mismo cliente dio en turnos recientes del hilo.
+    def _mem_is_user(item: Any) -> bool:
+        if not isinstance(item, dict):
+            return False
+        return str(item.get("role") or item.get("speaker") or "").strip().lower() == "user"
+
+    if not target_time and has_thread_booking_ctx and (explicit_date_in_msg or is_confirmation_msg) and recent_mem:
+        for m in reversed(recent_mem):
+            if _mem_is_user(m):
+                prev_txt = str(m.get("content") or m.get("text") or "")
+                _, prev_t = _extract_requested_date_time(prev_txt)
+                if prev_t:
+                    target_time = prev_t
+                    break
 
     # Si no hay gatillo ni en el mensaje actual ni contexto previo de reserva en el hilo, no agendar
     if not has_direct_trigger and not (has_thread_booking_ctx and target_time):
@@ -1324,22 +1363,25 @@ def process_and_persist_booking(
     if not target_time:
         return None
 
-    # Si es una respuesta corta de confirmación ("Ok a las 2") sin fecha explícita en este mensaje,
-    # revisar si el turno inmediatamente anterior del usuario mencionó una fecha explícita.
-    explicit_date_in_msg = bool(
-        re.search(r"\d{4}-\d{2}-\d{2}|\b\d{1,2}/\d{1,2}\b|\b\d{1,2}\s+de\s+[a-záéíóúñ]+\b|\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[nñ]ana|pasado\s+ma[nñ]ana|hoy)\b", lower)
-    )
+    # Multi-turno: si el mensaje actual no trae fecha explícita (ej. Turno 1: "Para mañana 24 grooming",
+    # Turno 2: "7 estaciones", Turno 3: "10 am"), buscar la fecha explícita más reciente en todo recent_mem
+    # (primero mensajes del usuario, luego respaldo en el último mensaje del asistente si mencionó fecha).
     if not explicit_date_in_msg and recent_mem:
-        for m in reversed(recent_mem[-3:]):
-            if isinstance(m, dict) and str(m.get("role") or "").lower() == "user":
+        for m in reversed(recent_mem):
+            if _mem_is_user(m):
                 prev_txt = str(m.get("content") or m.get("text") or "")
                 prev_d, _ = _extract_requested_date_time(prev_txt)
-                if prev_d and re.search(
-                    r"\d{4}-\d{2}-\d{2}|\b\d{1,2}/\d{1,2}\b|\b\d{1,2}\s+de\s+[a-záéíóúñ]+\b|\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[nñ]ana|pasado\s+ma[nñ]ana|hoy)\b",
-                    prev_txt.lower(),
-                ):
+                if prev_d and re.search(date_pattern, prev_txt.lower()):
                     parsed_date = prev_d
                     break
+        if not parsed_date:
+            for m in reversed(recent_mem[-2:]):
+                if isinstance(m, dict) and not _mem_is_user(m):
+                    prev_txt = str(m.get("content") or m.get("text") or "")
+                    prev_d, _ = _extract_requested_date_time(prev_txt)
+                    if prev_d and re.search(date_pattern, prev_txt.lower()):
+                        parsed_date = prev_d
+                        break
 
     tutor = client_info.get("tutor")
     mascotas = client_info.get("mascotas", [])
@@ -1383,8 +1425,11 @@ def process_and_persist_booking(
             found.append(("clinica", "Vacunación" if "vacun" in text_low else "Consulta Veterinaria"))
         if any(w in text_low for w in ["hotel", "guarder", "suite", "hospedaje"]):
             found.append(("hotel", "Hotel Suite Bioclimática (noche)"))
-        if any(w in text_low for w in ["grooming", "baño", "bano", "corte", "peluquer", "spa", "deslanado", "uñas"]):
-            if "circuito" in text_low or "7 estacion" in text_low or "spa" in text_low:
+        if (
+            any(w in text_low for w in ["grooming", "grroming", "baño", "bano", "corte", "peluquer", "spa", "deslanado", "uñas", "7 estacion", "estaciones"])
+            or bool(re.search(r"\bgr+o+m+ing\b", text_low))
+        ):
+            if "circuito" in text_low or "7 estacion" in text_low or "estaciones" in text_low or "spa" in text_low:
                 found.append(("grooming", "Circuito Grooming Spa (7 Estaciones)"))
             elif "corte" in text_low:
                 found.append(("grooming", "Corte de Raza"))
@@ -1396,7 +1441,7 @@ def process_and_persist_booking(
         areas = _detect_all_areas(text_low)
         return areas[0] if areas else (None, None)
 
-    # Determinar área y servicio: primero mensaje actual, luego body, luego mensajes recientes del USUARIO,
+    # Determinar área y servicio: primero mensaje actual, luego body, luego mensajes recientes del USUARIO (todo recent_mem),
     # y por último el asistente únicamente si mencionó una sola área (evita confundir menús genéricos).
     area, service_name = _detect_area_and_service(lower)
 
@@ -1409,8 +1454,8 @@ def process_and_persist_booking(
         }.get(area, "Baño Estándar Premium")
 
     if not area and recent_mem:
-        for m in reversed(recent_mem[-4:]):
-            if not isinstance(m, dict) or str(m.get("role") or "").lower() != "user":
+        for m in reversed(recent_mem):
+            if not _mem_is_user(m):
                 continue
             cand_txt = str(m.get("content") or m.get("text") or "").lower()
             a_prev, s_prev = _detect_area_and_service(cand_txt)
@@ -1420,7 +1465,7 @@ def process_and_persist_booking(
 
     if not area and recent_mem:
         for m in reversed(recent_mem[-4:]):
-            if not isinstance(m, dict) or str(m.get("role") or "").lower() == "user":
+            if not isinstance(m, dict) or _mem_is_user(m):
                 continue
             cand_txt = str(m.get("content") or m.get("text") or "").lower()
             areas_found = _detect_all_areas(cand_txt)

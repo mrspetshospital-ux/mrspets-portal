@@ -272,6 +272,61 @@ class TestMultiturnBookingAndAntiGhost(unittest.TestCase):
         self.assertEqual(d, f"{vzla_yr}-12-18")
         self.assertEqual(t, "14:00")
 
+    def test_07_real_sofia_multiturn_with_speaker_key_and_confirmation(self):
+        future_date = _next_business_day_vzla(1)
+        # Formato real exacto de sessionSecurity.get_conversation_memory(): clave 'speaker', NO 'role'
+        mem_3turn = [
+            {"speaker": "user", "content": f"Para {future_date} grroming y una comids royal canin"},
+            {"speaker": "assistant", "content": "Con gusto, ¿cuál servicio de grooming y qué hora deseas?"},
+            {"speaker": "user", "content": "7 estaciones"},
+            {"speaker": "assistant", "content": f"Perfecto, Circuito Grooming Spa 7 Estaciones para {future_date}. ¿A qué hora?"},
+        ]
+        res1 = rb.process_and_persist_booking(
+            msg="10 am",
+            client_info=self.client_info,
+            body={},
+            approval_mode="manual",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=mem_3turn,
+        )
+        self.assertIsNotNone(res1, "Turno 3 ('10 am') debe heredar fecha del Turno 1 y servicio del Turno 2")
+        self.assertNotEqual(res1.get("available"), False, f"No debía rechazarse como hoy: {res1}")
+        self.assertEqual(res1.get("date"), future_date)
+        self.assertEqual(res1.get("time"), "10:00")
+        self.assertEqual(res1.get("area"), "grooming")
+        self.assertIn("7 Estaciones", str(res1.get("service") or ""))
+        self.assertTrue(str(res1.get("codigo") or "").startswith("PEND-RES-"))
+        if res1.get("cita_id"):
+            self.created_cita_ids.append(res1["cita_id"])
+
+        # Caso 2: Confirmación ('Si confirmo') heredando fecha y hora de turnos anteriores del mismo usuario
+        future_date_2 = _next_business_day_vzla(3)
+        mem_confirm = [
+            {"speaker": "user", "content": f"Para {future_date_2} 7 estaciones"},
+            {"speaker": "assistant", "content": "¿Qué hora prefieres?"},
+            {"speaker": "user", "content": "11 am"},
+            {"speaker": "assistant", "content": f"¿Me confirma para {future_date_2} a las 11:00 a.m.?"},
+        ]
+        res2 = rb.process_and_persist_booking(
+            msg="Si confirmo",
+            client_info=self.client_info,
+            body={},
+            approval_mode="manual",
+            bcv_cfg=self.bcv_cfg,
+            require_verified_session=True,
+            trusted_session=self.trusted_client_session,
+            conversation_memory=mem_confirm,
+        )
+        self.assertIsNotNone(res2, "'Si confirmo' debe heredar fecha + hora + servicio y crear la cita")
+        self.assertNotEqual(res2.get("available"), False)
+        self.assertEqual(res2.get("date"), future_date_2)
+        self.assertEqual(res2.get("time"), "11:00")
+        self.assertTrue(str(res2.get("codigo") or "").startswith("PEND-RES-"))
+        if res2.get("cita_id"):
+            self.created_cita_ids.append(res2["cita_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

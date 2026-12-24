@@ -10588,6 +10588,34 @@ async def teamily_chat(
                     trusted_session=trusted_session,
                     conversation_memory=conv_memory,
                 )
+                # Emitir evento RESERVATION_CREATED directamente desde servidor para garantizar
+                # el screen pop en tiempo real en la pantalla del staff (deduplicado por codigo).
+                if (
+                    isinstance(booking_result_pre, dict)
+                    and booking_result_pre.get("codigo")
+                    and booking_result_pre.get("available") is not False
+                ):
+                    try:
+                        _tutor_obj = (client_info or {}).get("tutor") if isinstance(client_info, dict) else None
+                        _push_live_reservation_event(
+                            event_type="RESERVATION_CREATED",
+                            payload={
+                                "id": booking_result_pre["codigo"],
+                                "codigo": booking_result_pre["codigo"],
+                                "tutor_id": (_tutor_obj.get("id") if isinstance(_tutor_obj, dict) else None),
+                                "area": booking_result_pre.get("area") or "grooming",
+                                "date": booking_result_pre.get("date") or "",
+                                "time": booking_result_pre.get("time") or "",
+                                "pet": booking_result_pre.get("pet") or "Consentido VIP",
+                                "tutor": booking_result_pre.get("tutor") or "Cliente VIP",
+                                "service": booking_result_pre.get("service") or "Servicio VIP",
+                                "phone": booking_result_pre.get("phone") or "",
+                                "status": booking_result_pre.get("status") or "Pendiente por Aprobación Staff",
+                            },
+                            source="server_leia_booking",
+                        )
+                    except Exception:
+                        pass
             except Exception as _e_book_pre:
                 log.warning("Error procesando reserva previa al turno: %s", _e_book_pre)
 
