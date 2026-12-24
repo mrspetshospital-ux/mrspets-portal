@@ -1382,7 +1382,9 @@ def process_and_persist_booking(
     reschedule_triggers = [
         "cambiar", "cambio", "reprogram", "reagend", "mover", "moverla", "cambiarla",
         "pasarla", "pasar la", "pasar mi", "correr", "modificar", "en vez de", "en lugar de",
-        "mejor a las", "mejor para las"
+        "mejor a las", "mejor para las", "mejor el", "mejor para el",
+        "corregir", "corrige", "equivoc", "era para", "no era el", "no es el",
+        "que sea el", "que sea para"
     ]
 
     # Construir contexto reciente multi-turno del mismo hilo aislado (máx. últimos 10 mensajes = 5 turnos)
@@ -1411,7 +1413,7 @@ def process_and_persist_booking(
     explicit_date_in_msg = bool(re.search(date_pattern, lower))
     is_confirmation_msg = bool(
         re.search(
-            r"\b(?:s[ií]\s+confirmo|confirmo|confirmado|confirmar|conf\.?|de\s+acuerdo|perfecto|dale|listo|ok|okay|por\s+favor|claro|s[ií]\s+por\s+favor|exacto|correcto)\b"
+            r"\b(?:s[ií]\s+confirmo|confirmo|confirmado|confirmar|conf\.?|de\s+acuerdo|perfecto|dale|listo|ok|okay|por\s+favor|claro|s[ií]\s+por\s+favor|exacto|correcto|adelante|proceder|procede|hag[aá]moslo)\b"
             r"|^\s*s[ií]\s*[.!]*\s*$",
             lower,
         )
@@ -1468,13 +1470,27 @@ def process_and_persist_booking(
 
     inherited_date_from_proposal = False
     if not target_time and has_thread_booking_ctx and (explicit_date_in_msg or is_confirmation_msg or day_hint_in_msg is not None) and recent_mem:
-        for m in reversed(recent_mem):
-            if _mem_is_user(m):
-                prev_txt = str(m.get("content") or m.get("text") or "")
-                _, prev_t = _extract_requested_date_time(prev_txt)
-                if prev_t:
-                    target_time = prev_t
-                    break
+        # Si es una confirmación corta ("Okay, adelante", "Proceder", "Sí confirmo") sin fecha/hora nueva,
+        # priorizar la propuesta INMEDIATA del asistente (último turno) antes de arrastrar fechas viejas de turnos previos.
+        if is_confirmation_msg and not explicit_date_in_msg and day_hint_in_msg is None:
+            for m in reversed(recent_mem[-2:]):
+                if isinstance(m, dict) and not _mem_is_user(m):
+                    prev_txt = str(m.get("content") or m.get("text") or "")
+                    prop_d, prop_t = _extract_assistant_proposed_dt(prev_txt, preferred_day=None)
+                    if prop_t:
+                        target_time = prop_t
+                        if prop_d:
+                            parsed_date = prop_d
+                            inherited_date_from_proposal = True
+                        break
+        if not target_time:
+            for m in reversed(recent_mem):
+                if _mem_is_user(m):
+                    prev_txt = str(m.get("content") or m.get("text") or "")
+                    _, prev_t = _extract_requested_date_time(prev_txt)
+                    if prev_t:
+                        target_time = prev_t
+                        break
         if not target_time and is_confirmation_msg:
             for m in reversed(recent_mem[-4:]):
                 if isinstance(m, dict) and not _mem_is_user(m):
@@ -1789,7 +1805,7 @@ def process_and_persist_booking(
                 old_vz_dt = _format_vzla_datetime(chosen_ap.get("fecha_hora"))
                 old_date = old_vz_dt[:10] if len(old_vz_dt) >= 10 else vzla_today_r
                 old_time = old_vz_dt[11:16] if len(old_vz_dt) >= 16 else "10:00"
-                new_date = parsed_date if (explicit_date_in_msg or day_hint_in_msg is not None) else old_date
+                new_date = parsed_date if (explicit_date_in_msg or day_hint_in_msg is not None or inherited_date_from_proposal) else old_date
                 new_time = target_time
                 ex_area = str(chosen_ap.get("area") or "grooming").strip().lower()
                 ex_code = str(chosen_ap.get("codigo")).strip()
