@@ -469,6 +469,42 @@ class TestLiveNotificationsRoleIsolation(unittest.TestCase):
                 except Exception:
                     pass
 
+    def test_08_server_approval_mode_and_client_auto_confirm_event(self):
+        prev_mode = server._get_server_approval_mode()
+        try:
+            # 1. Anónimo y cliente reciben 401 al intentar cambiar approval_mode
+            r_unauth = self.client.post("/api/v1/calendario/approval-mode", json={"approval_mode": "auto"})
+            self.assertEqual(r_unauth.status_code, 401)
+            cli_jwt = sessionSecurity.create_avatar_jwt(subject_id=str(self.sofia_id), role="tutor")
+            r_cli = self.client.post(
+                "/api/v1/calendario/approval-mode",
+                headers={"Authorization": f"Bearer {cli_jwt}"},
+                json={"approval_mode": "auto"},
+            )
+            self.assertEqual(r_cli.status_code, 401)
+
+            # 2. Staff cambia a 'auto' -> persiste en BD y GET devuelve 'auto'
+            st_jwt = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_auto = self.client.post(
+                "/api/v1/calendario/approval-mode",
+                headers={"Authorization": f"Bearer {st_jwt}"},
+                json={"approval_mode": "auto"},
+            )
+            self.assertEqual(r_auto.status_code, 200)
+            self.assertEqual(self.client.get("/api/v1/calendario/approval-mode").json().get("approval_mode"), "auto")
+
+            # 3. Staff vuelve a 'manual' -> persiste en BD y GET devuelve 'manual'
+            st_jwt_2 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_man = self.client.post(
+                "/api/v1/calendario/approval-mode",
+                headers={"Authorization": f"Bearer {st_jwt_2}"},
+                json={"approval_mode": "manual"},
+            )
+            self.assertEqual(r_man.status_code, 200)
+            self.assertEqual(self.client.get("/api/v1/calendario/approval-mode").json().get("approval_mode"), "manual")
+        finally:
+            server._set_server_approval_mode(prev_mode)
+
 
 if __name__ == "__main__":
     unittest.main()

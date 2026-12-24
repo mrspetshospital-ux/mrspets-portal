@@ -62,6 +62,17 @@
       // 3. Polling al backend Render para capturar notificaciones desde otros dispositivos
       this.startBackendPolling();
 
+      // 4. Al cambiar de sesión (login cliente/staff) o al volver a primer plano en móvil, consultar de inmediato
+      window.addEventListener('auth_state_changed', () => {
+        this.lastPollTimestamp = 0;
+        this.fetchBackendNotifications();
+      });
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          this.fetchBackendNotifications();
+        }
+      });
+
       // Exponer referencia global abreviada
       window.liveNotify = this;
     }
@@ -85,7 +96,9 @@
           const data = await res.json();
           if (data && Array.isArray(data.events)) {
             data.events.forEach(evt => this.handleIncomingEvent(evt));
-            if (data.current_time) {
+            // Solo avanzar lastPollTimestamp cuando la sesión ya está autenticada (staff o client)
+            // para no perder eventos generados justo antes de terminar el login en el móvil.
+            if (data.current_time && data.caller_role && data.caller_role !== 'anonymous') {
               this.lastPollTimestamp = data.current_time;
             }
           }

@@ -2478,12 +2478,18 @@ class AdminEngine {
     try {
       localStorage.setItem('mrs_pets_ai_approval_mode', mode);
     } catch(e) {}
+    fetch('/api/v1/calendario/approval-mode', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approval_mode: mode })
+    }).catch(() => {});
     this.renderPendingAppointmentsManager();
     if (window.app && typeof window.app.showToast === 'function') {
       const label = mode === 'auto' 
-        ? '🤖 Aprobación Automática activada (IA Leia Concierge en control)' 
-        : '👤 Aprobación Manual de Staff activada (Revisión una a una)';
-      window.app.showToast(`⚙️ Modo de Aprobación: ${label}`, 'info');
+        ? '🤖 Aprobación Automática activada (IA Leia Concierge en control global)' 
+        : '👤 Aprobación Manual de Staff activada (Revisión una a una en Bandeja)';
+      window.app.showToast(`⚙️ Modo de Aprobación guardado en servidor: ${label}`, 'info');
     }
   }
 
@@ -4583,6 +4589,16 @@ class AdminEngine {
         } else if (data.caller_role === 'staff') {
           this.clientServerAppointments = null;
           this._clientAgendaLoaded = false;
+          // Sincronizar el modo oficial de aprobación (auto/manual) desde PostgreSQL
+          fetch('/api/v1/calendario/approval-mode', { credentials: 'same-origin' })
+            .then(r => r.ok ? r.json() : null)
+            .then(cfg => {
+              if (cfg && (cfg.approval_mode === 'auto' || cfg.approval_mode === 'manual') && this.aiApprovalMode !== cfg.approval_mode) {
+                this.aiApprovalMode = cfg.approval_mode;
+                try { localStorage.setItem('mrs_pets_ai_approval_mode', cfg.approval_mode); } catch(_e) {}
+                if (typeof this.renderPendingAppointmentsManager === 'function') this.renderPendingAppointmentsManager();
+              }
+            }).catch(() => {});
           // Sincronizar citas confirmadas de hoy y futuras hacia el tablero de Estatus (Grooming / Clínica / Hotel)
           this.syncConfirmedBookingsToStatusBoard(liveBooked);
           if (typeof this.renderPendingAppointmentsManager === 'function') this.renderPendingAppointmentsManager();

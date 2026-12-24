@@ -1155,12 +1155,25 @@
                         modelUsed = data.model_used || (isGem ? 'gemini-3.8-flash' : 'teamily-margaret');
                     }
 
-                    if (data && data.booking && data.booking.id) {
-                        if (window.adminEngine && typeof window.adminEngine.addPendingAppointment === 'function') {
+                    if (data && data.booking && (data.booking.codigo || data.booking.id)) {
+                        const bkState = String(data.booking.estado || '').toLowerCase();
+                        const isAutoConfirmed = bkState === 'confirmada';
+                        if (isAutoConfirmed) {
+                            // Aprobación automática con IA: mostrar screen pop de confirmación al cliente de inmediato
+                            // (con deduplicación lógica para evitar doble banner cuando llegue el poll del servidor)
+                            if (window.liveNotificationEngine && typeof window.liveNotificationEngine.evaluateForLocalView === 'function') {
+                                window.liveNotificationEngine.evaluateForLocalView({
+                                    id: `AUTO-CONF-${data.booking.codigo || data.booking.id}`,
+                                    type: 'RESERVATION_APPROVED',
+                                    payload: data.booking,
+                                    _server_scoped: true
+                                });
+                            }
+                        } else if (window.adminEngine && typeof window.adminEngine.addPendingAppointment === 'function') {
                             window.adminEngine.addPendingAppointment(data.booking);
                         }
                         if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
-                            window.adminEngine.loadLiveAgenda();
+                            window.adminEngine.loadLiveAgenda(true);
                         }
                     }
                 }

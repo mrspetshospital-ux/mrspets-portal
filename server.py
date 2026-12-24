@@ -4974,6 +4974,55 @@ async def approve_calendar_appointment_endpoint(code_or_id: str, request: Reques
         return ok(status="error", message=str(e))
 
 
+def _get_server_approval_mode() -> str:
+    """Lee el modo global de aprobación ('auto' o 'manual') persistido en PostgreSQL (configuracion)."""
+    try:
+        row = db.q("SELECT valor FROM configuracion WHERE clave=%s LIMIT 1", ("ai_approval_mode",), one=True)
+        val = str((row or {}).get("valor") or "").strip().lower()
+        if val in ("auto", "manual"):
+            return val
+    except Exception:
+        pass
+    return "manual"
+
+
+def _set_server_approval_mode(mode: str) -> str:
+    clean = "auto" if str(mode or "").strip().lower() == "auto" else "manual"
+    db.execute(
+        """INSERT INTO configuracion (clave, valor) VALUES (%s, %s)
+           ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor""",
+        ("ai_approval_mode", clean),
+    )
+    return clean
+
+
+@app.get("/api/v1/calendario/approval-mode")
+def get_calendar_approval_mode_endpoint():
+    return ok(approval_mode=_get_server_approval_mode())
+
+
+@app.post("/api/v1/calendario/approval-mode")
+async def set_calendar_approval_mode_endpoint(request: Request):
+    caller = _resolve_calendar_caller_role(request)
+    if caller["role"] != "staff":
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "error": "unauthorized", "message": "No se pudo verificar el acceso."}
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    mode_in = str(body.get("approval_mode") or body.get("mode") or "").strip().lower()
+    if mode_in not in ("auto", "manual"):
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "INVALID_MODE", "message": "Modo inválido (use 'auto' o 'manual')."}
+        )
+    saved = _set_server_approval_mode(mode_in)
+    return ok(approval_mode=saved)
+
+
 @app.post("/api/v1/calendario/citas/{code_or_id}/cancelar")
 async def cancel_calendar_appointment_endpoint(code_or_id: str, request: Request):
     """
@@ -5633,7 +5682,7 @@ async def broadcast_reservation_event_endpoint(request: Request):
 @app.get("/api/v1/notificaciones/recientes")
 def get_recent_reservation_notifications_endpoint(request: Request, since: Optional[float] = Query(0.0)):
     now_ts = time.time()
-    cutoff = float(since) if (since and float(since) > 0) else (now_ts - 45.0)
+    cutoff = float(since) if (since and float(since) > 0) else (now_ts - 180.0)
     caller = _resolve_calendar_caller_role(request)
     role = caller.get("role") or "anonymous"
 
@@ -10453,7 +10502,7 @@ async def teamily_chat(
         res_text = ""
         bcv_cfg = get_bcv_config_data()
         eff_rate = bcv_cfg.get("effective_rate", 914.02)
-        approval_mode = body.get("approval_mode") or "manual"
+        approval_mode = _get_server_approval_mode()
 
         # 1. Consulta previa a la Base de Datos de Mrs. Pets (Tutores y Mascotas)
         u_name = body.get("userName") or body.get("context", {}).get("userName") or ""
@@ -10801,8 +10850,10 @@ async def teamily_chat(
                     trusted_session=trusted_session,
                     conversation_memory=conv_memory,
                 )
-                # Emitir evento RESERVATION_CREATED directamente desde servidor para garantizar
-                # el screen pop en tiempo real en la pantalla del staff (deduplicado por codigo).
+                # Emitir evento canónico directo desde servidor:
+                # - Si está en modo automático IA (estado == 'confirmada'): RESERVATION_APPROVED con tutor_id
+                #   para entregar el screen pop de confirmación al teléfono del cliente + aviso operativo al Staff.
+                # - Si está en modo manual (estado == 'pendiente'): RESERVATION_CREATED para la bandeja y screen pop del Staff.
                 if (
                     isinstance(booking_result_pre, dict)
                     and booking_result_pre.get("codigo")
@@ -10810,22 +10861,30 @@ async def teamily_chat(
                 ):
                     try:
                         _tutor_obj = (client_info or {}).get("tutor") if isinstance(client_info, dict) else None
+                        _resolved_tid = (
+                            booking_result_pre.get("tutor_id")
+                            or (_tutor_obj.get("id") if isinstance(_tutor_obj, dict) else None)
+                        )
+                        _is_auto_confirmed = str(booking_result_pre.get("estado") or "").strip().lower() == "confirmada"
+                        _evt_payload = {
+                            "id": booking_result_pre["codigo"],
+                            "codigo": booking_result_pre["codigo"],
+                            "tutor_id": _resolved_tid,
+                            "area": booking_result_pre.get("area") or "grooming",
+                            "date": booking_result_pre.get("date") or "",
+                            "time": booking_result_pre.get("time") or "",
+                            "pet": booking_result_pre.get("pet") or "Consentido VIP",
+                            "tutor": booking_result_pre.get("tutor") or "Cliente VIP",
+                            "service": booking_result_pre.get("service") or "Servicio VIP",
+                            "phone": booking_result_pre.get("phone") or "",
+                            "estado": booking_result_pre.get("estado") or ("confirmada" if _is_auto_confirmed else "pendiente"),
+                            "status": booking_result_pre.get("status") or ("Aprobado por IA Leia 🤖" if _is_auto_confirmed else "Pendiente por Aprobación Staff"),
+                            "auto_approved": _is_auto_confirmed,
+                        }
                         _push_live_reservation_event(
-                            event_type="RESERVATION_CREATED",
-                            payload={
-                                "id": booking_result_pre["codigo"],
-                                "codigo": booking_result_pre["codigo"],
-                                "tutor_id": (_tutor_obj.get("id") if isinstance(_tutor_obj, dict) else None),
-                                "area": booking_result_pre.get("area") or "grooming",
-                                "date": booking_result_pre.get("date") or "",
-                                "time": booking_result_pre.get("time") or "",
-                                "pet": booking_result_pre.get("pet") or "Consentido VIP",
-                                "tutor": booking_result_pre.get("tutor") or "Cliente VIP",
-                                "service": booking_result_pre.get("service") or "Servicio VIP",
-                                "phone": booking_result_pre.get("phone") or "",
-                                "status": booking_result_pre.get("status") or "Pendiente por Aprobación Staff",
-                            },
-                            source="server_leia_booking",
+                            event_type=("RESERVATION_APPROVED" if _is_auto_confirmed else "RESERVATION_CREATED"),
+                            payload=_evt_payload,
+                            source=("server_leia_auto_approve" if _is_auto_confirmed else "server_leia_booking"),
                         )
                     except Exception:
                         pass
