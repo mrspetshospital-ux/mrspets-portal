@@ -1456,6 +1456,27 @@ async def api_session_client_login(request: Request, response: Response):
                ) LIMIT 1""",
             (identifier, identifier, rif_n, rif_n, tel_n, tel_n), one=True
         )
+        if not row:
+            import unicodedata as _ud
+            def _norm_txt(s: str) -> str:
+                return "".join(
+                    ch for ch in _ud.normalize("NFD", str(s or "").strip().lower())
+                    if _ud.category(ch) != "Mn"
+                )
+            id_norm = _norm_txt(identifier)
+            if id_norm:
+                all_tutors = db.q("SELECT * FROM tutores WHERE activo=TRUE") or []
+                exact_matches = [t for t in all_tutors if _norm_txt(t.get("nombre") or "") == id_norm]
+                if len(exact_matches) == 1:
+                    row = exact_matches[0]
+                else:
+                    partial_matches = [
+                        t for t in all_tutors
+                        if id_norm in _norm_txt(t.get("nombre") or "")
+                        and len(id_norm) >= 4
+                    ]
+                    if len(partial_matches) == 1:
+                        row = partial_matches[0]
 
     if not row:
         return JSONResponse(status_code=401, content={"ok": False, "error": "AUTH_FAILED", "message": "No se pudo verificar el acceso."})
@@ -5236,7 +5257,7 @@ async def staff_update_client_pin_endpoint(request: Request):
         tel_n = norm_phone(phone_in) if phone_in else None
         if owner_in or email_in or rif_n or tel_n:
             row = db.q(
-                """SELECT * FROM tutores WHERE activo=TRUE AND (
+                """SELECT * FROM tutores WHERE (
                        (%s <> '' AND LOWER(nombre)=LOWER(%s))
                     OR (%s <> '' AND LOWER(email)=LOWER(%s))
                     OR (%s IS NOT NULL AND rif_norm=%s)
@@ -5245,15 +5266,39 @@ async def staff_update_client_pin_endpoint(request: Request):
                 (owner_in, owner_in, email_in, email_in, rif_n, rif_n, tel_n, tel_n),
                 one=True,
             )
+            if not row and owner_in:
+                import unicodedata as _ud
+                def _norm_pin_name(s: str) -> str:
+                    return "".join(
+                        ch for ch in _ud.normalize("NFD", str(s or "").strip().lower())
+                        if _ud.category(ch) != "Mn"
+                    )
+                on_norm = _norm_pin_name(owner_in)
+                for cand in (db.q("SELECT * FROM tutores") or []):
+                    if _norm_pin_name(cand.get("nombre") or "") == on_norm:
+                        row = cand
+                        break
 
     new_hash = sec.hash_password(new_pin)
     if row:
         tutor_id = row["id"]
-        db.execute("UPDATE tutores SET pin_hash=%s WHERE id=%s", (new_hash, tutor_id))
+        db.execute(
+            "UPDATE tutores SET pin_hash=%s, password_hash=%s, activo=TRUE WHERE id=%s",
+            (new_hash, new_hash, tutor_id),
+        )
+        if pet_id_in:
+            ex_pet = db.q("SELECT id FROM mascotas WHERE UPPER(codigo)=UPPER(%s) LIMIT 1", (pet_id_in,), one=True)
+            if not ex_pet:
+                db.execute(
+                    "INSERT INTO mascotas (codigo, tutor_id, nombre, especie, activo) VALUES (%s,%s,%s,%s,TRUE)",
+                    (pet_id_in, tutor_id, pet_name_in or "Mascota VIP", "Canino"),
+                )
+            else:
+                db.execute("UPDATE mascotas SET activo=TRUE WHERE id=%s", (ex_pet["id"],))
     elif owner_in:
         tutor_id = db.execute(
-            """INSERT INTO tutores (nombre, rif, rif_norm, telefono, telefono_norm, email, pin_hash, activo)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,TRUE) RETURNING id""",
+            """INSERT INTO tutores (nombre, rif, rif_norm, telefono, telefono_norm, email, password_hash, pin_hash, activo)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,TRUE) RETURNING id""",
             (
                 owner_in,
                 rif_in or None,
@@ -5261,6 +5306,7 @@ async def staff_update_client_pin_endpoint(request: Request):
                 phone_in or None,
                 norm_phone(phone_in) if phone_in else None,
                 email_in or None,
+                new_hash,
                 new_hash,
             ),
             returning=True,
@@ -5278,8 +5324,16 @@ async def staff_update_client_pin_endpoint(request: Request):
             content={"ok": False, "error": "NOT_FOUND", "message": "Tutor no encontrado para actualizar clave."}
         )
 
-    sec.audit("tutores", "STAFF_PIN_UPDATE", tutor_id, usuario={"tipo": "staff", "id": caller.get("subject_id")}, ip=client_ip(request))
-    return ok(tutor_id=tutor_id, updated=True)
+    staff_sub_raw = caller.get("subject_id")
+    staff_id_int = int(staff_sub_raw) if (staff_sub_raw is not None and str(staff_sub_raw).isdigit()) else None
+    sec.audit(
+        "tutores",
+        "STAFF_PIN_UPDATE",
+        tutor_id,
+        usuario={"tipo": "staff", "id": staff_id_int, "nombre": str(staff_sub_raw or "staff")},
+        ip=client_ip(request),
+    )
+    return ok(tutor_id=tutor_id, updated=True, activo=True)
 
 
 @app.post("/api/v1/calendario/bloquear")

@@ -2808,6 +2808,29 @@ class AuthEngine {
         }
       } catch (_eDyn) {}
 
+      // 4.5 Intentar validación directa de cliente contra PostgreSQL (/api/session/client-login)
+      // para clientes nuevos o activados desde otro dispositivo que no estén aún en caché local
+      try {
+        const srvCliRes = await fetch('/api/session/client-login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: user, pin: pass })
+        });
+        const srvCliData = await srvCliRes.json().catch(() => null);
+        if (srvCliRes.ok && srvCliData && srvCliData.ok === true) {
+          const dispClient = srvCliData.client_name || user;
+          this.loginSuccess('client', dispClient);
+          if (window.adminEngine && typeof window.adminEngine.loadLiveAgenda === 'function') {
+            window.adminEngine.loadLiveAgenda();
+          }
+          if (window.app && typeof window.app.showToast === 'function') {
+            window.app.showToast(`✨ ¡Bienvenido ${dispClient}! Clave personal validada por el servidor.`, 'success');
+          }
+          return;
+        }
+      } catch (_eSrvCli) {}
+
       // 5. Si el usuario no fue encontrado (sin respaldos hardcodeados locales)
       this.showSplashError(`⚠️ Usuario "${user}" no registrado o clave incorrecta. Por favor verifique o elija "Soy un Chico Mrs Pets".`);
       this.ensurePortalVisible();

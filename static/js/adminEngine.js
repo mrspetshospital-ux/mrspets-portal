@@ -6827,6 +6827,43 @@ class AdminEngine {
     if (window.app) window.app.showToast(`🔑 Nueva clave generada: ${pass}`, 'success');
   }
 
+  _syncClientPinToServer({ petId, petName, owner, email, rif, phone, newPassword }) {
+    const cleanPin = String(newPassword || '').trim();
+    if (!cleanPin) return;
+    if (cleanPin.length < 4 || ['1234', '2026', '0000'].includes(cleanPin)) {
+      if (window.app && typeof window.app.showToast === 'function') {
+        window.app.showToast('⚠️ La clave del cliente debe tener al menos 4 caracteres y no puede ser 1234, 2026 ni 0000. El servidor no la guardó.', 'warning');
+      }
+      return;
+    }
+    fetch('/api/staff/client-pin', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pet_id: petId,
+        pet_name: petName,
+        owner: owner,
+        email: email,
+        rif: rif,
+        phone: phone,
+        new_pin: cleanPin
+      })
+    }).then(async (rPin) => {
+      if (rPin.ok) {
+        if (window.app && typeof window.app.showToast === 'function') {
+          window.app.showToast(`✅ Clave de "${owner}" activada y guardada en PostgreSQL.`, 'success');
+        }
+      } else {
+        let errP = null;
+        try { errP = await rPin.json(); } catch (_e) {}
+        if (window.app && typeof window.app.showToast === 'function') {
+          window.app.showToast(`⚠️ ${(errP && errP.message) || 'No se pudo actualizar la clave en el servidor.'}`, 'warning');
+        }
+      }
+    }).catch(() => {});
+  }
+
   saveClientEditForm(event) {
     if (event && event.preventDefault) event.preventDefault();
 
@@ -6917,6 +6954,15 @@ class AdminEngine {
       this.updateHeaderAccountDisplay();
       this.renderClientDatabaseManager();
       this.renderStatusManager();
+      this._syncClientPinToServer({
+        petId: uniqueId,
+        petName: newPetName,
+        owner: newOwner,
+        email: newEmail,
+        rif: newRif,
+        phone: newPhone,
+        newPassword: newPassword
+      });
       if (window.app) {
         window.app.closeModal('edit-client-modal');
         window.app.showToast(`✅ Nuevo cliente "${newOwner}" y mascota "${newPetName}" creados exitosamente.`, 'success');
@@ -7035,35 +7081,16 @@ class AdminEngine {
       cP.address = newAddress || `Sector ${newSector}, Maracaibo`;
     }
 
-    // Sincronizar clave/PIN de cliente en PostgreSQL (/api/staff/client-pin) si staff ingresó una clave válida
-    if (newPassword && String(newPassword).trim().length >= 4 && !['1234', '2026', '0000'].includes(String(newPassword).trim())) {
-      fetch('/api/staff/client-pin', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          pet_id: petId,
-          pet_name: newPetName,
-          owner: newOwner,
-          email: newEmail,
-          rif: newRif,
-          phone: newPhone,
-          new_pin: String(newPassword).trim()
-        })
-      }).then(async (rPin) => {
-        if (rPin.ok) {
-          if (window.app && typeof window.app.showToast === 'function') {
-            window.app.showToast('✅ Clave del cliente guardada en el servidor (PostgreSQL).', 'success');
-          }
-        } else {
-          let errP = null;
-          try { errP = await rPin.json(); } catch (_e) {}
-          if (window.app && typeof window.app.showToast === 'function') {
-            window.app.showToast(`⚠️ ${(errP && errP.message) || 'No se pudo actualizar la clave en el servidor.'}`, 'warning');
-          }
-        }
-      }).catch(() => {});
-    }
+    // Sincronizar clave/PIN de cliente en PostgreSQL (/api/staff/client-pin)
+    this._syncClientPinToServer({
+      petId: petId,
+      petName: newPetName,
+      owner: newOwner,
+      email: newEmail,
+      rif: newRif,
+      phone: newPhone,
+      newPassword: newPassword
+    });
 
     // Persistir cliente y teléfono activo en localStorage
     if (typeof localStorage !== 'undefined') {

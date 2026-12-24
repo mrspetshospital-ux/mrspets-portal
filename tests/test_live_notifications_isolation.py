@@ -416,6 +416,59 @@ class TestLiveNotificationsRoleIsolation(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_07_staff_client_pin_activates_tutor_and_login_ignores_accents(self):
+        created_tid = None
+        try:
+            st_jwt = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            # 1. PIN débil '1234' -> rechazado con 400
+            r_weak = self.client.post(
+                "/api/staff/client-pin",
+                headers={"Authorization": f"Bearer {st_jwt}"},
+                json={"pet_id": "PET-106-QA", "pet_name": "Bella", "owner": "Bellita Ramírez", "new_pin": "1234"},
+            )
+            self.assertEqual(r_weak.status_code, 400)
+
+            # 2. PIN válido -> crea/activa tutor + mascota y guarda hash
+            st_jwt_2 = sessionSecurity.create_avatar_jwt(subject_id="staff_harryt", role="staff_admin")
+            r_ok = self.client.post(
+                "/api/staff/client-pin",
+                headers={"Authorization": f"Bearer {st_jwt_2}"},
+                json={
+                    "pet_id": "PET-106-QA",
+                    "pet_name": "Bella",
+                    "owner": "Bellita Ramírez",
+                    "email": "bellita.qa@example.com",
+                    "rif": "V-19.823.411",
+                    "phone": "+58 412-3344556",
+                    "new_pin": "4556",
+                },
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            created_tid = r_ok.json().get("tutor_id")
+            self.assertTrue(created_tid)
+
+            # 3. Login cliente escribiendo SIN tilde ('Bellita ramirez') + PIN válido -> 200 OK
+            r_login_ok = self.client.post(
+                "/api/session/client-login",
+                json={"identifier": "Bellita ramirez", "pin": "4556"},
+            )
+            self.assertEqual(r_login_ok.status_code, 200)
+            self.assertTrue(r_login_ok.json().get("ok"))
+
+            # 4. Login con clave equivocada -> 401
+            r_login_bad = self.client.post(
+                "/api/session/client-login",
+                json={"identifier": "Bellita ramirez", "pin": "9999"},
+            )
+            self.assertEqual(r_login_bad.status_code, 401)
+        finally:
+            if created_tid:
+                try:
+                    db.execute("DELETE FROM mascotas WHERE tutor_id=%s", (created_tid,))
+                    db.execute("DELETE FROM tutores WHERE id=%s", (created_tid,))
+                except Exception:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
